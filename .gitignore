@@ -1,0 +1,3 @@
+/target
+# the global ignore hides *.md; this repo tracks its docs
+!*.md
