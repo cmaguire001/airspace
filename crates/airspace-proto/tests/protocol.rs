@@ -1,122 +1,193 @@
 use std::io::{BufReader, Cursor, ErrorKind};
 
 use airspace_proto::{
-    ExitCode, MAX_LINE_BYTES, Message, Request, is_write, read_line, remote_allowed, server_hello,
-    write_line,
+    AcceptedState, EnforcementState, ExitCode, GateState, Guard, JobKind, MAX_LINE_BYTES,
+    MemoryMode, Message, NeedKind, NewWork, Outcome, PressureState, Priority, ProfileSource,
+    Request, Response, RunResult, Severity, ShardState, StepState, WaitEvent, is_write, read_line,
+    remote_allowed, server_hello, write_line,
 };
 use serde_json::{Value, json};
 
-const REQUESTS: &[(&str, bool, bool)] = &[
+struct RequestCase {
+    wire: &'static str,
+    matches_variant: fn(&Request) -> bool,
+    write: bool,
+    remote: bool,
+}
+
+macro_rules! request_cases {
+    ($(($variant:ident, $wire:literal, $write:literal, $remote:literal $(,)?)),+ $(,)?) => {
+        &[$(RequestCase {
+            wire: $wire,
+            matches_variant: |request| matches!(request, Request::$variant { .. }),
+            write: $write,
+            remote: $remote,
+        }),+]
+    };
+}
+
+const REQUESTS: &[RequestCase] = request_cases![
     (
+        Hello,
         r#"{"type":"hello","proto":1,"client":"aspc","client_version":"0.9.0"}"#,
         false,
         false,
     ),
     (
+        SubmitRun,
         r#"{"type":"submit_run","argv":["cargo","test"],"cwd":"/abs","env":{"K":"V"},"threads":{"min":1,"max":8},"mem_bytes":null,"label":null,"fail_fast":false,"preemptible":true,"id":null}"#,
         true,
         false,
     ),
     (
+        SubmitGate,
         r#"{"type":"submit_gate","repo":"/abs","gate":"unit","steps":[],"base":null,"env":{},"fallback_argv":null,"fail_fast":false,"deadline_ms":null,"guard":"write","label":null,"client":"dp"}"#,
         true,
         false,
     ),
-    (r#"{"type":"attach","id":"r-1"}"#, false, false),
-    (r#"{"type":"cancel","id":"r-1"}"#, true, true),
-    (r#"{"type":"status"}"#, false, true),
-    (r#"{"type":"queue"}"#, false, true),
-    (r#"{"type":"why","id":"r-1"}"#, false, true),
-    (r#"{"type":"doctor"}"#, false, true),
-    (r#"{"type":"profile_list"}"#, false, true),
+    (Attach, r#"{"type":"attach","id":"r-1"}"#, false, false),
+    (Cancel, r#"{"type":"cancel","id":"r-1"}"#, true, true),
+    (Status, r#"{"type":"status"}"#, false, true),
+    (Queue, r#"{"type":"queue"}"#, false, true),
+    (Why, r#"{"type":"why","id":"r-1"}"#, false, true),
+    (Doctor, r#"{"type":"doctor"}"#, false, true),
+    (ProfileList, r#"{"type":"profile_list"}"#, false, true),
     (
+        ProfileUse,
         r#"{"type":"profile_use","name":"gaming","for_ms":null,"until":null}"#,
         true,
         true,
     ),
     (
+        HoldStarts,
         r#"{"type":"hold_starts","for_ms":null,"until":null}"#,
         true,
         true,
     ),
-    (r#"{"type":"release_starts"}"#, true, true),
+    (ReleaseStarts, r#"{"type":"release_starts"}"#, true, true),
     (
+        HoldThreads,
         r#"{"type":"hold_threads","purpose":"build","threads":8,"for_ms":null,"until":"2026-12-11T15:40:00-06:00"}"#,
         true,
         true,
     ),
     (
+        ReleaseThreads,
         r#"{"type":"release_threads","purpose":"build"}"#,
         true,
         true,
     ),
-    (r#"{"type":"limit","id":"g-1","threads":4}"#, true, true),
-    (r#"{"type":"limit","id":"g-1","threads":null}"#, true, true),
-    (r#"{"type":"serial_list","repo":"/abs"}"#, false, true),
     (
+        Limit,
+        r#"{"type":"limit","id":"g-1","threads":4}"#,
+        true,
+        true
+    ),
+    (
+        Limit,
+        r#"{"type":"limit","id":"g-1","threads":null}"#,
+        true,
+        true
+    ),
+    (
+        SerialList,
+        r#"{"type":"serial_list","repo":"/abs"}"#,
+        false,
+        true
+    ),
+    (
+        SerialAdd,
         r#"{"type":"serial_add","repo":"/abs","step":"unit","unit":"x","reason":"race","evidence":null,"note":null}"#,
         true,
         true,
     ),
     (
+        SerialRemove,
         r#"{"type":"serial_remove","repo":"/abs","step":"unit","unit":"x"}"#,
         true,
         true,
     ),
     (
+        SerialDismiss,
         r#"{"type":"serial_dismiss","repo":"/abs","step":"unit","unit":"x"}"#,
         true,
         true,
     ),
     (
+        SerialProve,
         r#"{"type":"serial_prove","repo":"/abs","step":"unit","unit":"x","runs":3,"seed":null,"label":null,"client":null}"#,
         true,
         true,
     ),
     (
+        SubmitRepro,
         r#"{"type":"submit_repro","id":"g-1","step":null,"shard":6,"label":null}"#,
         true,
         false,
     ),
     (
+        ConfigSet,
         r#"{"type":"config_set","key":"profiles.gaming.max_threads","value":"12"}"#,
         true,
         true,
     ),
     (
+        ConfigSet,
         r#"{"type":"config_set","key":"dashboard.listen","value":"other"}"#,
         true,
         false,
     ),
     (
+        ConfigSet,
         r#"{"type":"config_set","key":"dashboard","value":"{}"}"#,
         true,
         false,
     ),
     (
+        ConfigSet,
         r#"{"type":"config_set","key":"route.dashboard","value":"true"}"#,
         true,
         true,
     ),
-    (r#"{"type":"dashboard_token","rotate":false}"#, true, false),
-    (r#"{"type":"gate_detail","id":"g-1"}"#, false, true),
     (
+        DashboardToken,
+        r#"{"type":"dashboard_token","rotate":false}"#,
+        true,
+        false
+    ),
+    (
+        DashboardToken,
+        r#"{"type":"dashboard_token","rotate":true}"#,
+        true,
+        false
+    ),
+    (
+        GateDetail,
+        r#"{"type":"gate_detail","id":"g-1"}"#,
+        false,
+        true
+    ),
+    (
+        Log,
         r#"{"type":"log","id":"g-1","step":"unit","shard":6,"offset":0,"max_bytes":524288}"#,
         false,
         true,
     ),
-    (r#"{"type":"history","days":7}"#, false, true),
+    (History, r#"{"type":"history","days":7}"#, false, true),
     (
+        Log,
         r#"{"type":"log","id":"g-1","step":"unit","shard":6,"offset":0,"max_bytes":0}"#,
         false,
         true,
     ),
     (
+        ConfigSet,
         r#"{"type":"config_set","key":" dashboard . listen","value":"other"}"#,
         true,
         false,
     ),
     (
+        ConfigSet,
         r#"{"type":"config_set","key":"'dashboard'.listen","value":"other"}"#,
         true,
         false,
@@ -125,16 +196,88 @@ const REQUESTS: &[(&str, bool, bool)] = &[
 
 #[test]
 fn requests_round_trip_with_their_token_rules() {
-    for &(line, write, remote) in REQUESTS {
-        let document = serde_json::from_str(line).unwrap();
+    for case in REQUESTS {
+        let document = serde_json::from_str(case.wire).unwrap();
         let message = round_trip(&document);
-        assert!(matches!(message, Message::Request(_)), "{document}");
-        assert_eq!(is_write(&message), write, "{document}");
-        assert_eq!(remote_allowed(&message), remote, "{document}");
+        let Message::Request(request) = &message else {
+            panic!("expected request for {document}, got {message:?}");
+        };
+        assert!(
+            (case.matches_variant)(request),
+            "{document} decoded as {request:?}"
+        );
+        assert_eq!(is_write(&message), case.write, "{document}");
+        assert_eq!(remote_allowed(&message), case.remote, "{document}");
         let mut extra_field = document.clone();
         extra_field["extra_field"] = json!(1);
         assert!(decode(&extra_field).is_err(), "{extra_field}");
     }
+}
+
+#[test]
+fn requests_accept_each_valid_timing_form_and_guard_mode() {
+    const UNTIL: &str = "2026-12-11T15:40:00-06:00";
+    for tag in ["profile_use", "hold_starts", "hold_threads"] {
+        for (for_ms, until) in [(Some(1234), None), (None, Some(UNTIL))] {
+            let mut document = json!({"type":tag,"for_ms":for_ms,"until":until});
+            match tag {
+                "profile_use" => document["name"] = json!("gaming"),
+                "hold_threads" => {
+                    document["purpose"] = json!("build");
+                    document["threads"] = json!(8);
+                }
+                _ => {}
+            }
+            match round_trip(&document) {
+                Message::Request(
+                    Request::ProfileUse {
+                        for_ms: actual_ms,
+                        until: actual_until,
+                        ..
+                    }
+                    | Request::HoldStarts {
+                        for_ms: actual_ms,
+                        until: actual_until,
+                    }
+                    | Request::HoldThreads {
+                        for_ms: actual_ms,
+                        until: actual_until,
+                        ..
+                    },
+                ) => assert_eq!((actual_ms, actual_until.as_deref()), (for_ms, until)),
+                message => panic!("expected a timed request for {document}, got {message:?}"),
+            }
+        }
+    }
+
+    for (wire, guard) in [
+        ("write", Guard::Write),
+        ("report", Guard::Report),
+        ("off", Guard::Off),
+    ] {
+        let document = json!({
+            "type":"submit_gate","repo":"/abs","gate":"unit","steps":[],"base":null,"env":{},
+            "fallback_argv":null,"fail_fast":false,"deadline_ms":null,"guard":wire,"label":null,"client":"dp"
+        });
+        assert!(matches!(
+            round_trip(&document),
+            Message::Request(Request::SubmitGate { guard: decoded, .. }) if decoded == guard
+        ));
+    }
+}
+
+#[test]
+fn submit_run_requires_a_strict_threads_object() {
+    let mut run = json!({
+        "type":"submit_run","argv":["cargo","test"],"cwd":"/abs","env":{},"threads":{"min":1,"max":8},
+        "mem_bytes":null,"label":null,"fail_fast":false,"preemptible":true,"id":null
+    });
+    let Message::Request(Request::SubmitRun { threads, .. }) = round_trip(&run) else {
+        panic!("expected submit_run");
+    };
+    assert_eq!((threads.min, threads.max), (1, 8));
+    run["threads"]["future"] = json!(9);
+    assert!(decode(&run).is_err(), "{run}");
 }
 
 #[test]
@@ -222,9 +365,11 @@ fn responses_and_events_round_trip_and_ignore_extensions() {
         json!({"type":"queue","entries":[queued]}),
         json!({"type":"why","id":"g-1","waits":[wait]}),
         json!({"type":"doctor","checks":[{"name":"psi","ok":false,"detail":"missing"}]}),
-        json!({"type":"profiles","active":{"name":"gaming","source":"set","until":null,"set_at":"2026-12-11T21:40:00Z"},"default":"desk","profiles":[{"name":"gaming","builtin":false,"keep_cpus":"0-7,16-23","max_threads":12,"margin_bytes":8_589_934_592_u64,"new_work":"hold-heavy","priority":{"rucode":"low"}}]}),
         json!({"type":"serial","repo":"/abs","entries":[serial_entry],"proposals":[proposal]}),
         json!({"type":"token","token":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}),
+        json!({"type":"gate_detail","id":"g-2","repo":"/abs","gate":"unit","label":null,"client":"dp",
+            "state":"queued","outcome":null,"submitted_at":"2026-12-11T21:40:00Z","started_at":null,
+            "finished_at":null,"limit":null,"seed":42,"steps":[],"shards":[],"lint":[],"proposals":[],"result":null}),
         json!({"type":"gate_detail","id":"g-1","repo":"/abs","gate":"unit","label":null,"client":"dp",
             "state":"finished","outcome":"failed","submitted_at":"2026-12-11T21:40:00Z","started_at":null,
             "finished_at":"2026-12-11T21:40:06Z","limit":null,"seed":42,
@@ -241,26 +386,176 @@ fn responses_and_events_round_trip_and_ignore_extensions() {
         json!({"type":"run_finished","id":"r-1","outcome":"preempted","exit_code":76,"waited_ms":0,"wall_ms":1000,"peak_bytes":123}),
         json!({"type":"gate_finished","id":"g-1","result":result}),
     ] {
-        assert!(
-            matches!(round_trip(&document), Message::Response(_)),
-            "{document}"
+        assert_response_variant_and_extensions(&document);
+    }
+}
+
+fn assert_response_variant_and_extensions(document: &Value) {
+    let (tag, paths): (&str, &[&str]) = match round_trip(document) {
+        Message::Response(Response::Hello { .. }) => ("hello", &[""]),
+        Message::Response(Response::Accepted { .. }) => ("accepted", &[""]),
+        Message::Response(Response::Applied { .. }) => ("applied", &[""]),
+        Message::Response(Response::Error { .. }) => ("error", &[""]),
+        Message::Response(Response::Queue { .. }) => ("queue", &["", "/entries/0/need"]),
+        Message::Response(Response::Why { .. }) => ("why", &["", "/waits/0"]),
+        Message::Response(Response::Doctor(_)) => ("doctor", &["", "/checks/0"]),
+        Message::Response(Response::Serial(_)) => ("serial", &["", "/entries/0", "/proposals/0"]),
+        Message::Response(Response::Token { .. }) => ("token", &[""]),
+        Message::Response(Response::GateDetail(detail)) => {
+            if document["result"].is_null() {
+                assert_eq!(detail.state, GateState::Queued);
+                assert_eq!(detail.result, None);
+                ("gate_detail", &[""])
+            } else {
+                (
+                    "gate_detail",
+                    &["", "/steps/0", "/shards/0/waits/0", "/lint/0", "/result"],
+                )
+            }
+        }
+        Message::Response(Response::Queued { .. }) => ("queued", &[""]),
+        Message::Response(Response::Started { .. }) => ("started", &[""]),
+        Message::Response(Response::Shard { .. }) => ("shard", &[""]),
+        Message::Response(Response::Preempted { .. }) => ("preempted", &[""]),
+        Message::Response(Response::RunFinished { .. }) => ("run_finished", &[""]),
+        Message::Response(Response::GateFinished { .. }) => (
+            "gate_finished",
+            &["", "/result", "/result/steps/0/shards/0"],
+        ),
+        message => panic!("unexpected variant for {document}: {message:?}"),
+    };
+    assert_eq!(document["type"], tag);
+    assert_extensions(document, paths);
+}
+
+#[test]
+fn profiles_preserve_work_policies_priorities_and_expiry() {
+    const UNTIL: &str = "2026-12-11T22:40:00Z";
+    for (wire_new_work, new_work, until) in [
+        ("start", NewWork::Start, None),
+        ("hold-heavy", NewWork::HoldHeavy, Some(UNTIL)),
+        ("hold-all", NewWork::HoldAll, Some(UNTIL)),
+    ] {
+        let document = json!({
+            "type":"profiles","active":{"name":"gaming","source":"set","until":until,"set_at":"2026-12-11T21:40:00Z"},
+            "default":"desk","profiles":[{"name":"gaming","builtin":false,"keep_cpus":"0-7,16-23",
+                "max_threads":12,"margin_bytes":8_589_934_592_u64,"new_work":wire_new_work,
+                "priority":{"rucode":"low","aspc":"normal","dp":"high"}}]
+        });
+        let Message::Response(Response::Profiles(profiles)) = round_trip(&document) else {
+            panic!("expected profiles response");
+        };
+        assert_eq!(profiles.active.until.as_deref(), until);
+        let gaming = &profiles.profiles[0];
+        assert_eq!(gaming.new_work, new_work);
+        assert_eq!(gaming.priority["rucode"], Priority::Low);
+        assert_eq!(gaming.priority["aspc"], Priority::Normal);
+        assert_eq!(gaming.priority["dp"], Priority::High);
+        assert_extensions(&document, &["", "/active", "/profiles/0"]);
+    }
+}
+
+#[test]
+fn protocol_outcomes_and_named_states_have_stable_wire_values() {
+    assert_wire_values([
+        (Outcome::Passed, "passed"),
+        (Outcome::Failed, "failed"),
+        (Outcome::Queued, "queued"),
+        (Outcome::Preempted, "preempted"),
+        (Outcome::ResourceInterrupted, "resource_interrupted"),
+        (Outcome::Cancelled, "cancelled"),
+        (Outcome::Deadline, "deadline"),
+        (Outcome::Skipped, "skipped"),
+        (Outcome::Error, "error"),
+    ]);
+    assert_wire_values([
+        (AcceptedState::Queued, "queued"),
+        (AcceptedState::Running, "running"),
+        (AcceptedState::Ready, "ready"),
+        (AcceptedState::Finished, "finished"),
+    ]);
+    assert_wire_values([
+        (ShardState::Queued, "queued"),
+        (ShardState::Provisioning, "provisioning"),
+        (ShardState::Running, "running"),
+        (ShardState::Passed, "passed"),
+        (ShardState::Failed, "failed"),
+        (ShardState::Interrupted, "interrupted"),
+        (ShardState::Retrying, "retrying"),
+        (ShardState::Guard, "guard"),
+    ]);
+    assert_wire_values([
+        (GateState::Queued, "queued"),
+        (GateState::Running, "running"),
+        (GateState::Finished, "finished"),
+    ]);
+    assert_wire_values([
+        (ProfileSource::Default, "default"),
+        (ProfileSource::Set, "set"),
+    ]);
+    assert_wire_values([
+        (StepState::Waiting, "waiting"),
+        (StepState::Running, "running"),
+        (StepState::Passed, "passed"),
+        (StepState::Failed, "failed"),
+        (StepState::Skipped, "skipped"),
+    ]);
+    assert_wire_values([
+        (WaitEvent::Wait, "wait"),
+        (WaitEvent::Admit, "admit"),
+        (WaitEvent::Leave, "leave"),
+    ]);
+    assert_wire_values([(Severity::Error, "error"), (Severity::Warning, "warning")]);
+    assert_wire_values([
+        (EnforcementState::Advisory, "advisory"),
+        (EnforcementState::Cgroup, "cgroup"),
+    ]);
+    assert_wire_values([
+        (MemoryMode::Shadow, "shadow"),
+        (MemoryMode::Enforce, "enforce"),
+    ]);
+    assert_wire_values([
+        (PressureState::Open, "open"),
+        (PressureState::Paused, "paused"),
+        (PressureState::Stopping, "stopping"),
+    ]);
+    assert_wire_values([
+        (NeedKind::Threads, "threads"),
+        (NeedKind::Resource, "resource"),
+        (NeedKind::Profile, "profile"),
+        (NeedKind::Hold, "hold"),
+        (NeedKind::GateLimit, "gate_limit"),
+        (NeedKind::Memory, "memory"),
+    ]);
+}
+
+fn assert_wire_values<T>(cases: impl IntoIterator<Item = (T, &'static str)>)
+where
+    T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+{
+    for (value, wire) in cases {
+        let string = json!(wire);
+        assert_eq!(serde_json::to_value(&value).unwrap(), string);
+        assert_eq!(
+            serde_json::from_value::<T>(string).unwrap(),
+            value,
+            "{wire}"
         );
-        let mut extended = document.clone();
-        extended["future"] = json!("ignored");
-        let response = decode(&extended).unwrap();
-        assert_eq!(serde_json::to_value(response).unwrap(), document);
     }
 }
 
 #[test]
 fn run_report_carries_its_type_and_result_fields() {
     let run = json!({"type":"run_result","proto":1,"id":"r-1","outcome":"passed","exit_code":0,"waited_ms":0,"wall_ms":1234,"peak_bytes":123_456_789});
+    let report: RunResult = serde_json::from_value(run.clone()).unwrap();
+    assert_eq!(report.outcome, Outcome::Passed);
+    assert_eq!(report.peak_bytes, 123_456_789);
+    assert_eq!(serde_json::to_value(&report).unwrap(), run);
+    let mut extended = run;
+    extended["future"] = json!(1);
     assert_eq!(
-        serde_json::to_value(
-            serde_json::from_value::<airspace_proto::RunResult>(run.clone()).unwrap()
-        )
-        .unwrap(),
-        run
+        serde_json::from_value::<RunResult>(extended).unwrap(),
+        report
     );
 }
 
@@ -271,8 +566,17 @@ fn status_preserves_running_argv_and_other_dashboard_fields() {
         "of":6,"threads":4,"started_at":"2026-12-11T21:40:00Z","mem_current":123,"label":null,
         "argv":["cargo","test",""]
     });
-    let mut empty_argv = running.clone();
-    empty_argv["argv"] = json!([]);
+    let command = json!({
+        "id":"r-2","job":"j-2","kind":"run","repo":null,"gate":null,"step":null,"shard":null,
+        "of":null,"threads":2,"started_at":"2026-12-11T21:40:01Z","mem_current":42,"label":"build",
+        "argv":["make","-j2",""]
+    });
+    let mut empty_shard_argv = running.clone();
+    empty_shard_argv["argv"] = json!([]);
+    let mut empty_command_argv = command.clone();
+    empty_command_argv["id"] = json!("r-3");
+    empty_command_argv["job"] = json!("j-3");
+    empty_command_argv["argv"] = json!([]);
     let queued = json!({
         "position":1,"id":"g-1","job":"j-2","kind":"shard","repo":"/abs","gate":"unit",
         "step":"unit","shard":2,"since":"2026-12-11T21:40:00Z","reason":"resource:mysql","detail":"full",
@@ -290,61 +594,95 @@ fn status_preserves_running_argv_and_other_dashboard_fields() {
             "enforcement":{"state":"advisory","reason":"conflict"},"memory_model":"shadow","pressure":"open",
             "host":{"name":"workstation","threads":32,"busy_threads":31.5,"mem_total":1024,"mem_available":512,
                 "mem_used":512,"psi_mem_some_avg10":0.5,"psi_mem_full_avg10":null},
-            "running":[running,empty_argv],"queued":[queued],"conflicts":[{"name":"dp-referee","active":true}],
+            "running":[running,command,empty_shard_argv,empty_command_argv],"queued":[queued],"conflicts":[{"name":"dp-referee","active":true}],
             "sampled_at":"2026-12-11T21:40:00Z","free_threads":0,"kept_threads":0,"margin_bytes":512,
             "profile":{"name":"desk","source":"default","until":null},
             "holds":{"starts":{"until":null},"threads":[{"purpose":"build","threads":2,"until":"2026-12-11T21:50:00Z"}]},
             "gates":gates,
             "serial":[{"repo":"/abs","entries":1,"proposals":[proposal]}]});
-    assert!(matches!(round_trip(&status), Message::Response(_)));
-    status["running"][0]["future_field"] = json!(true);
-    let response = decode(&status).unwrap();
-    let mut encoded = serde_json::to_value(response).unwrap();
-    assert_eq!(encoded["running"][0]["argv"], json!(["cargo", "test", ""]));
-    assert_eq!(encoded["running"][1]["argv"], json!([]));
+    let Message::Response(Response::Status(decoded)) = round_trip(&status) else {
+        panic!("expected status response");
+    };
     assert_eq!(
-        encoded["running"][0]
-            .as_object_mut()
-            .unwrap()
-            .remove("future_field"),
-        None
+        decoded
+            .running
+            .iter()
+            .map(|entry| entry.kind)
+            .collect::<Vec<_>>(),
+        [JobKind::Shard, JobKind::Run, JobKind::Shard, JobKind::Run]
+    );
+    assert_eq!(decoded.running[0].argv, ["cargo", "test", ""]);
+    assert_eq!(decoded.running[1].argv, ["make", "-j2", ""]);
+    assert_eq!(decoded.running[2].argv, Vec::<String>::new());
+    assert_eq!(decoded.running[3].argv, Vec::<String>::new());
+    assert_extensions(
+        &status,
+        &[
+            "",
+            "/host",
+            "/running/1",
+            "/queued/0/need",
+            "/gates/0/steps/0",
+        ],
     );
 
-    status["running"][0].as_object_mut().unwrap().remove("argv");
-    assert!(decode(&status).is_err());
-    status["running"][0]["argv"] = json!([42]);
-    assert!(decode(&status).is_err());
+    status["holds"]["starts"] = Value::Null;
+    status["profile"] = json!({"name":"gaming","source":"set","until":"2026-12-11T22:40:00Z"});
+    let Message::Response(Response::Status(timed)) = round_trip(&status) else {
+        panic!("expected status response");
+    };
+    assert!(timed.holds.starts.is_none());
+    assert_eq!(timed.profile.until.as_deref(), Some("2026-12-11T22:40:00Z"));
+
+    for index in [0, 1] {
+        let mut invalid = status.clone();
+        invalid["running"][index]
+            .as_object_mut()
+            .unwrap()
+            .remove("argv");
+        assert!(decode(&invalid).is_err(), "{invalid}");
+        invalid["running"][index]["argv"] = json!(["cargo", 42]);
+        assert!(decode(&invalid).is_err(), "{invalid}");
+    }
 }
 
 #[test]
 fn history_preserves_summary_and_series() {
-    assert!(matches!(
-        round_trip(
-            &json!({"type":"history","from":"2026-12-04T00:00:00Z","to":"2026-12-11T00:00:00Z","days":7,
+    let history = json!({"type":"history","from":"2026-12-04T00:00:00Z","to":"2026-12-11T00:00:00Z","days":7,
             "gates":{"count":1,"wall_ms":6000,"one_at_a_time_ms":4000},
             "hourly":[{"hour":"2026-12-11T21:00:00Z","threads":32,"busy_avg":18.5,"held_avg":2.5}],
             "held_windows":[{"purpose":"build","threads":2,"from":"2026-12-11T21:00:00Z","to":null}],
             "waiting_per_day":[{"day":"2026-12-11","waited_ms":1000,"by_reason":{"cpu":1000}}],
             "slowest_units":[{"repo":"/abs","step":"unit","unit":"a","median_ms":4000,"runs":3}],
             "memory":{"mode":"shadow","days_recorded":2,"days_required":7,"paused_starts":0,"waited_starts":1,
-                "stops":[{"ts":"2026-12-11T21:40:00Z","repo":"/abs","step":"unit","job":"j-1","bytes":512}]}})
-        ),
-        Message::Response(_)
+                "stops":[{"ts":"2026-12-11T21:40:00Z","repo":"/abs","step":"unit","job":"j-1","bytes":512}]}});
+    assert!(matches!(
+        round_trip(&history),
+        Message::Response(Response::History(_))
     ));
+    assert_extensions(&history, &["", "/gates", "/hourly/0", "/memory/stops/0"]);
 }
 
 #[test]
 fn log_size_is_an_integer_even_when_empty_or_larger_than_the_read_limit() {
-    for (size, data, eof) in [
-        (0_u64, "", true),
-        (524_289, "one line\n", false),
-        (4_294_967_297, "one line\n", false),
-        (u64::MAX, "one line\n", false),
+    for (size, offset, data, eof) in [
+        (0_u64, 0_u64, "", true),
+        (524_289, 128, "one line\n", false),
+        (4_294_967_297, 4_294_967_296, "x", true),
+        (u64::MAX, 1, "one line\n", false),
     ] {
-        round_trip(&json!({
+        let document = json!({
             "type":"log","id":"g-1","step":"unit","shard":6,"path":"/logs/6",
-            "offset":0,"data":data,"eof":eof,"size_bytes":size
-        }));
+            "offset":offset,"data":data,"eof":eof,"size_bytes":size
+        });
+        let Message::Response(Response::Log(log)) = round_trip(&document) else {
+            panic!("expected log response");
+        };
+        assert_eq!(log.size_bytes, size);
+        assert_eq!(log.offset, offset);
+        assert_eq!(log.data, data);
+        assert_eq!(log.eof, eof);
+        assert_extensions(&document, &[""]);
     }
     let mut invalid = json!({
         "type":"log","id":"g-1","step":"unit","shard":6,"path":"/logs/6",
@@ -356,6 +694,12 @@ fn log_size_is_an_integer_even_when_empty_or_larger_than_the_read_limit() {
     }
     invalid.as_object_mut().unwrap().remove("size_bytes");
     assert!(decode(&invalid).is_err());
+    let overflow = br#"{"type":"log","id":"g-1","step":"unit","shard":6,"path":"/logs/6","offset":0,"data":"","eof":true,"size_bytes":18446744073709551616}
+"#;
+    assert_eq!(
+        read_line(&mut overflow.as_slice()).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
 }
 
 #[test]
@@ -386,8 +730,10 @@ fn framing_bounds_each_line_and_preserves_the_next_message() {
     assert_eq!(MAX_LINE_BYTES, LIMIT);
     let prefix = b"{\"type\":\"cancel\",\"id\":\"";
     let suffix = b"\"}\n";
-    for delta in [0, 1] {
-        let padding = "x".repeat(LIMIT + delta - prefix.len() - suffix.len());
+    for (symbol, delta) in [("x", 0), ("x", 1), ("🦀", 0), ("🦀", 1)] {
+        let padding_bytes = LIMIT + delta - prefix.len() - suffix.len();
+        let padding =
+            symbol.repeat(padding_bytes / symbol.len()) + &"x".repeat(padding_bytes % symbol.len());
         let bytes = [prefix.as_slice(), padding.as_bytes(), suffix.as_slice()].concat();
         let mut reader = BufReader::new(Cursor::new(bytes));
         let decoded = read_line(&mut reader);
@@ -470,10 +816,21 @@ fn exit_codes_match_the_contract() {
         assert_eq!(exit.slug(), Some(expected_slug), "{slug}");
     }
     assert_eq!(ExitCode::Command(128 + 9).code(), 137);
+    assert_eq!(ExitCode::Command(75).code(), 75);
     assert_eq!(ExitCode::Command(75).slug(), None);
     assert_eq!(ExitCode::Success.code(), 0);
     assert_eq!(ExitCode::Success.slug(), None);
     assert_eq!(ExitCode::GateFailed.slug(), Some("gate_failed"));
+}
+
+fn assert_extensions(document: &Value, paths: &[&str]) {
+    for path in paths {
+        let mut extended = document.clone();
+        extended.pointer_mut(path).unwrap()["future"] = json!("ignored");
+        let response = decode(&extended)
+            .unwrap_or_else(|error| panic!("extension at {path:?} in {document}: {error}"));
+        assert_eq!(&serde_json::to_value(response).unwrap(), document);
+    }
 }
 
 fn decode(document: &Value) -> std::io::Result<Message> {

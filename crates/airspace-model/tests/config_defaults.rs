@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
+use std::env;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use airspace_model::{
@@ -74,10 +75,18 @@ fn no_file_resolves_every_published_default() {
         SocketAddr::from((Ipv4Addr::LOCALHOST, 7461))
     );
     assert_eq!(c.dashboard.lan, None);
-    assert_eq!(
-        c.dashboard.token_file.file_name().unwrap(),
-        "dashboard.token"
-    );
+    let configured_dir = |name| {
+        env::var_os(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    let state_dir = configured_dir("AIRSPACE_STATE_DIR").unwrap_or_else(|| {
+        let home_state = configured_dir("XDG_STATE_HOME").unwrap_or_else(|| {
+            PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".local/state")
+        });
+        home_state.join("airspace")
+    });
+    assert_eq!(c.dashboard.token_file, state_dir.join("dashboard.token"));
     assert_eq!(c.ports.range, 20_000..=29_999);
     assert_eq!(c.resources.setup_timeout, Duration::from_secs(300));
     assert_eq!(c.resources.teardown_timeout, Duration::from_secs(120));
@@ -102,6 +111,119 @@ fn no_file_resolves_every_published_default() {
     );
     assert!(c.route.enabled);
     assert_eq!(c.route.heavy, Vec::<String>::new());
+}
+
+const PUBLISHED_DEFAULTS: &str = r#"
+[cpu]
+headroom_threads = "auto"
+window = "10s"
+start_charge = "10s"
+
+[memory]
+mode = "shadow"
+desktop_cushion = "auto"
+growth_horizon = "5s"
+sample_interval = "250ms"
+idle_sample_interval = "1s"
+startup_settle = "2s"
+large_cutoff = "auto"
+unknown_estimate = "auto"
+estimate_percentile = 95
+estimate_margin = "15%"
+estimate_margin_min = "256MiB"
+history_runs = 100
+min_runs_for_tail = 40
+cap_margin = "25%"
+cap_margin_min = "512MiB"
+retry_factor = 1.25
+cap_retries = 1
+
+[pressure]
+window = "2s"
+pause_some = "5%"
+urgent_full = "2%"
+stop_some = "10%"
+stop_windows = 2
+resume_some = "2%"
+resume_windows = 2
+
+[queue]
+backfill_age_limit = "10m"
+client_grace = "30s"
+ready_hold = "2m"
+result_retention = "24h"
+max_requeues = 3
+
+[profile]
+default = "desk"
+
+[profiles.desk]
+keep_cpus = ""
+max_threads = "auto"
+margin = "auto"
+new_work = "start"
+priority = {}
+
+[dashboard]
+enabled = true
+listen = "127.0.0.1:7461"
+lan = ""
+token_file = "auto"
+
+[ports]
+range = "20000-29999"
+
+[resources]
+setup_timeout = "5m"
+teardown_timeout = "2m"
+idle_teardown = "10m"
+
+[gate]
+shard_target = "60s"
+max_shards = "auto"
+unknown_unit_duration = "5s"
+default_timeout = "30m"
+guard = "write"
+guard_max_units = 16
+prove_runs = 3
+
+[stop]
+grace = "10s"
+
+[sampler]
+history_interval = "60s"
+rotate_bytes = "64MiB"
+
+[enforcement]
+mode = "auto"
+recheck = "30s"
+conflicts = [{ name = "dp-referee", socket = "$XDG_RUNTIME_DIR/dp-referee/dp-referee.sock" }]
+
+[route]
+enabled = true
+heavy = []
+"#;
+
+#[test]
+fn automatically_computed_defaults_follow_host_capacity() {
+    for (threads, ram_gib, headroom, cushion, cutoff, unknown, shards) in [
+        (32, 60, 2, 4_509_715_660, 8_375_186_227, 4_509_715_660, 64),
+        (8, 20, 1, 2_147_483_648, 4_294_967_296, 1_503_238_553, 16),
+        (48, 100, 3, 7_516_192_768, 13_958_643_712, 7_516_192_768, 96),
+    ] {
+        let facts = host(threads, ram_gib << 30);
+        let defaults = MachineConfig::resolve(None, &facts).unwrap();
+        let explicit = MachineConfig::resolve(Some(PUBLISHED_DEFAULTS), &facts).unwrap();
+        assert_eq!(explicit, defaults);
+        assert_eq!(defaults.cpu.headroom_threads, headroom);
+        assert_eq!(defaults.memory.desktop_cushion, cushion);
+        assert_eq!(defaults.memory.large_cutoff, cutoff);
+        assert_eq!(defaults.memory.unknown_estimate, unknown);
+        assert_eq!(defaults.gate.max_shards, shards);
+        let desk = defaults.profile("desk").unwrap();
+        assert_eq!(desk.max_threads, threads - headroom);
+        assert_eq!(desk.margin, cushion);
+    }
 }
 
 #[test]
@@ -187,7 +309,7 @@ margin = "8GiB"
     assert_eq!(gaming.max_threads, 12);
     assert_eq!(gaming.margin, 8_589_934_592);
     assert_eq!(gaming.new_work, NewWork::Start);
-    assert!(gaming.priority.is_empty());
+    assert_eq!(gaming.priority, BTreeMap::new());
 
     let configured = MachineConfig::resolve(
         Some(&format!(
@@ -202,6 +324,25 @@ margin = "8GiB"
         gaming.priority,
         BTreeMap::from([("rucode".into(), Priority::Low)])
     );
+}
+
+#[test]
+fn profile_without_a_thread_dial_inherits_desk_and_empty_priority_clears_it() {
+    let input = r#"
+[profiles.desk]
+max_threads = 21
+priority = { dp = "high" }
+
+[profiles.gaming]
+priority = {}
+"#;
+    let config = MachineConfig::resolve(Some(input), host(32, 64_424_509_440)).unwrap();
+    let desk = config.profile("desk").unwrap();
+    let gaming = config.profile("gaming").unwrap();
+    assert_eq!(desk.max_threads, 21);
+    assert_eq!(desk.priority["dp"], Priority::High);
+    assert_eq!(gaming.max_threads, 21);
+    assert_eq!(gaming.priority, BTreeMap::new());
 }
 
 #[test]
@@ -246,6 +387,7 @@ priority = {}
 fn config_errors_name_the_unknown_key_and_its_line() {
     for (input, key, line) in [
         ("sudden = 1\n", "sudden", 1),
+        ("[profile]\ndefualt = 'desk'\n", "defualt", 2),
         (
             "# start\n\n[cpu]\nwindow = '5s'\nwidnow = '5s'\n",
             "widnow",
@@ -265,7 +407,12 @@ fn config_errors_name_the_unknown_key_and_its_line() {
     ] {
         let error = MachineConfig::resolve(Some(input), host(32, 64_424_509_440)).unwrap_err();
         assert_eq!(error.line(), line, "{error}");
-        assert!(error.to_string().contains(key), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("unknown field `{key}`")),
+            "{error}"
+        );
     }
 }
 
@@ -287,5 +434,259 @@ fn config_rejects_malformed_and_invalid_known_values() {
     ] {
         let error = MachineConfig::resolve(Some(input), host(32, 64_424_509_440)).unwrap_err();
         assert!(error.to_string().contains(key), "{error}");
+    }
+}
+
+mod workspace {
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::Path;
+
+    use toml::{Table, Value};
+
+    const PACKAGES: &[(&str, &str, &str)] = &[
+        (
+            "airspace-decl",
+            "airspace-model globset serde toml toml_edit",
+            "proptest tempfile",
+        ),
+        (
+            "airspace-engine",
+            "airspace-decl airspace-gate airspace-host airspace-lint airspace-memory airspace-model \
+             airspace-proto airspace-provision airspace-sched airspace-store jiff",
+            "tempfile",
+        ),
+        (
+            "airspace-gate",
+            "airspace-decl airspace-model",
+            "proptest tempfile",
+        ),
+        (
+            "airspace-host",
+            "airspace-model jiff rustix serde serde_json",
+            "tempfile",
+        ),
+        ("airspace-lint", "airspace-proto globset", "tempfile"),
+        ("airspace-memory", "airspace-model", ""),
+        ("airspace-model", "jiff serde toml", "proptest"),
+        ("airspace-proto", "serde serde_json", ""),
+        (
+            "airspace-provision",
+            "airspace-decl airspace-host airspace-model",
+            "tempfile",
+        ),
+        ("airspace-sched", "airspace-model", "proptest"),
+        (
+            "airspace-server",
+            "airspace-engine airspace-host airspace-model airspace-proto airspace-store rustix",
+            "tempfile",
+        ),
+        (
+            "airspace-store",
+            "airspace-model airspace-proto jiff rustix serde serde_json",
+            "tempfile",
+        ),
+        ("airspace-term", "airspace-proto", "insta"),
+        (
+            "airspaced",
+            "airspace-engine airspace-host airspace-model airspace-server",
+            "",
+        ),
+        (
+            "aspc",
+            "airspace-decl airspace-engine airspace-gate airspace-host airspace-lint airspace-model \
+             airspace-proto airspace-store airspace-term clap jiff rustix serde serde_json",
+            "insta proptest tempfile trycmd",
+        ),
+    ];
+
+    #[test]
+    fn workspace_and_format_settings_match_the_architecture() {
+        let root = workspace_root();
+        let manifest = read_table(&root.join("Cargo.toml"));
+        assert_eq!(
+            manifest,
+            toml::from_str::<Table>(
+                r#"
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+
+[workspace.dependencies]
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+toml = "=1.2.3"
+toml_edit = "=0.25.21"
+clap = { version = "=4.6.10", features = ["derive"] }
+rustix = "=1.1.6"
+globset = "=0.4.22"
+jiff = { version = "=1.1.1", features = ["serde"] }
+tempfile = "=3.27.0"
+insta = "=1.49.0"
+proptest = "=1.12.0"
+trycmd = "=1.2.1"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+"#
+            )
+            .unwrap()
+        );
+        let rustfmt = read_table(&root.join("rustfmt.toml"));
+        assert_eq!(
+            rustfmt,
+            toml::from_str::<Table>(
+                r#"
+style_edition = "2024"
+max_width = 100
+newline_style = "Unix"
+use_field_init_shorthand = true
+use_try_shorthand = true
+"#
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn workspace_members_have_their_final_dependencies_and_inherit_lints() {
+        let crates = workspace_root().join("crates");
+        let directories: BTreeSet<_> = fs::read_dir(&crates)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.path().join("Cargo.toml").is_file())
+            .map(|entry| entry.file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(
+            directories
+                .iter()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>(),
+            PACKAGES.iter().map(|&(name, _, _)| name).collect()
+        );
+
+        let inherited = toml::from_str::<Value>("workspace = true").unwrap();
+        for &(name, runtime, dev) in PACKAGES {
+            let manifest = read_table(&crates.join(name).join("Cargo.toml"));
+            let package = manifest["package"].as_table().unwrap();
+            assert_eq!(package["name"].as_str(), Some(name));
+            for key in ["edition", "rust-version", "version"] {
+                assert_eq!(package[key], inherited, "{name} package.{key}");
+            }
+            assert_eq!(manifest["lints"], inherited, "{name} lints");
+
+            assert_dependencies(&manifest, name, "dependencies", runtime);
+            assert_dependencies(&manifest, name, "dev-dependencies", dev);
+            assert_dependencies(&manifest, name, "build-dependencies", "");
+            assert!(
+                manifest.get("target").is_none(),
+                "{name} target dependencies"
+            );
+        }
+    }
+
+    #[test]
+    fn generated_lockfile_records_every_workspace_package() {
+        let path = workspace_root().join("Cargo.lock");
+        let text = fs::read_to_string(path).unwrap();
+        assert!(text.starts_with("# This file is automatically @generated by Cargo.\n"));
+        let lockfile: Table = toml::from_str(&text).unwrap();
+        assert_eq!(lockfile["version"].as_integer(), Some(4));
+        let local_packages: Vec<_> = lockfile["package"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|package| package.as_table().unwrap())
+            .filter(|package| !package.contains_key("source"))
+            .collect();
+        assert_eq!(local_packages.len(), PACKAGES.len());
+        for &(name, runtime, dev) in PACKAGES {
+            let package = local_packages
+                .iter()
+                .find(|package| package["name"].as_str() == Some(name))
+                .unwrap_or_else(|| panic!("{name} missing from Cargo.lock"));
+            assert_eq!(package["version"].as_str(), Some("0.1.0"), "{name}");
+            let dependencies: BTreeSet<_> = package["dependencies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|dependency| {
+                    dependency
+                        .as_str()
+                        .unwrap()
+                        .split_whitespace()
+                        .next()
+                        .unwrap()
+                })
+                .collect();
+            assert_eq!(
+                dependencies,
+                runtime
+                    .split_whitespace()
+                    .chain(dev.split_whitespace())
+                    .collect(),
+                "{name} Cargo.lock dependencies"
+            );
+        }
+    }
+
+    fn assert_dependencies(manifest: &Table, package: &str, section: &str, expected: &str) {
+        let empty = Table::new();
+        let actual = manifest
+            .get(section)
+            .map_or(&empty, |value| value.as_table().unwrap());
+        assert_eq!(
+            actual.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+            expected.split_whitespace().collect(),
+            "{package} {section}"
+        );
+        for (name, dependency) in actual {
+            let options = dependency.as_table().unwrap();
+            if PACKAGES.iter().any(|&(member, _, _)| member == name) {
+                let path = format!("../{name}");
+                assert_eq!(options.len(), 1, "{package} {name}: {options:?}");
+                assert_eq!(options["path"].as_str(), Some(path.as_str()));
+            } else {
+                let options_expected = match (package, name.as_str()) {
+                    ("airspace-host", "rustix") => {
+                        r#"workspace = true
+features = ["event", "fs", "net", "pipe", "process", "rand", "thread"]"#
+                    }
+                    ("airspace-server", "rustix") => "workspace = true\nfeatures = ['net']",
+                    ("airspace-store", "rustix") => "workspace = true\nfeatures = ['fs']",
+                    ("aspc", "rustix") => {
+                        "workspace = true\nfeatures = ['event', 'net', 'termios']"
+                    }
+                    _ => "workspace = true",
+                };
+                assert_eq!(
+                    options,
+                    &toml::from_str::<Table>(options_expected).unwrap(),
+                    "{package} {name}"
+                );
+            }
+        }
+    }
+
+    fn workspace_root() -> &'static Path {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+    }
+
+    fn read_table(path: &Path) -> Table {
+        let text =
+            fs::read_to_string(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        toml::from_str(&text).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
     }
 }

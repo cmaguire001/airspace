@@ -1,9 +1,11 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use airspace_model::{
-    CounterIds, CpuList, IdSource, JobKind, RequestKind, ThreadRange, WaitReason, class_key_for,
-    fingerprint, format_size, parse_duration, parse_percent, parse_size, parse_until,
+    CounterIds, CpuList, HostSnapshot, IdSource, JobKind, JobSpec, ManifestShard, PressureLine,
+    PressureSample, RequestKind, ThreadRange, WaitReason, WallIds, class_key_for, fingerprint,
+    format_size, parse_duration, parse_percent, parse_size, parse_until,
 };
 use jiff::{Timestamp, ZonedDateTime as Zoned};
 use proptest::prelude::*;
@@ -61,6 +63,8 @@ fn durations_accept_friendly_units_and_reject_larger_units() {
         ("10m", Duration::from_secs(600)),
         ("1h30m", Duration::from_secs(5400)),
         ("250ms", Duration::from_millis(250)),
+        ("1ms250us", Duration::from_micros(1250)),
+        ("125ns", Duration::from_nanos(125)),
         ("24h", Duration::from_secs(86_400)),
     ] {
         assert_eq!(parse_duration(text).unwrap(), expected);
@@ -93,6 +97,7 @@ fn until_is_local_and_rolls_to_tomorrow_only_when_past() {
         ("23:59", "2026-12-12T05:59:00Z"),
         ("2026-12-11T16:01:00-06:00", "2026-12-11T22:01:00Z"),
         ("2026-12-11T22:00:00Z", "2026-12-11T22:00:00Z"),
+        ("2026-12-11T22:00:00.5Z", "2026-12-11T22:00:00.5Z"),
     ] {
         assert_eq!(
             parse_until(text, now.clone()).unwrap().timestamp(),
@@ -100,6 +105,18 @@ fn until_is_local_and_rolls_to_tomorrow_only_when_past() {
             "{text}"
         );
     }
+    let rollover = parse_until("15:40", &now).unwrap();
+    assert_eq!(rollover.date().to_string(), "2026-12-12");
+    assert_eq!(rollover.time().to_string(), "15:40:00");
+    assert_eq!(rollover.time_zone(), now.time_zone());
+
+    let after_minute: Zoned = "2026-12-11T16:00:01-06:00[America/Chicago]"
+        .parse()
+        .unwrap();
+    let rollover = parse_until("16:00", &after_minute).unwrap();
+    assert_eq!(rollover.date().to_string(), "2026-12-12");
+    assert_eq!(rollover.time().to_string(), "16:00:00");
+
     for text in [
         "",
         "1:00",
@@ -206,6 +223,146 @@ fn identifiers_are_deterministic_and_unique_across_concurrent_calls() {
     });
     issued.sort();
     assert_eq!(issued, ["j-0004", "j-0005", "j-0006", "j-0007"]);
+}
+
+#[test]
+fn wall_ids_distinguish_rapid_requests_and_jobs_by_kind() {
+    let ids = WallIds;
+    let mut issued = BTreeSet::new();
+    for _ in 0..16 {
+        for (id, prefix) in [
+            (ids.request_id(RequestKind::Run).to_string(), "r-"),
+            (ids.request_id(RequestKind::Gate).to_string(), "g-"),
+            (ids.job_id(JobKind::Run).to_string(), "j-"),
+            (ids.job_id(JobKind::Shard).to_string(), "j-"),
+        ] {
+            let value = id.strip_prefix(prefix).unwrap();
+            let (_, sequence) = value.rsplit_once('-').unwrap();
+            assert!(sequence.parse::<u64>().unwrap() > 0, "{id}");
+            assert!(issued.insert(id.clone()), "duplicate ID {id}");
+        }
+    }
+}
+
+#[test]
+fn persisted_job_spec_preserves_command_and_shard_context() {
+    let document = r#"
+id = "j-1"
+request = "g-1"
+kind = "shard"
+argv = ["cargo", "test", ""]
+cwd = "/work/airspace"
+env = { RUST_LOG = "debug" }
+threads = { min = 2, max = 8 }
+mem_bytes = 1073741824
+preemptible = true
+rerunnable = false
+label = "test unit"
+client = "dp"
+repo = "/work/airspace"
+repo_name = "airspace"
+gate = "ci"
+step = "unit"
+shard = 2
+seed = 98765
+"#;
+    let job: JobSpec = toml::from_str(document).unwrap();
+    assert_eq!(job.kind, JobKind::Shard);
+    assert_eq!(job.argv, ["cargo", "test", ""]);
+    assert_eq!((job.threads.min, job.threads.max), (2, 8));
+    assert_eq!(job.client.as_deref(), Some("dp"));
+    assert_eq!(job.repo_name.as_deref(), Some("airspace"));
+    assert_eq!(job.seed, 98_765);
+    let encoded = toml::to_string(&job).unwrap();
+    assert_eq!(
+        toml::from_str::<toml::Table>(&encoded).unwrap(),
+        toml::from_str::<toml::Table>(document).unwrap()
+    );
+}
+
+#[test]
+fn shard_manifest_preserves_rendered_environment_and_resource_ports() {
+    let document = r#"
+step = "integration"
+shard = 2
+of = 6
+units = ["./a", "./b"]
+env = { APP_PORT = "20008" }
+port_blocks = { app = 20008, database = 20016 }
+threads = { min = 2, max = 8 }
+seed = 98765
+"#;
+    let shard: ManifestShard = toml::from_str(document).unwrap();
+    assert_eq!(shard.env["APP_PORT"], "20008");
+    assert_eq!(shard.port_blocks["app"], 20_008);
+    assert_eq!(shard.port_blocks["database"], 20_016);
+    let encoded = toml::to_string(&shard).unwrap();
+    assert_eq!(
+        toml::from_str::<toml::Table>(&encoded).unwrap(),
+        toml::from_str::<toml::Table>(document).unwrap()
+    );
+}
+
+#[test]
+fn host_snapshot_preserves_cpu_memory_and_optional_pressure_samples() {
+    let readings = r#"
+sampled_at = "2026-12-11T22:00:00Z"
+cpu_busy = { 0 = 0.25, 3 = 0.75 }
+mem_total = 64424509440
+mem_available = 32212254720
+"#;
+    let pressure = r"
+[psi_memory]
+some = { avg10 = 2.5, total_us = 1001 }
+full = { avg10 = 0.5, total_us = 501 }
+
+[psi_cpu]
+some = { avg10 = 4.25, total_us = 2222 }
+full = { avg10 = 1.25, total_us = 1222 }
+";
+    let document = format!("{readings}{pressure}");
+    let snapshot: HostSnapshot = toml::from_str(&document).unwrap();
+    assert_eq!(snapshot.cpu_busy, BTreeMap::from([(0, 0.25), (3, 0.75)]));
+    assert_eq!(snapshot.mem_total, 64_424_509_440);
+    assert_eq!(snapshot.mem_available, 32_212_254_720);
+    let line = |avg10, total_us| Some(PressureLine { avg10, total_us });
+    assert_eq!(
+        snapshot.psi_memory,
+        PressureSample {
+            some: line(2.5, 1001),
+            full: line(0.5, 501)
+        }
+    );
+    assert_eq!(
+        snapshot.psi_cpu,
+        PressureSample {
+            some: line(4.25, 2222),
+            full: line(1.25, 1222)
+        }
+    );
+    assert_eq!(
+        toml::from_str::<HostSnapshot>(&toml::to_string(&snapshot).unwrap()).unwrap(),
+        snapshot
+    );
+
+    for (pressure, memory) in [
+        ("[psi_memory]\n[psi_cpu]\n", PressureSample::default()),
+        (
+            "[psi_memory]\nsome = { avg10 = 2.5, total_us = 1001 }\n[psi_cpu]\n",
+            PressureSample {
+                some: line(2.5, 1001),
+                full: None,
+            },
+        ),
+    ] {
+        let snapshot: HostSnapshot = toml::from_str(&format!("{readings}{pressure}")).unwrap();
+        assert_eq!(snapshot.psi_memory, memory);
+        assert_eq!(snapshot.psi_cpu, PressureSample::default());
+        assert_eq!(
+            toml::from_str::<HostSnapshot>(&toml::to_string(&snapshot).unwrap()).unwrap(),
+            snapshot
+        );
+    }
 }
 
 #[test]
