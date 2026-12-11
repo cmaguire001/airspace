@@ -1,0 +1,14 @@
+[package]
+name = "airspace-sched"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+airspace-model = { path = "../airspace-model" }
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

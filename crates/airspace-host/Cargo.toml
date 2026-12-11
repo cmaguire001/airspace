@@ -1,0 +1,18 @@
+[package]
+name = "airspace-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+airspace-model = { path = "../airspace-model" }
+jiff.workspace = true
+rustix = { workspace = true, features = ["event", "fs", "net", "pipe", "process", "rand", "thread"] }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

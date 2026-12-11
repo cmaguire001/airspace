@@ -1,0 +1,19 @@
+[package]
+name = "airspace-decl"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+airspace-model = { path = "../airspace-model" }
+globset.workspace = true
+serde.workspace = true
+toml.workspace = true
+toml_edit.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

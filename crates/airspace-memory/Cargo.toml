@@ -1,0 +1,11 @@
+[package]
+name = "airspace-memory"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+airspace-model = { path = "../airspace-model" }
+
+[lints]
+workspace = true

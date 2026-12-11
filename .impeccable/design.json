@@ -1,0 +1,601 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-11T19:10:23Z",
+  "title": "Design System: airspace",
+  "extensions": {
+    "colorMeta": {
+      "ground": {
+        "role": "neutral",
+        "displayName": "Deep Green-Grey Ground",
+        "canonical": "#141B17",
+        "oklch": "oklch(21% 0.013 160)",
+        "tonalRamp": [
+          "#070D09",
+          "#202723",
+          "#3C4440",
+          "#5B645F",
+          "#7C8580",
+          "#9EA8A2",
+          "#C2CCC6",
+          "#E7F1EB"
+        ]
+      },
+      "surface": {
+        "role": "neutral",
+        "displayName": "Panel Green-Grey",
+        "canonical": "#19221D",
+        "oklch": "oklch(24% 0.016 161)",
+        "tonalRamp": [
+          "#060D09",
+          "#1E2822",
+          "#3B453F",
+          "#5A645E",
+          "#7A857F",
+          "#9DA8A2",
+          "#C1CDC6",
+          "#E6F2EB"
+        ]
+      },
+      "raised": {
+        "role": "neutral",
+        "displayName": "Raised Moss",
+        "canonical": "#202B25",
+        "oklch": "oklch(28% 0.019 161)",
+        "tonalRamp": [
+          "#050E09",
+          "#1D2822",
+          "#3A453F",
+          "#58655E",
+          "#79867F",
+          "#9BA9A1",
+          "#BFCDC5",
+          "#E4F3EA"
+        ]
+      },
+      "well": {
+        "role": "neutral",
+        "displayName": "Log Well",
+        "canonical": "#0F1512",
+        "oklch": "oklch(19% 0.011 164)",
+        "tonalRamp": [
+          "#070D0A",
+          "#202724",
+          "#3D4440",
+          "#5C635F",
+          "#7D8480",
+          "#9FA7A3",
+          "#C3CBC7",
+          "#E8F1EC"
+        ]
+      },
+      "line": {
+        "role": "neutral",
+        "displayName": "Hairline",
+        "canonical": "#2A3730",
+        "oklch": "oklch(32% 0.021 161)",
+        "tonalRamp": [
+          "#040E08",
+          "#1C2822",
+          "#38463E",
+          "#57655D",
+          "#78877E",
+          "#9AA9A1",
+          "#BECEC5",
+          "#E3F3EA"
+        ]
+      },
+      "line-2": {
+        "role": "neutral",
+        "displayName": "Control Edge",
+        "canonical": "#37473E",
+        "oklch": "oklch(38% 0.026 160)",
+        "tonalRamp": [
+          "#030E08",
+          "#1A2921",
+          "#36463D",
+          "#55665C",
+          "#76877D",
+          "#98AAA0",
+          "#BCCFC4",
+          "#E1F4E9"
+        ]
+      },
+      "ink": {
+        "role": "neutral",
+        "displayName": "Pale Sage Ink",
+        "canonical": "#DDF0D8",
+        "oklch": "oklch(93% 0.038 139)",
+        "tonalRamp": [
+          "#040F02",
+          "#1B2A18",
+          "#384734",
+          "#566752",
+          "#778873",
+          "#99AB95",
+          "#BDD0B8",
+          "#E2F5DD"
+        ]
+      },
+      "ink-2": {
+        "role": "neutral",
+        "displayName": "Quiet Ink",
+        "canonical": "#A9BEAC",
+        "oklch": "oklch(78% 0.034 149)",
+        "tonalRamp": [
+          "#020F04",
+          "#192A1C",
+          "#354738",
+          "#546757",
+          "#758877",
+          "#97AB9A",
+          "#BAD0BD",
+          "#DFF5E2"
+        ]
+      },
+      "ink-3": {
+        "role": "neutral",
+        "displayName": "Muted Ink",
+        "canonical": "#8A9F90",
+        "oklch": "oklch(68% 0.032 154)",
+        "tonalRamp": [
+          "#020F06",
+          "#182A1E",
+          "#35473A",
+          "#536759",
+          "#74887A",
+          "#96AB9C",
+          "#BAD0C0",
+          "#DFF5E5"
+        ],
+        "terminal": {
+          "index256": 245,
+          "ansi16": "bright black",
+          "noColor": "plain"
+        }
+      },
+      "log-dim": {
+        "role": "neutral",
+        "displayName": "Log Dim",
+        "canonical": "#76897B",
+        "oklch": "oklch(61% 0.030 153)",
+        "tonalRamp": [
+          "#020F06",
+          "#19291E",
+          "#36473B",
+          "#546759",
+          "#75887A",
+          "#97AB9C",
+          "#BBCFC0",
+          "#E0F5E5"
+        ]
+      },
+      "sage": {
+        "role": "primary",
+        "displayName": "Pastel Sage",
+        "canonical": "#A8D5A2",
+        "oklch": "oklch(83% 0.084 142)",
+        "tonalRamp": [
+          "#001000",
+          "#052E02",
+          "#254D21",
+          "#446D3F",
+          "#658F60",
+          "#87B381",
+          "#ABD8A4",
+          "#CFFEC9"
+        ]
+      },
+      "sage-ink": {
+        "role": "primary",
+        "displayName": "Sage Ink",
+        "canonical": "#10190F",
+        "oklch": "oklch(20% 0.024 142)",
+        "tonalRamp": [
+          "#060E05",
+          "#1F281D",
+          "#3B453A",
+          "#5A6558",
+          "#7B8679",
+          "#9DA99B",
+          "#C1CDBF",
+          "#E6F3E4"
+        ]
+      },
+      "run": {
+        "role": "state",
+        "displayName": "Running Green",
+        "canonical": "#8FD08A",
+        "oklch": "oklch(80% 0.117 143)",
+        "tonalRamp": [
+          "#001000",
+          "#002F01",
+          "#0D500D",
+          "#337130",
+          "#559451",
+          "#78B873",
+          "#9BDD96",
+          "#CBFFC7"
+        ],
+        "terminal": {
+          "index256": 114,
+          "ansi16": "bright green",
+          "noColor": "▶ ■"
+        }
+      },
+      "pass": {
+        "role": "state",
+        "displayName": "Passed Pale Green",
+        "canonical": "#B9E4B0",
+        "oklch": "oklch(87% 0.083 140)",
+        "tonalRamp": [
+          "#011000",
+          "#082E01",
+          "#274C20",
+          "#476D3F",
+          "#678F5F",
+          "#89B281",
+          "#ADD7A4",
+          "#D1FDC8"
+        ],
+        "terminal": {
+          "index256": 151,
+          "ansi16": "green",
+          "noColor": "✓"
+        }
+      },
+      "wait": {
+        "role": "state",
+        "displayName": "Waiting Amber",
+        "canonical": "#E9CF8A",
+        "oklch": "oklch(86% 0.092 90)",
+        "tonalRamp": [
+          "#100A00",
+          "#2F2300",
+          "#523F02",
+          "#765E15",
+          "#98803C",
+          "#BCA35F",
+          "#E1C782",
+          "#FFEDBF"
+        ],
+        "terminal": {
+          "index256": 222,
+          "ansi16": "yellow",
+          "noColor": "…"
+        }
+      },
+      "pre": {
+        "role": "state",
+        "displayName": "Preempted Apricot",
+        "canonical": "#E8B08C",
+        "oklch": "oklch(80% 0.082 54)",
+        "tonalRamp": [
+          "#170600",
+          "#3D1A00",
+          "#633411",
+          "#855432",
+          "#A97552",
+          "#CE9774",
+          "#F4BB97",
+          "#FEEADE"
+        ],
+        "terminal": {
+          "index256": 216,
+          "ansi16": "magenta",
+          "noColor": "↺"
+        }
+      },
+      "fail": {
+        "role": "state",
+        "displayName": "Failed Coral",
+        "canonical": "#E08C84",
+        "oklch": "oklch(72% 0.104 26)",
+        "tonalRamp": [
+          "#1F0001",
+          "#4C0206",
+          "#6F2623",
+          "#934741",
+          "#B96861",
+          "#DF8B83",
+          "#FFB3AB",
+          "#FEE9E6"
+        ],
+        "terminal": {
+          "index256": 174,
+          "ansi16": "red",
+          "noColor": "✗"
+        }
+      },
+      "cushion": {
+        "role": "state",
+        "displayName": "Memory Teal",
+        "canonical": "#86C3BA",
+        "oklch": "oklch(77% 0.064 184)",
+        "tonalRamp": [
+          "#000F0C",
+          "#012C28",
+          "#074D46",
+          "#316D66",
+          "#538F87",
+          "#76B3AA",
+          "#9AD7CE",
+          "#BFFDF4"
+        ],
+        "terminal": {
+          "index256": 109,
+          "ansi16": "cyan",
+          "noColor": "┃"
+        }
+      },
+      "idle": {
+        "role": "state",
+        "displayName": "Idle Track",
+        "canonical": "#2C3C33",
+        "oklch": "oklch(34% 0.026 160)",
+        "tonalRamp": [
+          "#020E07",
+          "#1A2921",
+          "#36463D",
+          "#55665C",
+          "#75877D",
+          "#98AA9F",
+          "#BBCFC3",
+          "#E0F4E8"
+        ],
+        "terminal": {
+          "index256": 65,
+          "ansi16": "bright black",
+          "noColor": "·"
+        }
+      }
+    },
+    "typographyMeta": {
+      "display": {
+        "displayName": "Display",
+        "purpose": "The single figure at the centre of the host scope."
+      },
+      "headline": {
+        "displayName": "Headline",
+        "purpose": "Title of a detail screen, such as a gate's name."
+      },
+      "title": {
+        "displayName": "Title",
+        "purpose": "Section headings with a muted count beside them, and profile names."
+      },
+      "lede": {
+        "displayName": "Lede",
+        "purpose": "The one figure that is the point of a screen, followed by comparison bars."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Row text and explanations; tabular numerals."
+      },
+      "label": {
+        "displayName": "Label",
+        "purpose": "Button text."
+      },
+      "caption": {
+        "displayName": "Caption",
+        "purpose": "Hints, sub-lines, the echo bar."
+      },
+      "axis": {
+        "displayName": "Axis",
+        "purpose": "Chart axes and ticks; the smallest text in the system."
+      },
+      "mono": {
+        "displayName": "Mono",
+        "purpose": "Ids, step names, paths, commands, logs and configuration text only."
+      }
+    },
+    "shadows": [
+      {
+        "name": "floating-menu",
+        "value": "0 18px 36px -20px rgba(0,0,0,.75)",
+        "purpose": "The profile menu, the only surface that overlays page content."
+      },
+      {
+        "name": "state-wash",
+        "value": "background rgba(<state>,.06-.08); border or inset ring rgba(<state>,.25-.30)",
+        "purpose": "Flags one row (amber for a new serial-lane proposal, coral for the selected failing shard)."
+      }
+    ],
+    "motion": [
+      {
+        "name": "ease-control",
+        "value": "cubic-bezier(.2,.8,.2,1)",
+        "purpose": "160 ms background and border change on buttons."
+      },
+      {
+        "name": "scope-sweep",
+        "value": "8s linear infinite, rotate 360deg",
+        "purpose": "The host scope sweep; stopped by reduced motion and when contact with the daemon is lost."
+      },
+      {
+        "name": "gate-ping",
+        "value": "scale .7 to 2.6 and opacity .9 to 0 over the first 36% of a 5s cycle, cubic-bezier(.2,.8,.2,1)",
+        "purpose": "A pale-green ring from the passed icon; plays once per passing gate in the product (the design sheet loops it for display). Stopped by reduced motion."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "shell-sm",
+        "value": "480px (shell width)"
+      },
+      {
+        "name": "shell-md",
+        "value": "560px (shell width)"
+      },
+      {
+        "name": "shell-lg",
+        "value": "700px (shell width)"
+      },
+      {
+        "name": "shell-xl",
+        "value": "760px (shell width)"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "At most one per region; none of the built screens needs one, because each exists to be read.",
+      "html": "<button class=\"ds-btn-primary\">Confirm</button>",
+      "css": ".ds-btn-primary{font:500 13px/1 'Inter',system-ui,sans-serif;border-radius:8px;padding:7px 11px;cursor:pointer;white-space:nowrap;transition:background-color .16s cubic-bezier(.2,.8,.2,1),border-color .16s cubic-bezier(.2,.8,.2,1),color .16s;background:#A8D5A2;color:#10190F;border:1px solid #A8D5A2}.ds-btn-primary:hover{background:#BCE2B6}.ds-btn-primary:focus-visible{outline:2px solid #A8D5A2;outline-offset:2px}"
+    },
+    {
+      "name": "Default Button",
+      "kind": "button",
+      "refersTo": "button-default",
+      "description": "A bordered action with no emphasis, such as 'Move to front'.",
+      "html": "<button class=\"ds-btn\">Move to front</button>",
+      "css": ".ds-btn{font:500 13px/1 'Inter',system-ui,sans-serif;border-radius:8px;padding:7px 11px;cursor:pointer;white-space:nowrap;transition:background-color .16s cubic-bezier(.2,.8,.2,1),border-color .16s cubic-bezier(.2,.8,.2,1),color .16s;background:transparent;color:#DDF0D8;border:1px solid #37473E}.ds-btn:hover{background:#202B25;border-color:#4A5D52}.ds-btn:focus-visible{outline:2px solid #A8D5A2;outline-offset:2px}"
+    },
+    {
+      "name": "Quiet Button",
+      "kind": "button",
+      "refersTo": "button-quiet",
+      "description": "Borderless dismissal or cancellation; turns coral on hover.",
+      "html": "<button class=\"ds-btn-quiet\">Cancel</button>",
+      "css": ".ds-btn-quiet{font:500 13px/1 'Inter',system-ui,sans-serif;border-radius:8px;padding:7px 11px;cursor:pointer;white-space:nowrap;transition:background-color .16s cubic-bezier(.2,.8,.2,1),border-color .16s cubic-bezier(.2,.8,.2,1),color .16s;background:transparent;color:#8A9F90;border:1px solid transparent;padding-inline:8px}.ds-btn-quiet:hover{color:#E08C84;background:rgba(224,140,132,.08)}.ds-btn-quiet:focus-visible{outline:2px solid #A8D5A2;outline-offset:2px}"
+    },
+    {
+      "name": "Section Tabs",
+      "kind": "nav",
+      "refersTo": "tab",
+      "description": "Header navigation; the current tab is raised with a sage inset underline.",
+      "html": "<nav class=\"ds-tabs\"><a href=\"#now\" aria-current=\"page\">Now</a><a href=\"#gates\">Gates</a><a href=\"#profiles\">Profiles</a><a href=\"#history\">History</a></nav>",
+      "css": ".ds-tabs{display:flex;gap:2px;font:13px 'Inter',system-ui,sans-serif}.ds-tabs a{padding:6px 10px;border-radius:7px;color:#A9BEAC;text-decoration:none}.ds-tabs a:hover{color:#DDF0D8;background:#202B25}.ds-tabs a[aria-current]{color:#DDF0D8;background:#202B25;box-shadow:inset 0 -2px 0 #A8D5A2}.ds-tabs a:focus-visible{outline:2px solid #A8D5A2;outline-offset:2px}"
+    },
+    {
+      "name": "Segmented Control",
+      "kind": "custom",
+      "refersTo": "segmented-option",
+      "description": "Pick one of two to four text options, used for enumerations and the profile menu's \"for\" row.",
+      "html": "<span class=\"ds-seg\"><button aria-pressed=\"false\">Starts</button><button aria-pressed=\"true\">Hold heavy</button><button aria-pressed=\"false\">Hold all</button></span>",
+      "css": ".ds-seg{display:inline-flex;border:1px solid #37473E;border-radius:8px;padding:2px;gap:2px}.ds-seg button{font:500 12.5px/1 'Inter',system-ui,sans-serif;border:0;border-radius:6px;padding:6px 10px;background:transparent;color:#A9BEAC;cursor:pointer}.ds-seg button:hover{background:#202B25}.ds-seg button[aria-pressed=true]{background:#202B25;color:#DDF0D8;box-shadow:inset 0 0 0 1px #37473E}.ds-seg button:focus-visible{outline:2px solid #A8D5A2;outline-offset:2px}"
+    },
+    {
+      "name": "Stepper",
+      "kind": "custom",
+      "refersTo": "button-default",
+      "description": "Adjust a number such as threads or the memory margin.",
+      "html": "<span class=\"ds-step\"><button aria-label=\"Fewer threads\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 16 16\" aria-hidden=\"true\"><path d=\"M4 8h8\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.6\" stroke-linecap=\"round\"/></svg></button><span>4 threads</span><button aria-label=\"More threads\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 16 16\" aria-hidden=\"true\"><path d=\"M8 4v8M4 8h8\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.6\" stroke-linecap=\"round\"/></svg></button></span>",
+      "css": ".ds-step{display:inline-flex;align-items:center;border:1px solid #37473E;border-radius:8px;overflow:hidden;font:13px 'Inter',system-ui,sans-serif;color:#DDF0D8}.ds-step button{display:inline-flex;border:0;background:transparent;color:#A9BEAC;padding:6px 8px;cursor:pointer}.ds-step button:hover{background:#202B25}.ds-step button:focus-visible{outline:2px solid #A8D5A2;outline-offset:-2px}.ds-step span{padding:0 8px;min-width:76px;text-align:center;border-inline:1px solid #2A3730;line-height:28px;font-variant-numeric:tabular-nums}"
+    },
+    {
+      "name": "Running Row",
+      "kind": "custom",
+      "refersTo": "panel",
+      "description": "A hairline row with state icon, head line and a progress strip of units.",
+      "html": "<div class=\"ds-row\"><span class=\"ds-ri\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 16 16\" aria-hidden=\"true\"><circle cx=\"8\" cy=\"8\" r=\"6\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.6\"/><path d=\"M8 8 L6.3 3.3 A5 5 0 0 1 12.3 5.5 Z\" fill=\"currentColor\"/></svg></span><div><div class=\"ds-head\"><b>cc-plugins</b><span class=\"ds-what\">unit</span><code>g-91c0</code><span class=\"ds-t\">2m 31s</span></div><div class=\"ds-line\"><code>go</code><span class=\"ds-strip\"><i class=\"p\"></i><i class=\"p\"></i><i class=\"p\"></i><i class=\"p\"></i><i class=\"r\"></i><i class=\"f\"></i><i class=\"q\"></i><i class=\"q\"></i><i class=\"q\"></i></span><span class=\"ds-say\">4 passed · 1 running · shard 6 failed, rechecks alone after</span></div></div></div>",
+      "css": ".ds-row{display:grid;grid-template-columns:18px minmax(0,1fr);gap:10px;padding:13px 0 14px;border-top:1px solid #2A3730;border-bottom:1px solid #2A3730;font:14px/1.45 'Inter',system-ui,sans-serif;color:#DDF0D8;font-variant-numeric:tabular-nums}.ds-ri{color:#8FD08A;margin-top:2px}.ds-head{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}.ds-head b{font-weight:600}.ds-what{color:#A9BEAC}.ds-head code{font:12px 'JetBrains Mono',ui-monospace,monospace;color:#8A9F90}.ds-t{margin-left:auto;color:#A9BEAC;font-size:13px}.ds-line{display:grid;grid-template-columns:56px auto minmax(0,1fr);align-items:center;gap:10px;margin-top:9px;font-size:13px}.ds-line code{font:12px 'JetBrains Mono',ui-monospace,monospace;color:#A9BEAC}.ds-say{color:#8A9F90;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.ds-strip{display:flex;gap:3px}.ds-strip i{width:14px;height:8px;border-radius:2px;background:#2C3C33}.ds-strip .p{background:#B9E4B0}.ds-strip .f{background:#E08C84}.ds-strip .r{background:linear-gradient(90deg,#8FD08A 58%,#4C7A4A 58%)}.ds-strip .q{background:transparent;box-shadow:inset 0 0 0 1px #37473E}"
+    },
+    {
+      "name": "Waiting Row",
+      "kind": "custom",
+      "refersTo": "panel",
+      "description": "A wait drawn as the resource it needs: pips for each unit, the holder, and an estimate.",
+      "html": "<div class=\"ds-wrow\"><span class=\"ds-wi\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 16 16\" aria-hidden=\"true\"><circle cx=\"8\" cy=\"8\" r=\"5.6\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.6\" stroke-dasharray=\"2.2 2.6\" stroke-linecap=\"round\"/><circle cx=\"8\" cy=\"2.4\" r=\"1.4\" fill=\"currentColor\"/></svg></span><div><div class=\"ds-whead\"><b>reviewdesk</b><span>check</span><code>g-a210</code><em>waiting 1m 40s</em></div><div class=\"ds-need\" aria-label=\"Needs a mysql instance; all 4 held by g-7f3a; about 2 min\"><code>mysql</code><span class=\"ds-pips\"><i></i><i></i><i></i><i></i></span><code class=\"ds-by\">g-7f3a</code><em>~2 min</em></div></div></div>",
+      "css": ".ds-wrow{display:grid;grid-template-columns:18px minmax(0,1fr);gap:10px;padding:13px 0 14px;border-top:1px solid #2A3730;border-bottom:1px solid #2A3730;font:14px/1.45 'Inter',system-ui,sans-serif;color:#DDF0D8}.ds-wi{color:#E9CF8A;margin-top:2px}.ds-whead{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}.ds-whead b{font-weight:600}.ds-whead span{color:#A9BEAC}.ds-whead code{font:12px 'JetBrains Mono',ui-monospace,monospace;color:#8A9F90}.ds-whead em{font-style:normal;margin-left:auto;color:#A9BEAC;font-size:13px}.ds-wrow p{margin:6px 0 0;color:#A9BEAC;max-width:60ch}.ds-wrow p b{color:#E9CF8A;font-weight:500}.ds-need{display:flex;align-items:center;gap:9px;margin-top:7px;font-size:12.5px;color:#A9BEAC}.ds-need code{font:12px 'JetBrains Mono',ui-monospace,monospace}.ds-need .ds-by{color:#8A9F90}.ds-need em{font-style:normal;color:#E9CF8A}.ds-pips{display:inline-flex;gap:3px}.ds-pips i{width:10px;height:10px;border-radius:2px;background:#8FD08A;opacity:.85}"
+    },
+    {
+      "name": "Echo Bar",
+      "kind": "custom",
+      "refersTo": "echo-bar",
+      "description": "Closes every screen; shows the aspc command of the focused control, with a keycap hint \"c copy\".",
+      "html": "<div class=\"ds-echo\"><code>aspc profile use gaming --for 2h</code><span class=\"ds-hint\"><kbd>c</kbd>copy</span></div>",
+      "css": ".ds-echo{display:flex;align-items:center;gap:10px;padding:10px 16px;border-top:1px solid #2A3730;background:#19221D;font:12.5px 'Inter',system-ui,sans-serif;color:#8A9F90}.ds-echo code{font:12.5px 'JetBrains Mono',ui-monospace,monospace;color:#DDF0D8;background:#202B25;border:1px solid #37473E;border-radius:6px;padding:3px 8px;white-space:nowrap}.ds-hint{margin-left:auto}.ds-hint kbd{font:500 11.5px/1.5 'JetBrains Mono',ui-monospace,monospace;border:1px solid #37473E;border-bottom-width:2px;border-radius:4px;padding:0 5px;color:#A9BEAC;margin-right:5px}"
+    },
+    {
+      "name": "Host Scope",
+      "kind": "custom",
+      "refersTo": "panel",
+      "description": "The signature object: 32 thread segments, a memory arc, a margin tick and an 8-second sweep.",
+      "html": "<svg class=\"ds-ring\" viewBox=\"0 0 200 200\" role=\"img\" aria-label=\"32 threads: 21 busy, 10 kept or held, 1 free\"><defs><linearGradient id=\"ds-fade\" gradientUnits=\"userSpaceOnUse\" x1=\"100\" y1=\"8\" x2=\"52\" y2=\"22\"><stop offset=\"0\" stop-color=\"#A8D5A2\" stop-opacity=\".32\"/><stop offset=\"1\" stop-color=\"#A8D5A2\" stop-opacity=\"0\"/></linearGradient></defs><g><path class=\"ds-t ds-keep\" d=\"M101.77 8.02A92 92 0 0 1 116.21 9.44L113.39 25.19A76 76 0 0 0 101.46 24.01Z\"/><path class=\"ds-t ds-keep\" d=\"M119.68 10.13A92 92 0 0 1 133.57 14.34L127.73 29.24A76 76 0 0 0 116.26 25.76Z\"/><path class=\"ds-t ds-busy\" style=\"fill-opacity:0.79\" d=\"M136.83 15.69A92 92 0 0 1 149.63 22.54L141.0 36.01A76 76 0 0 0 130.43 30.36Z\"/><path class=\"ds-t ds-busy\" style=\"fill-opacity:0.66\" d=\"M152.57 24.5A92 92 0 0 1 163.79 33.71L152.7 45.24A76 76 0 0 0 143.43 37.63Z\"/><path class=\"ds-t ds-busy\" style=\"fill-opacity:0.96\" d=\"M166.29 36.21A92 92 0 0 1 175.5 47.43L162.37 56.57A76 76 0 0 0 154.76 47.3Z\"/><path class=\"ds-t ds-busy\" style=\"fill-opacity:0.83\" d=\"M177.46 50.37A92 92 0 0 1 184.31 63.17L169.64 69.57A76 76 0 0 0 163.99 59.0Z\"/><path class=\"ds-t ds-busy\" style=\"fill-opacity:0.70\" d=\"M185.66 66.43A92 92 0 0 1 189.87 80.32L174.24 83.74A76 76 0 0 0 170.76 72.27Z\"/><path class=\"ds-t ds-busy\" style=\"fill-opacity:1.00\" d=\"M190.56 83.79A92 92 0 0 1 191.98 98.23L175.99 98.54A76 76 0 0 0 174.81 86.61Z\"/><path class=\"ds-t ds-busy\" style=\"fill-opacity:0.87\" d=\"M191.98 101.77A92 92 0 0 1 190.56 116.21L174.81 113.39A76 76 0 0 0 175.99 101.46Z\"/><path class=\"ds-t ds-busy\" style=\"fill-opacity:0.75\" d=\"M189.87 119.68A92 92 0 0 1 185.66 133.57L170.76 127.73A76 76 0 0 0 174.24 116.26Z\"/><path class=\"ds-t ds-busy\" style=\"fill-opacity:0.62\" d=\"M184.31 136.83A92 92 0 0 1 177.46 149.63L163.99 141.0A76 76 0 0 0 169.64 130.43Z\"/><path class=\"ds-t ds-busy\" style=\"fill-opacity:0.92\" d=\"M175.5 152.57A92 92 0 0 1 166.29 163.79L154.76 152.7A76 76 0 0 0 162.37 143.43Z\"/><path class=\"ds-t ds-busy\" style=\"fill-opacity:0.79\" d=\"M163.79 166.29A92 92 0 0 1 152.57 175.5L143.43 162.37A76 76 0 0 0 152.7 154.76Z\"/><path class=\"ds-t\" d=\"M149.63 177.46A92 92 0 0 1 136.83 184.31L130.43 169.64A76 76 0 0 0 141.0 163.99Z\"/><path class=\"ds-t ds-busy\" style=\"fill-opacity:0.96\" d=\"M133.57 185.66A92 92 0 0 1 119.68 189.87L116.26 174.24A76 76 0 0 0 127.73 170.76Z\"/><path class=\"ds-t ds-busy\" style=\"fill-opacity:0.83\" d=\"M116.21 190.56A92 92 0 0 1 101.77 191.98L101.46 175.99A76 76 0 0 0 113.39 174.81Z\"/><path class=\"ds-t ds-busy\" style=\"fill-opacity:0.70\" d=\"M98.23 191.98A92 92 0 0 1 83.79 190.56L86.61 174.81A76 76 0 0 0 98.54 175.99Z\"/><path class=\"ds-t ds-busy\" style=\"fill-opacity:1.00\" d=\"M80.32 189.87A92 92 0 0 1 66.43 185.66L72.27 170.76A76 76 0 0 0 83.74 174.24Z\"/><path class=\"ds-t ds-busy\" style=\"fill-opacity:0.87\" d=\"M63.17 184.31A92 92 0 0 1 50.37 177.46L59.0 163.99A76 76 0 0 0 69.57 169.64Z\"/><path class=\"ds-t ds-busy\" style=\"fill-opacity:0.75\" d=\"M47.43 175.5A92 92 0 0 1 36.21 166.29L47.3 154.76A76 76 0 0 0 56.57 162.37Z\"/><path class=\"ds-t ds-busy\" style=\"fill-opacity:0.62\" d=\"M33.71 163.79A92 92 0 0 1 24.5 152.57L37.63 143.43A76 76 0 0 0 45.24 152.7Z\"/><path class=\"ds-t ds-busy\" style=\"fill-opacity:0.92\" d=\"M22.54 149.63A92 92 0 0 1 15.69 136.83L30.36 130.43A76 76 0 0 0 36.01 141.0Z\"/><path class=\"ds-t ds-busy\" style=\"fill-opacity:0.79\" d=\"M14.34 133.57A92 92 0 0 1 10.13 119.68L25.76 116.26A76 76 0 0 0 29.24 127.73Z\"/><path class=\"ds-t ds-busy\" style=\"fill-opacity:0.66\" d=\"M9.44 116.21A92 92 0 0 1 8.02 101.77L24.01 101.46A76 76 0 0 0 25.19 113.39Z\"/><path class=\"ds-t ds-keep\" d=\"M8.02 98.23A92 92 0 0 1 9.44 83.79L25.19 86.61A76 76 0 0 0 24.01 98.54Z\"/><path class=\"ds-t ds-keep\" d=\"M10.13 80.32A92 92 0 0 1 14.34 66.43L29.24 72.27A76 76 0 0 0 25.76 83.74Z\"/><path class=\"ds-t ds-keep\" d=\"M15.69 63.17A92 92 0 0 1 22.54 50.37L36.01 59.0A76 76 0 0 0 30.36 69.57Z\"/><path class=\"ds-t ds-keep\" d=\"M24.5 47.43A92 92 0 0 1 33.71 36.21L45.24 47.3A76 76 0 0 0 37.63 56.57Z\"/><path class=\"ds-t ds-keep\" d=\"M36.21 33.71A92 92 0 0 1 47.43 24.5L56.57 37.63A76 76 0 0 0 47.3 45.24Z\"/><path class=\"ds-t ds-keep\" d=\"M50.37 22.54A92 92 0 0 1 63.17 15.69L69.57 30.36A76 76 0 0 0 59.0 36.01Z\"/><path class=\"ds-t ds-keep\" d=\"M66.43 14.34A92 92 0 0 1 80.32 10.13L83.74 25.76A76 76 0 0 0 72.27 29.24Z\"/><path class=\"ds-t ds-keep\" d=\"M83.79 9.44A92 92 0 0 1 98.23 8.02L98.54 24.01A76 76 0 0 0 86.61 25.19Z\"/></g><circle cx=\"100\" cy=\"100\" r=\"62\" fill=\"none\" stroke=\"#2C3C33\" stroke-width=\"7\"/><circle cx=\"100\" cy=\"100\" r=\"62\" fill=\"none\" stroke=\"#86C3BA\" stroke-width=\"7\" stroke-dasharray=\"221.4 389.6\" transform=\"rotate(-90 100 100)\"/><line x1=\"76.16\" y1=\"49.33\" x2=\"71.05\" y2=\"38.47\" stroke=\"#E9CF8A\" stroke-width=\"2.4\"/><g class=\"ds-sweep\"><path d=\"M100 100 L40.86 29.52 A92 92 0 0 1 100 8 Z\" fill=\"url(#ds-fade)\"/><line x1=\"100\" y1=\"100\" x2=\"100\" y2=\"8\" stroke=\"#A8D5A2\" stroke-width=\"1.2\" stroke-opacity=\".7\"/></g><text class=\"ds-big\" x=\"100\" y=\"106\" text-anchor=\"middle\">1</text><text class=\"ds-small\" x=\"100\" y=\"124\" text-anchor=\"middle\">free for the queue</text></svg>",
+      "css": ".ds-ring{width:200px;height:200px;overflow:visible;display:block}.ds-t{fill:#2C3C33}.ds-busy{fill:#8FD08A}.ds-keep{fill:transparent;stroke:#A8D5A2;stroke-width:1.4}.ds-sweep{transform-origin:100px 100px;animation:ds-sweep 8s linear infinite}@keyframes ds-sweep{to{transform:rotate(360deg)}}@media (prefers-reduced-motion:reduce){.ds-sweep{animation:none}}.ds-big{font:600 30px 'Inter',system-ui,sans-serif;fill:#DDF0D8;letter-spacing:-0.02em}.ds-small{font:12px 'Inter',system-ui,sans-serif;fill:#8A9F90}"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Calm Radar Room",
+    "overview": "airspace is one machine seen from above. The host is drawn as a scope: thirty-two segments, one per processor thread, with a slow sweep passing over them. Everything else on the page is hairline rows of short labels, counts and small marks on a deep green-grey ground. The mood is quiet attention, closer to a harbour-master's desk than to a monitoring wall. Nothing glows, nothing is neon, and no surface is pure black; the product is read for long stretches, often on a phone over a remote connection, and must stay easy on the eye.\n\nThree beliefs shape every screen. The host is a place, so it is drawn as one rather than summarised in tiles. Every wait shows the resource it needs as pips (filled for free, amber outline for missing) and when it should clear, so no screen asks a person to decode a status code or read a paragraph. Show, don't tell: if a mark, count or bar can carry it, no sentence does. Every control shows the command it stands for, so the dashboard teaches the command line and agents and people do the same things by the same path. Pastel sage is the only accent; state is carried by a small family of soft pastels, mostly as colour on text, icons and thin bars, almost never as filled backgrounds.\n\nThe identity (the scope icon, the sage and green-grey pairing, the sans wordmark) was pinned by the owner on 2026-12-11 and is recorded here as built, not re-decided. Dark is the only built theme; a light variant is defined on the identity sheet but no screen implements it.",
+    "keyCharacteristics": [
+      "Deep green-grey ground with tonal layers (ground, surface, raised) separated by one-pixel hairlines; no pure black, no neon, no glow.",
+      "One accent (pastel sage). State is a pastel family: green running, pale green passed, amber waiting, apricot preempted, coral failed, teal memory.",
+      "One sans family for everything; monospace only for ids, paths, logs, commands and configuration text.",
+      "Hairline rows, not cards. One level of container (the panel), never a card inside a card.",
+      "A segmented host scope is the focal object; an echo bar at the foot of each screen shows the command behind the focused control.",
+      "Motion is rare and meaningful: the scope sweep and one ping when a gate passes. The header mark is still.",
+      "Each setting lives in one place, and a row shows its controls only on hover or keyboard focus."
+    ],
+    "rules": [
+      {
+        "name": "The One Voice Rule",
+        "body": "Pastel sage is the only accent. A second accent hue is never introduced; new meaning is expressed with a state colour, a shape or a mark.",
+        "section": "colors"
+      },
+      {
+        "name": "The Colour-On-Text Rule",
+        "body": "State colour lands on text, icons and thin marks (strips, bars, ring segments). Filled state backgrounds are limited to a 6 to 8 percent wash of the state colour with a 25 to 30 percent hairline, used to flag one row (a new serial-lane proposal in amber, the selected failing shard in coral). In the terminal, colour is on text only and a background is never painted.",
+        "section": "colors"
+      },
+      {
+        "name": "The Terminal Colour Rule",
+        "body": "Each state has a fixed terminal mapping, with a 16-colour fallback and a no-colour fallback in which the glyph carries the state. Passed is index 151 (green, `✓`); running and busy is 114 (bright green, `▶ ■`); waiting is 222 (yellow, `…`); preempted is 216 (magenta, `↺`); failed is 174 (red, `✗`); idle is 65 (bright black, `·`); memory cushion is 109 (cyan, `┃`); labels are 245 (bright black, plain). With NO_COLOR set, state must still be readable from glyphs alone. Glyphs are native to the terminal; the dashboard never uses them as icons.",
+        "section": "colors"
+      },
+      {
+        "name": "The Tonal Layer Rule",
+        "body": "Depth comes from ground, surface and raised, in that order, with a hairline between layers. A new surface picks one of these three rather than a new shade.",
+        "section": "colors"
+      },
+      {
+        "name": "The Mono Is For Copying Rule",
+        "body": "Monospace appears only on ids, step names, paths, commands, logs and configuration text. A label, a heading, a number in prose or a timeline row label is sans. Monospace text renders with ligatures off (font-variant-ligatures none plus \"liga\" 0, \"calt\" 0), so a log line or command shows its literal characters; declare it after any font shorthand, which resets both properties.",
+        "section": "typography"
+      },
+      {
+        "name": "The Sentence Case Rule",
+        "body": "All interface text is sentence case at its natural size. There are no uppercase tracked labels; hierarchy is made with weight, size and ink tone.",
+        "section": "typography"
+      },
+      {
+        "name": "The Flat-Until-Floating Rule",
+        "body": "A surface casts a shadow only if it overlays other content and can be dismissed (the profile menu). Everything that lives in the page flow is flat.",
+        "section": "elevation"
+      },
+      {
+        "name": "The Inset Mark Rule",
+        "body": "Selection and current state use inset marks: a 2px sage inset underline on the current tab, an inset hairline ring on a pressed segment. They never use an outer glow.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "**Do** show every wait as its resource, pips, holder and estimate (\"mysql ■■■■ g-7f3a ~2 min\"), and keep the full sentence for the aria-label.",
+      "**Do** pair every control with the `aspc` command it runs, shown in the echo bar at the foot of the screen; hide the bar only below 480px of shell width.",
+      "**Do** treat a profile as a set of dials (CPUs kept free, a cap on airspace's threads, the memory margin, whether new work may start, per-repo priority), switched by hand, with an optional timer that returns to `desk`. Offer \"Until I switch back\" as well as timed options.",
+      "**Do** require a token for every change, and say so plainly in the view-only state; viewing is open wherever the dashboard is served.",
+      "**Do** use the sage focus outline (2px, offset 2px) on every interactive element.",
+      "**Do** key every mark on the scope in a legend beside it, with a swatch of the same shape, so the drawing and the legend can never promise different things.",
+      "**Do** keep live motion to the scope sweep (8 seconds, linear) and one ping (a pale-green ring that grows and fades over about 1.8 seconds) when a gate passes. Stop the sweep when contact with the daemon is lost, and both under reduced motion. The header mark is still.",
+      "**Do** give each setting one home: switching profiles and holding threads in the header menu, a profile's dials on Profiles, machine-wide settings under the profile list, memory enforcement beside its evidence in History.",
+      "**Do** show a row's actions only on hover or keyboard focus, and write state in short counts (\"5/9\") rather than sentences.",
+      "**Do** keep text at or above 4.5:1 against its background (disabled controls are exempt, and say why they are disabled in words), and keep the smallest text at 11.5px.",
+      "**Do** self-host fonts in the daemon binary and keep monospace for things a person copies."
+    ],
+    "donts": [
+      "**Don't** build a grid of stat tiles with sparklines and chips; the host is drawn as the scope and numbers sit beside the mark they count.",
+      "**Don't** nest a card inside a card. Rows are hairline-divided; a panel is the only container.",
+      "**Don't** add a second accent colour, pure black, neon or glow. The darkest surface is Log Well (#0F1512), reserved for machine text.",
+      "**Don't** fill a surface with a state colour; state is colour on text, icons and thin marks, with the single wash described above.",
+      "**Don't** use monospace for headings, labels, prose numbers or timeline row labels.",
+      "**Don't** use a drop shadow on anything that sits in the page flow.",
+      "**Don't** let a control exist without a command. If `aspc` cannot do it, the dashboard does not offer it.",
+      "**Don't** change profiles automatically; there is no game or idle detection, only a person's hand and an optional timer.",
+      "**Don't** let a wait appear without a reason, or a status be a bare word.",
+      "**Don't** load a font or any asset from the network.",
+      "**Don't** add intro paragraphs, helper sentences under settings, or prose that explains what a mark already shows; a plan is a row of steps, a comparison is two bars, a reach setting is a set of chips."
+    ]
+  }
+}

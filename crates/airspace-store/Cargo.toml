@@ -1,0 +1,19 @@
+[package]
+name = "airspace-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+airspace-model = { path = "../airspace-model" }
+airspace-proto = { path = "../airspace-proto" }
+jiff.workspace = true
+rustix = { workspace = true, features = ["fs"] }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,14 @@
+[package]
+name = "airspaced"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+airspace-engine = { path = "../airspace-engine" }
+airspace-host = { path = "../airspace-host" }
+airspace-model = { path = "../airspace-model" }
+airspace-server = { path = "../airspace-server" }
+
+[lints]
+workspace = true

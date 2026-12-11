@@ -1,0 +1,107 @@
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExitCode {
+    Success,
+    GateFailed,
+    LintFailed,
+    ProveFailed,
+    DoctorFailed,
+    TooLate,
+    Usage,
+    UnknownId,
+    UnknownProfile,
+    DeclInvalid,
+    DaemonUnreachable,
+    Internal,
+    ResourceInterrupted,
+    Queued,
+    Preempted,
+    VersionSkew,
+    Deadline,
+    SpawnFailed,
+    NotExecutable,
+    NotFound,
+    Cancelled,
+    Command(i32),
+}
+
+impl ExitCode {
+    pub const fn code(self) -> i32 {
+        match self {
+            Self::Success => 0,
+            Self::GateFailed
+            | Self::LintFailed
+            | Self::ProveFailed
+            | Self::DoctorFailed
+            | Self::TooLate => 1,
+            Self::Usage | Self::UnknownId | Self::UnknownProfile => 64,
+            Self::DeclInvalid => 65,
+            Self::DaemonUnreachable => 69,
+            Self::Internal => 70,
+            Self::ResourceInterrupted => 71,
+            Self::Queued => 75,
+            Self::Preempted => 76,
+            Self::VersionSkew => 78,
+            Self::Deadline => 124,
+            Self::SpawnFailed => 125,
+            Self::NotExecutable => 126,
+            Self::NotFound => 127,
+            Self::Cancelled => 130,
+            Self::Command(code) => code,
+        }
+    }
+
+    pub const fn slug(self) -> Option<&'static str> {
+        match self {
+            Self::Success | Self::Command(_) => None,
+            Self::GateFailed => Some("gate_failed"),
+            Self::LintFailed => Some("lint_failed"),
+            Self::ProveFailed => Some("prove_failed"),
+            Self::DoctorFailed => Some("doctor_failed"),
+            Self::TooLate => Some("too_late"),
+            Self::Usage => Some("usage"),
+            Self::UnknownId => Some("unknown_id"),
+            Self::UnknownProfile => Some("unknown_profile"),
+            Self::DeclInvalid => Some("decl_invalid"),
+            Self::DaemonUnreachable => Some("daemon_unreachable"),
+            Self::Internal => Some("internal"),
+            Self::ResourceInterrupted => Some("resource_interrupted"),
+            Self::Queued => Some("queued"),
+            Self::Preempted => Some("preempted"),
+            Self::VersionSkew => Some("version_skew"),
+            Self::Deadline => Some("deadline"),
+            Self::SpawnFailed => Some("spawn_failed"),
+            Self::NotExecutable => Some("not_executable"),
+            Self::NotFound => Some("not_found"),
+            Self::Cancelled => Some("cancelled"),
+        }
+    }
+
+    pub fn for_error_code(slug: &str) -> Self {
+        match slug {
+            "gate_failed" => Self::GateFailed,
+            "lint_failed" => Self::LintFailed,
+            "prove_failed" => Self::ProveFailed,
+            "doctor_failed" => Self::DoctorFailed,
+            "too_late" => Self::TooLate,
+            "usage" | "bad_request" => Self::Usage,
+            "unknown_id" => Self::UnknownId,
+            "unknown_profile" => Self::UnknownProfile,
+            "decl_invalid" => Self::DeclInvalid,
+            "daemon_unreachable" => Self::DaemonUnreachable,
+            "resource_interrupted" => Self::ResourceInterrupted,
+            "queued" => Self::Queued,
+            "preempted" => Self::Preempted,
+            "version_skew" => Self::VersionSkew,
+            "deadline" => Self::Deadline,
+            "spawn_failed" => Self::SpawnFailed,
+            "not_executable" => Self::NotExecutable,
+            "not_found" => Self::NotFound,
+            "cancelled" => Self::Cancelled,
+            _ => Self::Internal,
+        }
+    }
+}
+
+pub fn for_error_code(slug: &str) -> ExitCode {
+    ExitCode::for_error_code(slug)
+}

@@ -1,0 +1,15 @@
+[package]
+name = "airspace-lint"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+airspace-proto = { path = "../airspace-proto" }
+globset.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,963 @@
+use std::collections::BTreeMap;
+use std::fmt;
+use std::marker::PhantomData;
+
+use serde::{Deserialize, Deserializer, Serialize, de};
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum Message {
+    Request(Request),
+    Response(Response),
+}
+
+impl<'de> Deserialize<'de> for Message {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // The same tag can identify a request and its reply. Only replies accept extensions.
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Request(Request),
+            Response(Response),
+        }
+
+        match deserialize_object(deserializer)? {
+            Wire::Request(request) => {
+                request.validate().map_err(de::Error::custom)?;
+                Ok(Self::Request(request))
+            }
+            Wire::Response(response) => Ok(Self::Response(response)),
+        }
+    }
+}
+
+fn deserialize_object<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Object<T>(PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> de::Visitor<'de> for Object<T> {
+        type Value = T;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a JSON object")
+        }
+
+        fn visit_map<M: de::MapAccess<'de>>(self, map: M) -> Result<T, M::Error> {
+            T::deserialize(de::value::MapAccessDeserializer::new(map))
+        }
+    }
+
+    deserializer.deserialize_map(Object(PhantomData))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Request {
+    Hello {
+        proto: u32,
+        client: String,
+        client_version: String,
+    },
+    SubmitRun {
+        argv: Vec<String>,
+        cwd: String,
+        env: BTreeMap<String, String>,
+        #[serde(deserialize_with = "deserialize_object")]
+        threads: Threads,
+        mem_bytes: Option<u64>,
+        label: Option<String>,
+        fail_fast: bool,
+        preemptible: bool,
+        id: Option<String>,
+    },
+    SubmitGate {
+        repo: String,
+        gate: String,
+        steps: Vec<String>,
+        base: Option<String>,
+        env: BTreeMap<String, String>,
+        fallback_argv: Option<Vec<String>>,
+        fail_fast: bool,
+        deadline_ms: Option<u64>,
+        guard: Guard,
+        label: Option<String>,
+        client: Option<String>,
+    },
+    Attach {
+        id: String,
+    },
+    Cancel {
+        id: String,
+    },
+    Status {},
+    Queue {},
+    Why {
+        id: String,
+    },
+    Doctor {},
+    ProfileList {},
+    ProfileUse {
+        name: String,
+        for_ms: Option<u64>,
+        until: Option<String>,
+    },
+    HoldStarts {
+        for_ms: Option<u64>,
+        until: Option<String>,
+    },
+    ReleaseStarts {},
+    HoldThreads {
+        purpose: String,
+        threads: u32,
+        for_ms: Option<u64>,
+        until: Option<String>,
+    },
+    ReleaseThreads {
+        purpose: String,
+    },
+    Limit {
+        id: String,
+        threads: Option<u32>,
+    },
+    SerialList {
+        repo: String,
+    },
+    SerialAdd {
+        repo: String,
+        step: String,
+        unit: String,
+        reason: String,
+        evidence: Option<String>,
+        note: Option<String>,
+    },
+    SerialRemove {
+        repo: String,
+        step: String,
+        unit: String,
+    },
+    SerialDismiss {
+        repo: String,
+        step: String,
+        unit: String,
+    },
+    SerialProve {
+        repo: String,
+        step: String,
+        unit: String,
+        runs: u32,
+        seed: Option<u64>,
+        label: Option<String>,
+        client: Option<String>,
+    },
+    SubmitRepro {
+        id: String,
+        step: Option<String>,
+        shard: u32,
+        label: Option<String>,
+    },
+    ConfigSet {
+        key: String,
+        value: String,
+    },
+    DashboardToken {
+        rotate: bool,
+    },
+    GateDetail {
+        id: String,
+    },
+    Log {
+        id: String,
+        step: String,
+        shard: u32,
+        offset: u64,
+        max_bytes: u32,
+    },
+    History {
+        days: u32,
+    },
+}
+
+pub const MAX_LOG_BYTES: u32 = 524_288;
+
+impl Request {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        match self {
+            Self::ProfileUse { for_ms, until, .. } | Self::HoldStarts { for_ms, until }
+                if for_ms.is_some() && until.is_some() =>
+            {
+                Err("for_ms and until are mutually exclusive")
+            }
+            Self::HoldThreads { for_ms, until, .. } if for_ms.is_some() == until.is_some() => {
+                Err("hold_threads requires exactly one of for_ms and until")
+            }
+            Self::Log { max_bytes, .. } if *max_bytes > MAX_LOG_BYTES => {
+                Err("max_bytes exceeds the log read limit")
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Threads {
+    pub min: u32,
+    pub max: u32,
+}
+
+pub fn is_write(message: &Message) -> bool {
+    matches!(
+        message,
+        Message::Request(
+            Request::SubmitRun { .. }
+                | Request::SubmitGate { .. }
+                | Request::Cancel { .. }
+                | Request::ProfileUse { .. }
+                | Request::HoldStarts { .. }
+                | Request::ReleaseStarts { .. }
+                | Request::HoldThreads { .. }
+                | Request::ReleaseThreads { .. }
+                | Request::Limit { .. }
+                | Request::SerialAdd { .. }
+                | Request::SerialRemove { .. }
+                | Request::SerialDismiss { .. }
+                | Request::SerialProve { .. }
+                | Request::SubmitRepro { .. }
+                | Request::ConfigSet { .. }
+                | Request::DashboardToken { .. }
+        )
+    )
+}
+
+pub fn remote_allowed(message: &Message) -> bool {
+    let Message::Request(request) = message else {
+        return false;
+    };
+    match request {
+        Request::Hello { .. }
+        | Request::SubmitRun { .. }
+        | Request::SubmitGate { .. }
+        | Request::SubmitRepro { .. }
+        | Request::Attach { .. }
+        | Request::DashboardToken { .. } => false,
+        Request::ConfigSet { key, .. } => {
+            let table = key.split('.').next().unwrap_or_default().trim();
+            // Restrict the first component to an unambiguous bare TOML key before authorizing edits.
+            !table.is_empty()
+                && table != "dashboard"
+                && table
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
+        }
+        Request::Cancel { .. }
+        | Request::Status { .. }
+        | Request::Queue { .. }
+        | Request::Why { .. }
+        | Request::Doctor { .. }
+        | Request::ProfileList { .. }
+        | Request::ProfileUse { .. }
+        | Request::HoldStarts { .. }
+        | Request::ReleaseStarts { .. }
+        | Request::HoldThreads { .. }
+        | Request::ReleaseThreads { .. }
+        | Request::Limit { .. }
+        | Request::SerialList { .. }
+        | Request::SerialAdd { .. }
+        | Request::SerialRemove { .. }
+        | Request::SerialDismiss { .. }
+        | Request::SerialProve { .. }
+        | Request::GateDetail { .. }
+        | Request::Log { .. }
+        | Request::History { .. } => true,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Response {
+    Hello {
+        proto: u32,
+        min_proto: u32,
+        server_version: String,
+        pid: u32,
+    },
+    Accepted {
+        id: String,
+        state: AcceptedState,
+    },
+    Status(Box<StatusDoc>),
+    Queue {
+        entries: Vec<QueueEntry>,
+    },
+    Why {
+        id: String,
+        waits: Vec<WaitRecord>,
+    },
+    Doctor(DoctorDoc),
+    Profiles(ProfilesDoc),
+    Applied {
+        op: String,
+        detail: String,
+    },
+    Serial(SerialDoc),
+    Token {
+        token: String,
+    },
+    GateDetail(Box<GateDetail>),
+    Log(LogChunk),
+    History(Box<HistoryDoc>),
+    Error {
+        code: String,
+        message: String,
+    },
+    Queued {
+        id: String,
+        position: u32,
+        of: u32,
+        reason: String,
+        detail: String,
+    },
+    Started {
+        id: String,
+        job: String,
+        pid: u32,
+    },
+    Shard {
+        id: String,
+        step: String,
+        shard: u32,
+        of: u32,
+        state: ShardState,
+        units: Vec<String>,
+        log: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    Preempted {
+        id: String,
+        reason: String,
+    },
+    RunFinished {
+        id: String,
+        outcome: Outcome,
+        exit_code: i32,
+        waited_ms: u64,
+        wall_ms: u64,
+        peak_bytes: u64,
+    },
+    GateFinished {
+        id: String,
+        result: Box<GateResult>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Passed,
+    Failed,
+    Queued,
+    Preempted,
+    ResourceInterrupted,
+    Cancelled,
+    Deadline,
+    Skipped,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcceptedState {
+    Queued,
+    Running,
+    Ready,
+    Finished,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShardState {
+    Queued,
+    Provisioning,
+    Running,
+    Passed,
+    Failed,
+    Interrupted,
+    Retrying,
+    Guard,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateState {
+    Queued,
+    Running,
+    Finished,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepState {
+    Waiting,
+    Running,
+    Passed,
+    Failed,
+    Skipped,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobKind {
+    Run,
+    Shard,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitEvent {
+    Wait,
+    Admit,
+    Leave,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    Error,
+    Warning,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnforcementState {
+    Advisory,
+    Cgroup,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryMode {
+    Shadow,
+    Enforce,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PressureState {
+    Open,
+    Paused,
+    Stopping,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileSource {
+    Default,
+    Set,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NewWork {
+    Start,
+    HoldHeavy,
+    HoldAll,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Priority {
+    Low,
+    Normal,
+    High,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Guard {
+    Write,
+    Report,
+    Off,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NeedKind {
+    Threads,
+    Resource,
+    Profile,
+    Hold,
+    GateLimit,
+    Memory,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename = "run_result")]
+pub struct RunResult {
+    pub proto: u32,
+    pub id: String,
+    pub outcome: Outcome,
+    pub exit_code: i32,
+    pub waited_ms: u64,
+    pub wall_ms: u64,
+    pub peak_bytes: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename = "gate_result")]
+pub struct GateResult {
+    pub proto: u32,
+    pub id: String,
+    pub repo: String,
+    pub gate: String,
+    pub outcome: Outcome,
+    pub exit_code: i32,
+    pub submitted_at: String,
+    pub finished_at: String,
+    pub wall_ms: u64,
+    pub waited_ms: u64,
+    pub steps: Vec<StepResult>,
+    pub serial_proposals: Vec<SerialProposal>,
+    pub serial_written: bool,
+    pub lint: Vec<LintFinding>,
+    pub resource_interruptions: Vec<ResourceInterruption>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct StepResult {
+    pub step: String,
+    pub outcome: Outcome,
+    pub needs: Vec<String>,
+    pub wall_ms: u64,
+    pub shards: Vec<ShardResult>,
+    pub guard: Vec<GuardResult>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ShardResult {
+    pub shard: u32,
+    pub of: u32,
+    pub serial: bool,
+    pub units: Vec<String>,
+    pub threads: u32,
+    pub attempts: u32,
+    pub outcome: Outcome,
+    pub exit_code: Option<i32>,
+    pub duration_ms: u64,
+    pub log: String,
+    pub peak_bytes: u64,
+    pub waits: Vec<ShardWait>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ShardWait {
+    pub reason: String,
+    pub ms: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GuardResult {
+    pub unit: String,
+    pub failed_in_parallel: bool,
+    pub passed_alone: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ResourceInterruption {
+    pub step: String,
+    pub shard: u32,
+    pub kind: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LintFinding {
+    pub path: String,
+    pub line: u32,
+    pub col: u32,
+    pub rule: String,
+    pub severity: Severity,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SerialProposal {
+    pub step: String,
+    pub unit: String,
+    pub reason: String,
+    pub evidence: String,
+    pub since: String,
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PendingProposal {
+    pub step: String,
+    pub unit: String,
+    pub gate: String,
+    pub observed_at: String,
+    pub failed_in_parallel: bool,
+    pub passed_alone: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WaitRecord {
+    pub ts: String,
+    pub event: WaitEvent,
+    pub id: String,
+    pub job: String,
+    pub kind: JobKind,
+    pub repo: Option<String>,
+    pub gate: Option<String>,
+    pub step: Option<String>,
+    pub shard: Option<u32>,
+    pub reason: String,
+    pub detail: String,
+    pub position: u32,
+    pub queue_depth: u32,
+    pub busy_threads: f64,
+    pub threads: u32,
+    pub mem_available: u64,
+    pub mode: String,
+    pub waited_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StatusDoc {
+    pub server_version: String,
+    pub proto: u32,
+    pub mode: String,
+    pub enforcement: Enforcement,
+    pub memory_model: MemoryMode,
+    pub pressure: PressureState,
+    pub host: HostStatus,
+    pub running: Vec<RunningEntry>,
+    pub queued: Vec<QueueEntry>,
+    pub conflicts: Vec<ConflictStatus>,
+    pub sampled_at: String,
+    pub free_threads: u32,
+    pub kept_threads: u32,
+    pub margin_bytes: u64,
+    pub profile: ProfileStatus,
+    pub holds: HoldsStatus,
+    pub gates: Vec<GateSummary>,
+    pub serial: Vec<SerialSummary>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Enforcement {
+    pub state: EnforcementState,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HostStatus {
+    pub name: String,
+    pub threads: u32,
+    pub busy_threads: f64,
+    pub mem_total: u64,
+    pub mem_available: u64,
+    pub mem_used: u64,
+    pub psi_mem_some_avg10: Option<f64>,
+    pub psi_mem_full_avg10: Option<f64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RunningEntry {
+    pub id: String,
+    pub job: String,
+    pub kind: JobKind,
+    pub repo: Option<String>,
+    pub gate: Option<String>,
+    pub step: Option<String>,
+    pub shard: Option<u32>,
+    pub of: Option<u32>,
+    pub threads: u32,
+    pub started_at: String,
+    pub mem_current: u64,
+    pub label: Option<String>,
+    pub argv: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct QueueEntry {
+    pub position: u32,
+    pub id: String,
+    pub job: String,
+    pub kind: JobKind,
+    pub repo: Option<String>,
+    pub gate: Option<String>,
+    pub step: Option<String>,
+    pub shard: Option<u32>,
+    pub since: String,
+    pub reason: String,
+    pub detail: String,
+    pub need: Need,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Need {
+    pub kind: NeedKind,
+    pub name: Option<String>,
+    pub need: Option<u64>,
+    pub free: Option<u64>,
+    pub total: Option<u64>,
+    pub holder: Option<String>,
+    pub eta_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ConflictStatus {
+    pub name: String,
+    pub active: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ProfileStatus {
+    pub name: String,
+    pub source: ProfileSource,
+    pub until: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HoldsStatus {
+    pub starts: Option<StartsHold>,
+    pub threads: Vec<ThreadsHold>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct StartsHold {
+    pub until: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ThreadsHold {
+    pub purpose: String,
+    pub threads: u32,
+    pub until: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GateSummary {
+    pub id: String,
+    pub repo: String,
+    pub gate: String,
+    pub label: Option<String>,
+    pub client: Option<String>,
+    pub state: GateState,
+    pub submitted_at: String,
+    pub started_at: Option<String>,
+    pub threads: u32,
+    pub limit: Option<u32>,
+    pub mem_current: u64,
+    pub steps: Vec<StepSummary>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StepSummary {
+    pub step: String,
+    pub state: StepState,
+    pub threads_max: u32,
+    pub shards: Vec<ShardSummary>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ShardSummary {
+    pub shard: u32,
+    pub state: ShardState,
+    pub progress: Option<f64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SerialSummary {
+    pub repo: String,
+    pub entries: u32,
+    pub proposals: Vec<PendingProposal>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GateDetail {
+    pub id: String,
+    pub repo: String,
+    pub gate: String,
+    pub label: Option<String>,
+    pub client: Option<String>,
+    pub state: GateState,
+    pub outcome: Option<Outcome>,
+    pub submitted_at: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub limit: Option<u32>,
+    pub seed: u64,
+    pub steps: Vec<StepDetail>,
+    pub shards: Vec<ShardTimeline>,
+    pub lint: Vec<LintFinding>,
+    pub proposals: Vec<PendingProposal>,
+    pub result: Option<GateResult>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct StepDetail {
+    pub step: String,
+    pub state: StepState,
+    pub needs: Vec<String>,
+    pub threads_max: u32,
+    pub shards_total: u32,
+    pub shards_done: u32,
+    pub wall_ms: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ShardTimeline {
+    pub step: String,
+    pub shard: u32,
+    pub of: u32,
+    pub serial: bool,
+    pub guard: bool,
+    pub units: Vec<String>,
+    pub state: ShardState,
+    pub threads: Option<u32>,
+    pub attempts: u32,
+    pub queued_at: Option<String>,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub estimate_ms: Option<u64>,
+    pub exit_code: Option<i32>,
+    pub log: Option<String>,
+    pub waits: Vec<ShardWait>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LogChunk {
+    pub id: String,
+    pub step: String,
+    pub shard: u32,
+    pub path: String,
+    pub offset: u64,
+    pub data: String,
+    pub eof: bool,
+    pub size_bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HistoryDoc {
+    pub from: String,
+    pub to: String,
+    pub days: u32,
+    pub gates: HistoryGates,
+    pub hourly: Vec<HourlyUse>,
+    pub held_windows: Vec<HeldWindow>,
+    pub waiting_per_day: Vec<DailyWait>,
+    pub slowest_units: Vec<SlowUnit>,
+    pub memory: HistoryMemory,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HistoryGates {
+    pub count: u64,
+    pub wall_ms: u64,
+    pub one_at_a_time_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HourlyUse {
+    pub hour: String,
+    pub threads: u32,
+    pub busy_avg: f64,
+    pub held_avg: f64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HeldWindow {
+    pub purpose: String,
+    pub threads: u32,
+    pub from: String,
+    pub to: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DailyWait {
+    pub day: String,
+    pub waited_ms: u64,
+    pub by_reason: BTreeMap<String, u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SlowUnit {
+    pub repo: String,
+    pub step: String,
+    pub unit: String,
+    pub median_ms: u64,
+    pub runs: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HistoryMemory {
+    pub mode: MemoryMode,
+    pub days_recorded: u32,
+    pub days_required: u32,
+    pub paused_starts: u64,
+    pub waited_starts: u64,
+    pub stops: Vec<MemoryStop>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MemoryStop {
+    pub ts: String,
+    pub repo: Option<String>,
+    pub step: Option<String>,
+    pub job: String,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ProfilesDoc {
+    pub active: ActiveProfileDoc,
+    pub default: String,
+    pub profiles: Vec<ProfileDoc>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ActiveProfileDoc {
+    pub name: String,
+    pub source: ProfileSource,
+    pub until: Option<String>,
+    pub set_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ProfileDoc {
+    pub name: String,
+    pub builtin: bool,
+    pub keep_cpus: String,
+    pub max_threads: u32,
+    pub margin_bytes: u64,
+    pub new_work: NewWork,
+    pub priority: BTreeMap<String, Priority>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SerialDoc {
+    pub repo: String,
+    pub entries: Vec<SerialProposal>,
+    pub proposals: Vec<PendingProposal>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DoctorDoc {
+    pub checks: Vec<DoctorCheck>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DoctorCheck {
+    pub name: String,
+    pub ok: bool,
+    pub detail: String,
+}

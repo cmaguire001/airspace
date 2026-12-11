@@ -1,0 +1,24 @@
+[package]
+name = "airspace-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+airspace-decl = { path = "../airspace-decl" }
+airspace-gate = { path = "../airspace-gate" }
+airspace-host = { path = "../airspace-host" }
+airspace-lint = { path = "../airspace-lint" }
+airspace-memory = { path = "../airspace-memory" }
+airspace-model = { path = "../airspace-model" }
+airspace-proto = { path = "../airspace-proto" }
+airspace-provision = { path = "../airspace-provision" }
+airspace-sched = { path = "../airspace-sched" }
+airspace-store = { path = "../airspace-store" }
+jiff.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

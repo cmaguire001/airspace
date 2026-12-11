@@ -1,0 +1,16 @@
+[package]
+name = "airspace-gate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+airspace-decl = { path = "../airspace-decl" }
+airspace-model = { path = "../airspace-model" }
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
