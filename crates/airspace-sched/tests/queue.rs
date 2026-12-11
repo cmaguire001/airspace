@@ -242,29 +242,41 @@ fn an_aged_entry_that_can_never_fit_is_reported_and_backfill_continues() {
 }
 
 #[test]
-fn an_aged_port_block_holds_only_later_entries_that_use_the_same_ports() {
+fn an_aged_port_block_holds_later_users_of_the_host_port_range() {
     let (mut sched, controls) = scheduler("[ports]\nrange = \"20000-20029\"\n");
-    let ports = |count| {
+    let ports = |name: &str, count| {
         vec![ResourceUse {
-            name: "ports".into(),
+            name: name.into(),
             kind: ResourceKind::Ports(count),
             exact_base: None,
         }]
     };
-    sched.enqueue(shard("r1", "gr1", 1, 1, 1), ports(10), 0);
-    sched.enqueue(shard("r2", "gr2", 1, 1, 1), ports(10), 0);
+    sched.enqueue(shard("r1", "gr1", 1, 1, 1), ports("ports", 10), 0);
+    sched.enqueue(shard("r2", "gr2", 1, 1, 1), ports("ports", 10), 0);
     let first = plan(&mut sched, 0, 0, &controls);
     assert_eq!(started(&first), ["r1", "r2"]);
     sched.on_started(&JobId("r1".into()), 1, 0);
     sched.on_started(&JobId("r2".into()), 1, 0);
     sched.on_finished(&JobId("r1".into()));
 
-    sched.enqueue(shard("wide", "gw", 1, 1, 1), ports(20), 1);
-    sched.enqueue(shard("narrow", "gn", 1, 1, 1), ports(5), 2);
-    sched.enqueue(shard("plain", "gp", 1, 1, 1), vec![], 3);
+    sched.enqueue(shard("wide", "gw", 1, 1, 1), ports("ports", 20), 1);
+    sched.enqueue(shard("narrow", "gn", 1, 1, 1), ports("ports", 5), 2);
+    let mut other_repo = shard("other-repo", "g-repo", 1, 1, 1);
+    other_repo.repo = Some(PathBuf::from("/other-repo"));
+    other_repo.repo_name = Some("other-repo".into());
+    sched.enqueue(other_repo, ports("ports", 5), 3);
+    sched.enqueue(
+        shard("other-name", "g-name", 1, 1, 1),
+        ports("service-ports", 5),
+        4,
+    );
+    sched.enqueue(shard("plain", "gp", 1, 1, 1), vec![], 5);
 
     let young = plan(&mut sched, 0, AGE_LIMIT_MS, &controls);
-    assert_eq!(started(&young), ["narrow", "plain"]);
+    assert_eq!(
+        started(&young),
+        ["narrow", "other-repo", "other-name", "plain"]
+    );
     assert_eq!(reasons(&young), [("wide", 1, "resource:ports".into())]);
 
     let aged = plan(&mut sched, 0, AGE_LIMIT_MS + 2, &controls);
@@ -274,9 +286,13 @@ fn an_aged_port_block_holds_only_later_entries_that_use_the_same_ports() {
         [
             ("wide", 1, "resource:ports".into()),
             ("narrow", 2, "age_limit".into()),
+            ("other-repo", 3, "age_limit".into()),
+            ("other-name", 4, "age_limit".into()),
         ]
     );
-    assert_eq!(aged.waits[1].need.holder, Some(RequestId("gw".into())));
+    for wait in &aged.waits[1..] {
+        assert_eq!(wait.need.holder, Some(RequestId("gw".into())));
+    }
 }
 
 #[test]
