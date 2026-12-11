@@ -185,6 +185,9 @@ pub const MAX_LOG_BYTES: u32 = 524_288;
 impl Request {
     pub fn validate(&self) -> Result<(), &'static str> {
         match self {
+            Self::SubmitRun { threads, .. } if threads.min == 0 || threads.min > threads.max => {
+                Err("thread range requires 1 <= min <= max")
+            }
             Self::ProfileUse { for_ms, until, .. } | Self::HoldStarts { for_ms, until }
                 if for_ms.is_some() && until.is_some() =>
             {

@@ -5,7 +5,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use jiff::{Timestamp, ZonedDateTime, civil::Time, fmt::friendly::SpanParser, tz::AmbiguousOffset};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 
 const SIZE_UNITS: [(&str, u64); 3] = [("GiB", 1 << 30), ("MiB", 1 << 20), ("KiB", 1 << 10)];
 
@@ -185,8 +185,7 @@ fn is_rfc3339(text: &[u8]) -> bool {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct ThreadRange {
     pub min: u32,
     pub max: u32,
@@ -198,6 +197,20 @@ impl ThreadRange {
             return Err(QuantityError("thread range requires 1 <= min <= max"));
         }
         Ok(Self { min, max })
+    }
+}
+
+impl<'de> Deserialize<'de> for ThreadRange {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename = "ThreadRange", deny_unknown_fields)]
+        struct Bounds {
+            min: u32,
+            max: u32,
+        }
+
+        let Bounds { min, max } = Bounds::deserialize(deserializer)?;
+        Self::new(min, max).map_err(de::Error::custom)
     }
 }
 
