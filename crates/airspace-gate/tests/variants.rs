@@ -160,7 +160,11 @@ fn prove(
         run,
         base_seed,
     };
-    plan_prove(&source, &serial(), &prove, &unknown, &config(), 8)
+    let measured = |_: &str, unit: &str| {
+        let index: u64 = unit.strip_prefix("./u")?.parse().ok()?;
+        Some(Duration::from_secs(8 + index))
+    };
+    plan_prove(&source, &serial(), &prove, &measured, &config(), 8)
 }
 
 fn parallel_order(plan: &GatePlan) -> Vec<String> {
@@ -173,7 +177,7 @@ fn parallel_order(plan: &GatePlan) -> Vec<String> {
 }
 
 #[test]
-fn three_prove_runs_give_three_orders_of_the_same_units() {
+fn three_prove_runs_give_three_orders_across_measured_shards() {
     let decl = decl();
     let plans: Vec<GatePlan> = (0..3)
         .map(|run| prove(Some(&decl), "./u3", run, 42).unwrap())
@@ -204,6 +208,13 @@ fn three_prove_runs_give_three_orders_of_the_same_units() {
         let ids: Vec<&str> = plan.steps.iter().map(|step| step.id.as_str()).collect();
         assert_eq!(ids, ["install", "unit"]);
         let unit = &plan.steps[1];
+        assert_eq!(
+            unit.shards
+                .iter()
+                .filter(|shard| shard.kind == ShardKind::Parallel)
+                .count(),
+            2
+        );
         let serial = unit.shards.last().unwrap();
         assert_eq!(serial.kind, ShardKind::Serial);
         assert_eq!(serial.units, ["./u5"]);
