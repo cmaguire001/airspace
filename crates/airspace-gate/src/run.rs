@@ -284,6 +284,11 @@ impl GateRun {
                 self.fail(index, &mut followups);
             }
             ShardOutcome::TimedOut => self.fail(index, &mut followups),
+            ShardOutcome::Stopped | ShardOutcome::Interrupted { .. }
+                if self.cancelled.is_some() =>
+            {
+                self.end(index, Outcome::Cancelled, &mut followups);
+            }
             ShardOutcome::Stopped => {
                 if self.slots[index].requeues < self.context.max_requeues {
                     self.slots[index].requeues += 1;
@@ -473,7 +478,11 @@ impl GateRun {
     fn fail(&mut self, index: usize, followups: &mut Followups) {
         self.end(index, Outcome::Failed, followups);
         let slot = &self.slots[index];
-        if slot.spec.exclusive() || slot.spec.units.is_empty() || self.guard == Guard::Off {
+        if self.cancelled.is_some()
+            || slot.spec.exclusive()
+            || slot.spec.units.is_empty()
+            || self.guard == Guard::Off
+        {
             return;
         }
         let step = slot.step;
