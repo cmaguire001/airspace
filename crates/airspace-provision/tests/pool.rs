@@ -659,7 +659,11 @@ fn repo_slugs_separate_checkouts_with_the_same_base_name() {
     assert_ne!(one, two);
     assert!(one.starts_with("app_") && two.starts_with("app_"));
     assert_eq!(one, repo_slug("/work/app"));
-    assert_eq!(repo_slug("/work/app/"), repo_slug("/work/app/"));
+}
+
+#[test]
+fn a_trailing_slash_changes_the_repo_slug() {
+    assert_ne!(repo_slug("/work/app"), repo_slug("/work/app/"));
 }
 
 #[test]
