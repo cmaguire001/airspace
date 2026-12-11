@@ -516,6 +516,93 @@ fn a_deadline_ends_the_gate_with_the_deadline_outcome() {
     assert_eq!(run.result().exit_code, Some(124));
 }
 
+const RERUNNABLE_UNIT_STEP: &str = r#"
+version = 1
+
+[steps.unit]
+run = "go test {units}"
+units = ["go:./..."]
+rerunnable = true
+
+[gates]
+unit = ["unit"]
+"#;
+
+fn assert_late_report_finishes_gate(reason: CancelReason, expected: Outcome, report: ShardOutcome) {
+    let plan = plan(RERUNNABLE_UNIT_STEP, "unit", 1, "version = 1\n");
+    let mut run = GateRun::new(plan, context(3));
+    let [shard]: [ShardSpec; 1] = run.ready_shards().try_into().expect("one running shard");
+
+    let cancelled = run.cancel(reason);
+    assert_eq!(cancelled.stop, [shard.id]);
+    assert_eq!(cancelled.finished, None);
+
+    let followups = run.on_shard_finished(shard.id, report);
+
+    assert!(
+        run.is_finished(),
+        "late report left work pending: {followups:?}"
+    );
+    assert_eq!(run.outcome(), Some(expected));
+    assert_eq!(followups.finished, Some(expected));
+    assert_eq!(followups.guard, []);
+    assert_eq!(followups.retry, None);
+    assert_eq!(run.ready_shards(), []);
+    assert!(
+        run.result()
+            .steps
+            .iter()
+            .flat_map(|step| &step.shards)
+            .all(|shard| shard.outcome.is_some())
+    );
+}
+
+macro_rules! late_shard_report_tests {
+    ($cancelled:ident, $deadline:ident, $report:expr) => {
+        #[test]
+        fn $cancelled() {
+            assert_late_report_finishes_gate(CancelReason::Cancelled, Outcome::Cancelled, $report);
+        }
+
+        #[test]
+        fn $deadline() {
+            assert_late_report_finishes_gate(CancelReason::Deadline, Outcome::Deadline, $report);
+        }
+    };
+}
+
+late_shard_report_tests!(
+    a_failed_shard_finishes_after_cancel,
+    a_failed_shard_finishes_after_deadline,
+    ShardOutcome::Failed(1)
+);
+late_shard_report_tests!(
+    a_timed_out_shard_finishes_after_cancel,
+    a_timed_out_shard_finishes_after_deadline,
+    ShardOutcome::TimedOut
+);
+late_shard_report_tests!(
+    a_stopped_shard_finishes_after_cancel,
+    a_stopped_shard_finishes_after_deadline,
+    ShardOutcome::Stopped
+);
+late_shard_report_tests!(
+    a_memory_capped_shard_finishes_after_cancel,
+    a_memory_capped_shard_finishes_after_deadline,
+    ShardOutcome::Interrupted {
+        kind: InterruptKind::MemoryCap,
+        detail: "memory.max reached".into(),
+    }
+);
+late_shard_report_tests!(
+    a_rerunnable_lost_shard_finishes_after_cancel,
+    a_rerunnable_lost_shard_finishes_after_deadline,
+    ShardOutcome::Interrupted {
+        kind: InterruptKind::Lost,
+        detail: "daemon restarted".into(),
+    }
+);
+
 #[test]
 fn a_shard_reported_cancelled_cancels_its_gate() {
     let mut run = GateRun::new(plan(CHAIN, "all", 0, "version = 1\n"), context(3));
