@@ -1,0 +1,430 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+use airspace_proto::{
+    DailyWait, GateResult, HeldWindow, HistoryGates, HistoryMemory, HourlyUse, MemoryMode,
+    MemoryStop, Outcome, RunResult, ShardResult, SlowUnit, StepResult,
+};
+use airspace_store::{Ledger, LedgerRecord, RequestResult, summarise};
+use jiff::Timestamp;
+use tempfile::tempdir;
+
+fn ts(value: &str) -> Timestamp {
+    value.parse().unwrap()
+}
+
+fn shard(units: Vec<String>, duration_ms: u64) -> ShardResult {
+    ShardResult {
+        shard: 1,
+        of: 1,
+        serial: false,
+        units,
+        threads: 1,
+        attempts: 1,
+        outcome: Outcome::Passed,
+        exit_code: Some(0),
+        duration_ms,
+        log: String::new(),
+        peak_bytes: 0,
+        waits: vec![],
+    }
+}
+
+fn gate(id: &str, finished_at: &str, wall_ms: u64, shards: Vec<ShardResult>) -> LedgerRecord {
+    LedgerRecord::RequestFinished {
+        ts: ts(finished_at),
+        result: RequestResult::Gate(GateResult {
+            proto: 1,
+            id: id.into(),
+            repo: "/repo".into(),
+            gate: "unit".into(),
+            outcome: Outcome::Passed,
+            exit_code: 0,
+            submitted_at: finished_at.into(),
+            finished_at: finished_at.into(),
+            wall_ms,
+            waited_ms: 0,
+            steps: vec![StepResult {
+                step: "test".into(),
+                outcome: Outcome::Passed,
+                needs: vec![],
+                wall_ms,
+                shards,
+                guard: vec![],
+            }],
+            serial_proposals: vec![],
+            serial_written: false,
+            lint: vec![],
+            resource_interruptions: vec![],
+        }),
+    }
+}
+
+fn write_history_logs(dir: &Path) {
+    fs::write(
+        dir.join("utilisation.jsonl.1"),
+        concat!(
+            "{\"ts\":\"2026-12-10T04:05:00-06:00\",\"threads\":16,\"busy_avg\":2}\n",
+            "{\"ts\":\"2026-12-04T12:00:00Z\",\"threads\":16,\"busy_avg\":1}\n",
+            "{\"ts\":\"2026-12-04T11:59:59Z\",\"threads\":16,\"busy_avg\":99}\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("utilisation.jsonl"),
+        concat!(
+            "{\"ts\":\"2026-12-10T10:55:00Z\",\"threads\":16,\"busy_avg\":6}\n",
+            "{\"ts\":\"2026-12-10T11:05:00Z\",\"threads\":16,\"busy_avg\":7}\n",
+            "{\"ts\":\"2026-12-11T12:00:00Z\",\"threads\":16,\"busy_avg\":99}\n",
+        ),
+    )
+    .unwrap();
+    fs::write(dir.join("waits.jsonl.1"), concat!(
+        "{\"ts\":\"2026-12-04T12:00:00Z\",\"event\":\"admit\",\"reason\":\"cpu\",\"waited_ms\":13}\n",
+        "{\"ts\":\"2026-12-10T23:30:00-02:00\",\"event\":\"admit\",\"reason\":\"cpu\",\"waited_ms\":50}\n",
+    )).unwrap();
+    fs::write(dir.join("waits.jsonl"), concat!(
+        "torn\n",
+        "{\"ts\":\"2026-12-11T02:00:00Z\",\"event\":\"leave\",\"reason\":\"cpu\",\"waited_ms\":30}\n",
+        "{\"ts\":\"2026-12-11T02:10:00Z\",\"event\":\"leave\",\"reason\":\"held\",\"waited_ms\":20}\n",
+        "{\"ts\":\"2026-12-11T02:20:00Z\",\"event\":\"wait\",\"reason\":\"held\",\"waited_ms\":99}\n",
+        "{\"ts\":\"2026-12-11T12:00:00Z\",\"event\":\"admit\",\"reason\":\"cpu\",\"waited_ms\":99}\n",
+    )).unwrap();
+    fs::write(
+        dir.join("decisions.jsonl.1"),
+        concat!(
+            "{\"ts\":\"2026-12-10T03:00:00Z\",\"would\":\"pause\",\"enforced\":false}\n",
+            "{\"ts\":\"2026-12-10T02:00:00Z\",\"would\":\"wait\",\"enforced\":false}\n",
+            "{\"ts\":\"2026-12-09T04:00:00Z\",\"would\":\"admit\",\"enforced\":false}\n",
+        ),
+    )
+    .unwrap();
+    fs::write(dir.join("decisions.jsonl"), concat!(
+        "{\"ts\":\"2026-12-11T02:00:00Z\",\"would\":\"stop\",\"enforced\":true,\"job\":\"j-1\",\"repo\":\"/repo\",\"step\":\"test\",\"bytes\":123}\n",
+        "{\"ts\":\"2026-12-11T01:00:00Z\",\"would\":\"wait\",\"enforced\":false}\n",
+        "{\"ts\":\"2026-12-11T12:00:00Z\",\"would\":\"pause\",\"enforced\":false}\n",
+    )).unwrap();
+}
+
+fn write_history_ledger(dir: &Path) {
+    let (mut ledger, _) = Ledger::open(dir).unwrap();
+    let hold = |purpose: &str, threads, from, to| LedgerRecord::HoldSet {
+        ts: ts(from),
+        purpose: purpose.into(),
+        threads,
+        until: Some(ts(to)),
+    };
+    let build = hold("build", 4, "2026-12-10T10:00:00Z", "2026-12-10T10:45:00Z");
+    ledger.append(&build).unwrap();
+    ledger
+        .append(hold(
+            "desk",
+            2,
+            "2026-12-10T10:15:00Z",
+            "2026-12-10T11:15:00Z",
+        ))
+        .unwrap();
+    let first_gate = gate(
+        "g-a",
+        "2026-12-04T12:00:00Z",
+        200,
+        vec![shard(vec!["a".into(), "b".into()], 400)],
+    );
+    ledger.append(&first_gate).unwrap();
+    ledger.rotate_if_over(0, &[build, first_gate]).unwrap();
+    ledger
+        .append(LedgerRecord::HoldReleased {
+            ts: ts("2026-12-10T10:30:00Z"),
+            purpose: "build".into(),
+        })
+        .unwrap();
+    ledger
+        .append(hold(
+            "desk",
+            6,
+            "2026-12-10T10:45:00Z",
+            "2026-12-10T11:15:00Z",
+        ))
+        .unwrap();
+
+    let mut shards = vec![shard(vec!["a".into()], 1_000)];
+    shards.extend((0..9).map(|index| shard(vec![format!("top{index}")], 700 + index)));
+    shards.push(shard(vec!["top8".into()], 500));
+    shards.push(shard(vec!["top8".into()], 1_600));
+    ledger
+        .append(gate("g-b", "2026-12-10T11:00:00Z", 300, shards))
+        .unwrap();
+    ledger
+        .append(gate("g-cutoff", "2026-12-11T12:00:00Z", 99, vec![]))
+        .unwrap();
+    ledger
+        .append(LedgerRecord::RequestFinished {
+            ts: ts("2026-12-10T13:00:00Z"),
+            result: RequestResult::Run(RunResult {
+                proto: 1,
+                id: "r-1".into(),
+                outcome: Outcome::Passed,
+                exit_code: 0,
+                waited_ms: 0,
+                wall_ms: 99,
+                peak_bytes: 100,
+            }),
+        })
+        .unwrap();
+}
+
+#[test]
+fn seven_days_roll_up_utc_thread_use_and_hold_windows() {
+    let state = tempdir().unwrap();
+    let dir = state.path();
+    write_history_logs(dir);
+    write_history_ledger(dir);
+
+    let report = summarise(dir, 7, ts("2026-12-11T12:00:00Z")).unwrap();
+    assert_eq!(report.from, "2026-12-04T12:00:00Z");
+    assert_eq!(report.to, "2026-12-11T12:00:00Z");
+    assert_eq!(report.days, 7);
+    assert_eq!(
+        report.hourly,
+        [
+            HourlyUse {
+                hour: "2026-12-04T12:00:00Z".into(),
+                threads: 16,
+                busy_avg: 1.0,
+                held_avg: 0.0
+            },
+            HourlyUse {
+                hour: "2026-12-10T10:00:00Z".into(),
+                threads: 16,
+                busy_avg: 4.0,
+                held_avg: 4.5
+            },
+            HourlyUse {
+                hour: "2026-12-10T11:00:00Z".into(),
+                threads: 16,
+                busy_avg: 7.0,
+                held_avg: 1.5
+            },
+        ]
+    );
+    assert_eq!(
+        report.held_windows,
+        [
+            HeldWindow {
+                purpose: "build".into(),
+                threads: 4,
+                from: "2026-12-10T10:00:00Z".into(),
+                to: Some("2026-12-10T10:30:00Z".into())
+            },
+            HeldWindow {
+                purpose: "desk".into(),
+                threads: 2,
+                from: "2026-12-10T10:15:00Z".into(),
+                to: Some("2026-12-10T10:45:00Z".into())
+            },
+            HeldWindow {
+                purpose: "desk".into(),
+                threads: 6,
+                from: "2026-12-10T10:45:00Z".into(),
+                to: Some("2026-12-10T11:15:00Z".into())
+            },
+        ]
+    );
+}
+
+#[test]
+fn seven_days_roll_up_waits_gate_results_and_memory_decisions() {
+    let state = tempdir().unwrap();
+    let dir = state.path();
+    write_history_logs(dir);
+    write_history_ledger(dir);
+
+    let report = summarise(dir, 7, ts("2026-12-11T12:00:00Z")).unwrap();
+    assert_eq!(
+        report.waiting_per_day,
+        [
+            DailyWait {
+                day: "2026-12-04".into(),
+                waited_ms: 13,
+                by_reason: BTreeMap::from([("cpu".into(), 13)]),
+            },
+            DailyWait {
+                day: "2026-12-11".into(),
+                waited_ms: 100,
+                by_reason: BTreeMap::from([("cpu".into(), 80), ("held".into(), 20)]),
+            },
+        ]
+    );
+    assert_eq!(
+        report.gates,
+        HistoryGates {
+            count: 2,
+            wall_ms: 500,
+            one_at_a_time_ms: 9_836
+        }
+    );
+    let expected_units = [
+        ("top8", 708, 3),
+        ("top7", 707, 1),
+        ("top6", 706, 1),
+        ("top5", 705, 1),
+        ("top4", 704, 1),
+        ("top3", 703, 1),
+        ("top2", 702, 1),
+        ("top1", 701, 1),
+        ("top0", 700, 1),
+        ("a", 600, 2),
+    ];
+    assert_eq!(
+        report.slowest_units,
+        expected_units.map(|(unit, median_ms, runs)| SlowUnit {
+            repo: "/repo".into(),
+            step: "test".into(),
+            unit: unit.into(),
+            median_ms,
+            runs,
+        })
+    );
+    assert_eq!(
+        report.memory,
+        HistoryMemory {
+            mode: MemoryMode::Enforce,
+            days_recorded: 3,
+            days_required: 7,
+            paused_starts: 1,
+            waited_starts: 2,
+            stops: vec![MemoryStop {
+                ts: "2026-12-11T02:00:00Z".into(),
+                repo: Some("/repo".into()),
+                step: Some("test".into()),
+                job: "j-1".into(),
+                bytes: 123,
+            }],
+        }
+    );
+}
+
+#[test]
+fn a_same_timestamp_release_then_hold_preserves_the_new_hold() {
+    let state = tempdir().unwrap();
+    let dir = state.path();
+    let (mut ledger, _) = Ledger::open(dir).unwrap();
+    let set_at = ts("2026-12-10T10:00:00Z");
+    let hold = LedgerRecord::HoldSet {
+        ts: set_at,
+        purpose: "build".into(),
+        threads: 2,
+        until: None,
+    };
+    ledger.append(&hold).unwrap();
+    ledger
+        .append(LedgerRecord::HoldReleased {
+            ts: set_at,
+            purpose: "build".into(),
+        })
+        .unwrap();
+    ledger.append(hold).unwrap();
+
+    let report = summarise(dir, 7, ts("2026-12-11T12:00:00Z")).unwrap();
+    assert_eq!(
+        report.held_windows,
+        [HeldWindow {
+            purpose: "build".into(),
+            threads: 2,
+            from: "2026-12-10T10:00:00Z".into(),
+            to: None,
+        }]
+    );
+}
+
+#[test]
+fn missing_active_files_do_not_hide_rotated_data() {
+    let state = tempdir().unwrap();
+    let dir = state.path();
+    let now = ts("2026-12-11T12:00:00Z");
+    let empty = summarise(dir, 7, now).unwrap();
+    assert_eq!(
+        empty.gates,
+        HistoryGates {
+            count: 0,
+            wall_ms: 0,
+            one_at_a_time_ms: 0,
+        }
+    );
+    assert_eq!(empty.hourly, [] as [HourlyUse; 0]);
+    assert_eq!(empty.held_windows, [] as [HeldWindow; 0]);
+    assert_eq!(empty.waiting_per_day, [] as [DailyWait; 0]);
+    assert_eq!(empty.slowest_units, [] as [SlowUnit; 0]);
+    assert_eq!(
+        empty.memory,
+        HistoryMemory {
+            mode: MemoryMode::Shadow,
+            days_recorded: 0,
+            days_required: 7,
+            paused_starts: 0,
+            waited_starts: 0,
+            stops: vec![],
+        }
+    );
+
+    fs::write(
+        dir.join("utilisation.jsonl"),
+        b"{\"ts\":\"2026-12-10T10:10:00Z\",\"threads\":8,\"busy_avg\":3}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("waits.jsonl.1"),
+        b"{\"ts\":\"2026-12-10T10:10:00Z\",\"event\":\"leave\",\"reason\":\"cpu\",\"waited_ms\":8}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("decisions.jsonl.1"),
+        b"{\"ts\":\"2026-12-10T02:00:00Z\",\"would\":\"wait\",\"enforced\":false}\n",
+    )
+    .unwrap();
+    let (mut ledger, _) = Ledger::open(dir).unwrap();
+    ledger
+        .append(gate("g-archived", "2026-12-10T11:00:00Z", 7, vec![]))
+        .unwrap();
+    drop(ledger);
+    fs::rename(dir.join("ledger.jsonl"), dir.join("ledger.jsonl.1")).unwrap();
+    let report = summarise(dir, 7, now).unwrap();
+    assert_eq!(
+        report.hourly,
+        [HourlyUse {
+            hour: "2026-12-10T10:00:00Z".into(),
+            threads: 8,
+            busy_avg: 3.0,
+            held_avg: 0.0,
+        }]
+    );
+    assert_eq!(
+        report.waiting_per_day,
+        [DailyWait {
+            day: "2026-12-10".into(),
+            waited_ms: 8,
+            by_reason: BTreeMap::from([("cpu".into(), 8)]),
+        }]
+    );
+    assert_eq!(
+        report.memory,
+        HistoryMemory {
+            mode: MemoryMode::Shadow,
+            days_recorded: 1,
+            days_required: 7,
+            paused_starts: 0,
+            waited_starts: 1,
+            stops: vec![],
+        }
+    );
+    assert_eq!(
+        report.gates,
+        HistoryGates {
+            count: 1,
+            wall_ms: 7,
+            one_at_a_time_ms: 0
+        }
+    );
+    assert_eq!(summarise(dir, 0, now).unwrap().memory.waited_starts, 0);
+}
