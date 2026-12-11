@@ -431,7 +431,7 @@ impl<'a> Planner<'a> {
                 .shard_target
                 .unwrap_or(self.config.shard_target);
             let max = max.min(self.config.max_shards);
-            for group in split_within(&parallel, &duration, target, min, max) {
+            for group in split_within(&parallel, &duration, target, min, max, shuffle.is_none()) {
                 groups.push((group, false));
             }
             if !serial_units.is_empty() {

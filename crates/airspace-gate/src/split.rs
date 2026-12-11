@@ -10,7 +10,7 @@ pub fn split_units(
     shard_target: Duration,
     max_shards: u32,
 ) -> Vec<Vec<String>> {
-    split_within(units, duration, shard_target, 1, max_shards)
+    split_within(units, duration, shard_target, 1, max_shards, true)
 }
 
 pub(crate) fn split_within(
@@ -19,6 +19,7 @@ pub(crate) fn split_within(
     shard_target: Duration,
     min_shards: u32,
     max_shards: u32,
+    longest_first: bool,
 ) -> Vec<Vec<String>> {
     if units.is_empty() {
         return Vec::new();
@@ -36,7 +37,9 @@ pub(crate) fn split_within(
     let count = wanted.clamp(min_shards.clamp(1, upper), upper);
 
     let mut order: Vec<usize> = (0..units.len()).collect();
-    order.sort_by(|&a, &b| durations[b].cmp(&durations[a]));
+    if longest_first {
+        order.sort_by(|&a, &b| durations[b].cmp(&durations[a]));
+    }
 
     let bins = usize::try_from(count).unwrap_or(usize::MAX);
     let mut loads = vec![0u128; bins];
