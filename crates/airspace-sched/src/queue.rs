@@ -1,0 +1,375 @@
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
+
+use airspace_model::{
+    CpuList, HostFacts, HostSnapshot, JobId, MachineConfig, RequestId, WaitReason,
+};
+
+use crate::cpu::{covers, whole};
+use crate::{
+    Available, Candidate, Controls, Entry, Grant, Holder, Lease, Need, NeedKind, PortProbe,
+    Refusal, ResourceBook, ResourceKey, ResourceKind, RunningJob, SchedPlan, Wait, affinity,
+    available_threads, millis, new_work_holds, priority_of, running_threads, thread_ceiling,
+};
+
+pub(crate) struct Inputs<'a> {
+    pub(crate) config: &'a MachineConfig,
+    pub(crate) host: &'a HostFacts,
+    pub(crate) queue: &'a [Entry],
+    pub(crate) book: &'a ResourceBook,
+    pub(crate) snapshot: &'a HostSnapshot,
+    pub(crate) now_ms: u64,
+    pub(crate) controls: &'a Controls,
+    pub(crate) running: &'a [RunningJob],
+    pub(crate) charged: u32,
+    pub(crate) probe: &'a dyn PortProbe,
+}
+
+pub(crate) type Proposed = BTreeMap<JobId, Vec<(ResourceKey, Grant)>>;
+
+/// Priority class first, then round-robin across requests (each request's k-th queued entry
+/// before any request's k+1-th), then submission time.
+pub(crate) fn order<'a>(queue: &'a [Entry], controls: &Controls) -> Vec<&'a Entry> {
+    let mut by_request: BTreeMap<&RequestId, Vec<&Entry>> = BTreeMap::new();
+    for entry in queue {
+        by_request
+            .entry(&entry.spec.request)
+            .or_default()
+            .push(entry);
+    }
+    let mut keyed = Vec::with_capacity(queue.len());
+    for mut entries in by_request.into_values() {
+        entries.sort_by_key(|entry| (entry.enqueued_ms, entry.spec.shard.unwrap_or(0), entry.seq));
+        for (rank, entry) in entries.into_iter().enumerate() {
+            let priority = priority_of(&controls.profile, &entry.spec);
+            keyed.push((
+                (Reverse(priority), rank, entry.enqueued_ms, entry.seq),
+                entry,
+            ));
+        }
+    }
+    keyed.sort_by_key(|(key, _)| *key);
+    keyed.into_iter().map(|(_, entry)| entry).collect()
+}
+
+struct Blocked {
+    reason: WaitReason,
+    need: Need,
+    never_fits: bool,
+    /// Holds, `new_work` policy and gate limits do not ease when others stop consuming, so an
+    /// aged entry they block claims nothing from the entries behind it.
+    claims: bool,
+}
+
+impl Blocked {
+    fn new(reason: WaitReason, need: Need, never_fits: bool, claims: bool) -> Self {
+        Self {
+            reason,
+            need,
+            never_fits,
+            claims,
+        }
+    }
+}
+
+struct Trial {
+    book: ResourceBook,
+    leases: Vec<(ResourceKey, Lease)>,
+    refused: Option<(ResourceKey, Refusal)>,
+}
+
+struct Pass<'a> {
+    inputs: &'a Inputs<'a>,
+    available: Available,
+    ceiling: u32,
+    age_limit: u64,
+    pinned: Option<CpuList>,
+    held_purposes: Option<String>,
+    gate_used: BTreeMap<RequestId, u32>,
+    book: ResourceBook,
+    consumed: u32,
+    thread_claim: Option<RequestId>,
+    resource_claims: BTreeMap<ResourceKey, Need>,
+    plan: SchedPlan,
+    proposed: Proposed,
+}
+
+pub(crate) fn plan(inputs: &Inputs<'_>) -> (SchedPlan, Proposed) {
+    let Inputs {
+        config,
+        host,
+        controls,
+        ..
+    } = *inputs;
+    let profile = &controls.profile;
+    let available = available_threads(
+        inputs.snapshot,
+        &config.cpu,
+        controls,
+        running_threads(inputs.running),
+        inputs.charged,
+    );
+    let mut gate_used: BTreeMap<RequestId, u32> = BTreeMap::new();
+    for job in inputs.running {
+        let used = gate_used.entry(job.request.clone()).or_default();
+        *used = used.saturating_add(job.threads);
+    }
+    let mut pass = Pass {
+        inputs,
+        available,
+        ceiling: thread_ceiling(profile, host.threads, config.cpu.headroom_threads),
+        age_limit: millis(config.queue.backfill_age_limit),
+        pinned: affinity(profile, host.threads),
+        held_purposes: (!controls.holds.threads.is_empty()).then(|| {
+            let purposes: Vec<&str> = controls.holds.threads.keys().map(String::as_str).collect();
+            purposes.join(",")
+        }),
+        gate_used,
+        book: inputs.book.clone(),
+        consumed: 0,
+        thread_claim: None,
+        resource_claims: BTreeMap::new(),
+        plan: SchedPlan {
+            candidates: Vec::new(),
+            waits: Vec::new(),
+            available,
+        },
+        proposed: Proposed::new(),
+    };
+    for (index, entry) in order(inputs.queue, controls).into_iter().enumerate() {
+        pass.place(entry, u32::try_from(index + 1).unwrap_or(u32::MAX));
+    }
+    (pass.plan, pass.proposed)
+}
+
+impl Pass<'_> {
+    fn place(&mut self, entry: &Entry, position: u32) {
+        let spec = &entry.spec;
+        let min = spec.threads.min;
+        let budget = self.available.after(self.consumed);
+        let cpu_blocked = !covers(budget.threads, min);
+        let (mut blocked, grant_cap) = self.control_blockers(entry, budget);
+        let trial = self.lease_trial(entry);
+        if let Some((key, refusal)) = &trial.refused {
+            blocked.push(Blocked::new(
+                WaitReason::Resource(key.name.clone()),
+                refusal.need.clone(),
+                refusal.never_fits,
+                true,
+            ));
+        }
+        if cpu_blocked {
+            let never_fits = min > self.ceiling;
+            match cpu_reason(budget, min) {
+                WaitReason::Held => blocked.push(Blocked::new(
+                    WaitReason::Held,
+                    self.threads_need(NeedKind::Threads, self.held_purposes.clone(), min, budget),
+                    never_fits,
+                    true,
+                )),
+                WaitReason::Cpu => blocked.push(Blocked::new(
+                    WaitReason::Cpu,
+                    self.threads_need(NeedKind::Threads, None, min, budget),
+                    never_fits,
+                    true,
+                )),
+                _ => {}
+            }
+        }
+
+        if blocked.is_empty() {
+            if let Some(need) = self.claim_on(entry, &trial, budget) {
+                self.plan.waits.push(Wait {
+                    job: spec.id.clone(),
+                    reason: WaitReason::AgeLimit,
+                    position,
+                    need,
+                    never_fits: false,
+                });
+            } else {
+                self.admit(entry, trial, grant_cap.min(whole(budget.threads)));
+            }
+            return;
+        }
+
+        let never_fits = blocked.iter().any(|blocked| blocked.never_fits);
+        let aged = self.inputs.now_ms.saturating_sub(entry.enqueued_ms) > self.age_limit;
+        if aged && !never_fits && blocked.iter().all(|blocked| blocked.claims) {
+            if cpu_blocked && self.thread_claim.is_none() {
+                self.thread_claim = Some(spec.request.clone());
+            }
+            if let Some((key, refusal)) = trial.refused {
+                self.resource_claims.entry(key).or_insert(Need {
+                    holder: Some(spec.request.clone()),
+                    ..refusal.need
+                });
+            }
+        }
+        let first = blocked.remove(0);
+        self.plan.waits.push(Wait {
+            job: spec.id.clone(),
+            reason: first.reason,
+            position,
+            need: first.need,
+            never_fits,
+        });
+    }
+
+    /// Blockers that outrank resources, in precedence order (hold, profile, gate limit), and the
+    /// most threads the gate limit leaves this entry.
+    fn control_blockers(&self, entry: &Entry, budget: Available) -> (Vec<Blocked>, u32) {
+        let Inputs {
+            config,
+            host,
+            controls,
+            ..
+        } = *self.inputs;
+        let spec = &entry.spec;
+        let min = spec.threads.min;
+        let profile_name = Some(controls.active.name.clone());
+        let mut blocked = Vec::new();
+        if controls.holds.starts.is_some() {
+            let need = self.threads_need(NeedKind::Hold, None, min, budget);
+            blocked.push(Blocked::new(WaitReason::Hold, need, false, false));
+        }
+        if new_work_holds(
+            &controls.profile,
+            spec,
+            config.memory.large_cutoff,
+            host.threads,
+        ) {
+            let need = self.threads_need(NeedKind::Profile, profile_name.clone(), min, budget);
+            blocked.push(Blocked::new(WaitReason::Profile, need, false, false));
+        }
+        if !covers(budget.threads, min) && cpu_reason(budget, min) == WaitReason::Profile {
+            let need = self.threads_need(NeedKind::Profile, profile_name, min, budget);
+            let never_fits = min > self.ceiling;
+            blocked.push(Blocked::new(WaitReason::Profile, need, never_fits, true));
+        }
+
+        let mut grant_cap = spec.threads.max;
+        if let Some(&limit) = controls.gate_limits.get(&spec.request) {
+            let used = self.gate_used.get(&spec.request).copied().unwrap_or(0);
+            let remainder = limit.saturating_sub(used);
+            if remainder < min {
+                let need = Need {
+                    kind: NeedKind::GateLimit,
+                    name: Some(spec.request.to_string()),
+                    need: u64::from(min),
+                    free: u64::from(remainder),
+                    total: u64::from(limit),
+                    holder: None,
+                };
+                blocked.push(Blocked::new(
+                    WaitReason::GateLimit,
+                    need,
+                    min > limit,
+                    false,
+                ));
+            }
+            grant_cap = grant_cap.min(remainder);
+        }
+        (blocked, grant_cap)
+    }
+
+    fn lease_trial(&self, entry: &Entry) -> Trial {
+        let spec = &entry.spec;
+        let holder = Holder {
+            job: spec.id.clone(),
+            request: spec.request.clone(),
+        };
+        let mut trial = Trial {
+            book: self.book.clone(),
+            leases: Vec::new(),
+            refused: None,
+        };
+        for resource in &entry.uses {
+            let key = ResourceKey {
+                repo: spec.repo.clone(),
+                name: resource.name.clone(),
+            };
+            let probe = self.inputs.probe;
+            let outcome = match (resource.kind, resource.exact_base) {
+                (ResourceKind::Ports(count), Some(base)) => {
+                    trial.book.lease_exact(&holder, &key, count, base, probe)
+                }
+                (kind, _) => trial.book.lease(&holder, &key, kind, probe),
+            };
+            match outcome {
+                Ok(lease) => trial.leases.push((key, lease)),
+                Err(refusal) => {
+                    trial.refused = Some((key, refusal));
+                    break;
+                }
+            }
+        }
+        trial
+    }
+
+    /// What an older entry past the age limit has first claim on that this entry would consume.
+    fn claim_on(&self, entry: &Entry, trial: &Trial, budget: Available) -> Option<Need> {
+        if let Some(request) = &self.thread_claim {
+            return Some(Need {
+                holder: Some(request.clone()),
+                ..self.threads_need(NeedKind::Threads, None, entry.spec.threads.min, budget)
+            });
+        }
+        trial
+            .leases
+            .iter()
+            .find_map(|(key, _)| self.resource_claims.get(key).cloned())
+    }
+
+    fn admit(&mut self, entry: &Entry, trial: Trial, threads: u32) {
+        let spec = &entry.spec;
+        self.consumed = self.consumed.saturating_add(threads);
+        let used = self.gate_used.entry(spec.request.clone()).or_default();
+        *used = used.saturating_add(threads);
+        self.book = trial.book;
+        self.proposed.insert(
+            spec.id.clone(),
+            trial
+                .leases
+                .iter()
+                .map(|(key, lease)| (key.clone(), lease.grant))
+                .collect(),
+        );
+        self.plan.candidates.push(Candidate {
+            job: spec.id.clone(),
+            threads,
+            leases: trial.leases.into_iter().map(|(_, lease)| lease).collect(),
+            affinity: self.pinned.clone(),
+        });
+    }
+
+    fn threads_need(
+        &self,
+        kind: NeedKind,
+        name: Option<String>,
+        min: u32,
+        budget: Available,
+    ) -> Need {
+        Need {
+            kind,
+            name,
+            need: u64::from(min),
+            free: u64::from(whole(budget.threads)),
+            total: u64::from(self.inputs.host.threads),
+            holder: None,
+        }
+    }
+}
+
+/// Names the control that keeps a job off CPUs it would otherwise fit on: the profile first, then
+/// threads held for a named purpose; `cpu` only when the host is short with every control lifted.
+fn cpu_reason(budget: Available, min: u32) -> WaitReason {
+    if covers(budget.without_profile, min) {
+        WaitReason::Profile
+    } else if covers(budget.without_held, min) {
+        WaitReason::Held
+    } else if covers(budget.unrestricted, min) {
+        WaitReason::Profile
+    } else {
+        WaitReason::Cpu
+    }
+}

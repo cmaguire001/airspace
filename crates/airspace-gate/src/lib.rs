@@ -1,1 +1,19 @@
 #![deny(unsafe_code)]
+
+mod guard;
+mod plan;
+mod run;
+mod split;
+mod variants;
+
+pub use guard::{GuardResult, RACE_NOTE, SERIAL_REASON, SerialProposal};
+pub use plan::{
+    DurationLookup, GateOptions, GatePlan, GateSource, PlanError, PortLease, Program, ShardEnv,
+    ShardId, ShardKind, ShardSpec, StepPlan,
+};
+pub use run::{
+    CancelReason, Followups, GateResult, GateRun, InterruptKind, Outcome, ResourceInterruption,
+    Retry, RunContext, ShardOutcome, ShardResult, StepEnded, StepResult,
+};
+pub use split::split_units;
+pub use variants::{Prove, SplitMix64, plan_prove, plan_repro, shuffle_units};

@@ -1,1 +1,244 @@
 #![deny(unsafe_code)]
+
+mod controls;
+mod cpu;
+mod profiles;
+mod queue;
+mod resources;
+
+use std::collections::BTreeMap;
+
+use airspace_model::{
+    CpuList, HostFacts, HostSnapshot, JobId, JobSpec, MachineConfig, RequestId, WaitReason,
+};
+
+pub use controls::{Controls, Expired, UnknownProfile};
+pub use cpu::{Available, available_threads};
+pub use profiles::{affinity, is_heavy, new_work_holds, priority_of, thread_ceiling};
+pub use resources::{
+    Grant, Holder, Lease, PortProbe, Refusal, ResourceBook, ResourceKey, ResourceKind, ResourceUse,
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NeedKind {
+    Threads,
+    Resource,
+    Profile,
+    Hold,
+    GateLimit,
+}
+
+/// What a waiting job needs, in the shape of the status `need` object; `holder` is the request
+/// that holds the resource, or the older request with first claim under the age limit.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Need {
+    pub kind: NeedKind,
+    pub name: Option<String>,
+    pub need: u64,
+    pub free: u64,
+    pub total: u64,
+    pub holder: Option<RequestId>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RunningJob {
+    pub job: JobId,
+    pub request: RequestId,
+    pub threads: u32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Candidate {
+    pub job: JobId,
+    pub threads: u32,
+    pub leases: Vec<Lease>,
+    pub affinity: Option<CpuList>,
+}
+
+/// `position` is 1-based in queue order; `never_fits` marks a need that the current profile and
+/// resource declarations can never satisfy, so it claims nothing under the age limit.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Wait {
+    pub job: JobId,
+    pub reason: WaitReason,
+    pub position: u32,
+    pub need: Need,
+    pub never_fits: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SchedPlan {
+    pub candidates: Vec<Candidate>,
+    pub waits: Vec<Wait>,
+    pub available: Available,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Entry {
+    pub(crate) spec: JobSpec,
+    pub(crate) uses: Vec<ResourceUse>,
+    pub(crate) enqueued_ms: u64,
+    pub(crate) seq: u64,
+}
+
+#[derive(Clone, Debug)]
+struct Charge {
+    threads: u32,
+    started_ms: u64,
+}
+
+#[derive(Debug)]
+pub struct Scheduler {
+    config: MachineConfig,
+    host: HostFacts,
+    queue: Vec<Entry>,
+    next_seq: u64,
+    book: ResourceBook,
+    charges: BTreeMap<JobId, Charge>,
+    proposed: BTreeMap<JobId, Vec<(ResourceKey, Grant)>>,
+}
+
+impl Scheduler {
+    pub fn new(config: MachineConfig, host: HostFacts) -> Self {
+        let book = ResourceBook::new(config.ports.range.clone());
+        Self {
+            config,
+            host,
+            queue: Vec::new(),
+            next_seq: 0,
+            book,
+            charges: BTreeMap::new(),
+            proposed: BTreeMap::new(),
+        }
+    }
+
+    /// Queues a job with the resources its step uses; a job id already queued keeps its original
+    /// entry and place, and the call returns false.
+    pub fn enqueue(&mut self, spec: JobSpec, uses: Vec<ResourceUse>, now_ms: u64) -> bool {
+        if self.queue.iter().any(|entry| entry.spec.id == spec.id) {
+            return false;
+        }
+        self.next_seq += 1;
+        self.queue.push(Entry {
+            spec,
+            uses,
+            enqueued_ms: now_ms,
+            seq: self.next_seq,
+        });
+        true
+    }
+
+    pub fn remove(&mut self, job: &JobId) -> Option<JobSpec> {
+        self.proposed.remove(job);
+        let index = self.queue.iter().position(|entry| &entry.spec.id == job)?;
+        Some(self.queue.remove(index).spec)
+    }
+
+    pub fn queued(&self) -> impl Iterator<Item = &JobSpec> {
+        self.queue.iter().map(|entry| &entry.spec)
+    }
+
+    pub fn plan(
+        &mut self,
+        snapshot: &HostSnapshot,
+        now_ms: u64,
+        controls: &Controls,
+        running: &[RunningJob],
+        probe: &dyn PortProbe,
+    ) -> SchedPlan {
+        let window = millis(self.config.cpu.start_charge);
+        self.charges
+            .retain(|_, charge| now_ms.saturating_sub(charge.started_ms) < window);
+        let (plan, proposed) = queue::plan(&queue::Inputs {
+            config: &self.config,
+            host: &self.host,
+            queue: &self.queue,
+            book: &self.book,
+            snapshot,
+            now_ms,
+            controls,
+            running,
+            charged: self.charged(),
+            probe,
+        });
+        self.proposed = proposed;
+        plan
+    }
+
+    pub fn available(
+        &self,
+        snapshot: &HostSnapshot,
+        controls: &Controls,
+        running: &[RunningJob],
+    ) -> Available {
+        available_threads(
+            snapshot,
+            &self.config.cpu,
+            controls,
+            running_threads(running),
+            self.charged(),
+        )
+    }
+
+    /// Takes a planned job off the queue, commits the leases its plan granted and charges its
+    /// threads against idle until `start_charge` passes.
+    pub fn on_started(&mut self, job: &JobId, threads: u32, now_ms: u64) {
+        if let Some(index) = self.queue.iter().position(|entry| &entry.spec.id == job) {
+            let entry = self.queue.remove(index);
+            let holder = Holder {
+                job: entry.spec.id.clone(),
+                request: entry.spec.request.clone(),
+            };
+            for (key, grant) in self.proposed.remove(job).unwrap_or_default() {
+                self.book.commit(&holder, &key, grant);
+            }
+        }
+        self.charges.insert(
+            job.clone(),
+            Charge {
+                threads,
+                started_ms: now_ms,
+            },
+        );
+    }
+
+    pub fn on_finished(&mut self, job: &JobId) -> Vec<Lease> {
+        self.charges.remove(job);
+        self.proposed.remove(job);
+        self.book.release(job)
+    }
+
+    pub fn set_config(&mut self, config: MachineConfig) {
+        self.book.set_port_range(config.ports.range.clone());
+        self.config = config;
+    }
+
+    pub fn config(&self) -> &MachineConfig {
+        &self.config
+    }
+
+    pub fn resources(&self) -> &ResourceBook {
+        &self.book
+    }
+
+    /// For re-adopting a running job's leases after a daemon restart.
+    pub fn resources_mut(&mut self) -> &mut ResourceBook {
+        &mut self.book
+    }
+
+    fn charged(&self) -> u32 {
+        self.charges
+            .values()
+            .fold(0, |sum, charge| sum.saturating_add(charge.threads))
+    }
+}
+
+pub(crate) fn running_threads(running: &[RunningJob]) -> u32 {
+    running
+        .iter()
+        .fold(0, |sum, job| sum.saturating_add(job.threads))
+}
+
+pub(crate) fn millis(duration: std::time::Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
