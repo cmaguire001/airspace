@@ -10,7 +10,7 @@ use airspace_proto::{
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, de::DeserializeOwned};
 
-use crate::ledger::{LEDGER, visit_records};
+use crate::ledger::{LEDGER, visit_history_records};
 use crate::{LedgerRecord, RequestResult, StoreError};
 
 const HOUR_NS: i128 = 3_600_000_000_000;
@@ -119,11 +119,12 @@ fn visit_ledger(state: &Path, mut visit: impl FnMut(LedgerRecord)) -> Result<(),
         }
     }
     archives.sort_unstable();
-    visit_records(&state.join("ledger.jsonl.1"), &mut visit)?;
+    visit_history_records(&state.join("ledger.jsonl.1"), &mut visit)?;
     for path in archives {
-        visit_records(&path, &mut visit)?;
+        visit_history_records(&path, &mut visit)?;
     }
-    visit_records(&state.join(LEDGER), visit)
+    visit_history_records(&state.join(LEDGER), visit)?;
+    Ok(())
 }
 
 type Period = std::ops::Range<Timestamp>;

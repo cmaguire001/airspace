@@ -169,7 +169,7 @@ impl Ledger {
         }
 
         let mut records = Vec::new();
-        let torn_lines = if let Some(offset) = scan(&file, |record| records.push(record))? {
+        let torn_lines = if let Some(offset) = scan(&file, |record| records.push(record), Err)? {
             file.set_len(offset)?;
             file.sync_all()?;
             1
@@ -244,7 +244,11 @@ impl Ledger {
     }
 }
 
-fn scan(file: &File, mut visit: impl FnMut(LedgerRecord)) -> Result<Option<u64>, StoreError> {
+fn scan(
+    file: &File,
+    mut visit: impl FnMut(LedgerRecord),
+    mut invalid_frame: impl FnMut(StoreError) -> Result<(), StoreError>,
+) -> Result<Option<u64>, StoreError> {
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
     let mut offset = 0;
@@ -257,27 +261,37 @@ fn scan(file: &File, mut visit: impl FnMut(LedgerRecord)) -> Result<Option<u64>,
         if line.last() != Some(&b'\n') {
             return Ok(Some(offset));
         }
-        let Frame { v, rec } = serde_json::from_slice(&line)?;
-        if v != VERSION {
-            return Err(StoreError::LedgerVersion(v));
+        match decode_record(&line) {
+            Ok(record) => visit(record),
+            Err(error) => invalid_frame(error)?,
         }
-        visit(rec);
         offset += size as u64;
     }
 }
 
-pub(crate) fn visit_records(
+fn decode_record(line: &[u8]) -> Result<LedgerRecord, StoreError> {
+    let Frame { v, rec } = serde_json::from_slice(line)?;
+    if v != VERSION {
+        return Err(StoreError::LedgerVersion(v));
+    }
+    Ok(rec)
+}
+
+pub(crate) fn visit_history_records(
     path: &Path,
     visit: impl FnMut(LedgerRecord),
-) -> Result<(), StoreError> {
-    match File::open(path) {
-        Ok(file) => {
-            scan(&file, visit)?;
-            Ok(())
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-    }
+) -> Result<u64, StoreError> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error.into()),
+    };
+    let mut skipped = 0;
+    scan(&file, visit, |_| {
+        skipped += 1;
+        Ok(())
+    })?;
+    Ok(skipped)
 }
 
 #[derive(Debug)]
