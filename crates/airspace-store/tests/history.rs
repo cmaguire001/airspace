@@ -6,7 +6,7 @@ use airspace_proto::{
     DailyWait, GateResult, HeldWindow, HistoryGates, HistoryMemory, HourlyUse, MemoryMode,
     MemoryStop, Outcome, RunResult, ShardResult, SlowUnit, StepResult,
 };
-use airspace_store::{Ledger, LedgerRecord, RequestResult, summarise};
+use airspace_store::{Ledger, LedgerRecord, RequestResult, StoreError, summarise};
 use jiff::Timestamp;
 use tempfile::tempdir;
 
@@ -427,4 +427,61 @@ fn missing_active_files_do_not_hide_rotated_data() {
         }
     );
     assert_eq!(summarise(dir, 0, now).unwrap().memory.waited_starts, 0);
+}
+
+fn unsupported_ledger_frame() -> String {
+    serde_json::json!({
+        "v": 2,
+        "rec": gate("g-unsupported", "2026-12-10T10:00:00Z", 99, vec![]),
+    })
+    .to_string()
+}
+
+#[test]
+fn invalid_committed_frames_are_skipped_by_history() {
+    let state = tempdir().unwrap();
+    let dir = state.path();
+    let path = dir.join("ledger.jsonl");
+    let (mut ledger, _) = Ledger::open(dir).unwrap();
+    ledger
+        .append(gate("g-valid", "2026-12-10T11:00:00Z", 7, vec![]))
+        .unwrap();
+    let now = ts("2026-12-11T12:00:00Z");
+    let expected = summarise(dir, 7, now).unwrap();
+    assert_eq!(
+        expected.gates,
+        HistoryGates {
+            count: 1,
+            wall_ms: 7,
+            one_at_a_time_ms: 0,
+        }
+    );
+
+    let mut committed = format!("garbage\n{}\n", unsupported_ledger_frame()).into_bytes();
+    committed.extend(fs::read(&path).unwrap());
+    fs::write(&path, &committed).unwrap();
+    assert_eq!(summarise(dir, 7, now).unwrap(), expected);
+
+    let archive = ledger.rotate_if_over(0, &[]).unwrap().unwrap();
+    drop(ledger);
+    assert_eq!(summarise(dir, 7, now).unwrap(), expected);
+
+    fs::rename(archive, &path).unwrap();
+    assert!(matches!(Ledger::open(dir), Err(StoreError::Json(_))));
+    assert_eq!(fs::read(&path).unwrap(), committed);
+}
+
+#[test]
+fn ledger_open_preserves_an_unsupported_committed_frame() {
+    let state = tempdir().unwrap();
+    let dir = state.path();
+    let path = dir.join("ledger.jsonl");
+    let committed = format!("{}\n", unsupported_ledger_frame());
+    fs::write(&path, &committed).unwrap();
+
+    assert!(matches!(
+        Ledger::open(dir),
+        Err(StoreError::LedgerVersion(2))
+    ));
+    assert_eq!(fs::read(&path).unwrap(), committed.as_bytes());
 }
