@@ -75,7 +75,13 @@ impl Blocked {
 struct Trial {
     book: ResourceBook,
     leases: Vec<(ResourceKey, Lease)>,
-    refused: Option<(ResourceKey, Refusal)>,
+    refused: Option<LeaseRefusal>,
+}
+
+struct LeaseRefusal {
+    key: ResourceKey,
+    kind: ResourceKind,
+    refusal: Refusal,
 }
 
 struct Pass<'a> {
@@ -89,6 +95,7 @@ struct Pass<'a> {
     book: ResourceBook,
     consumed: u32,
     thread_claim: Option<RequestId>,
+    port_claim: Option<Need>,
     resource_claims: BTreeMap<ResourceKey, Need>,
     plan: SchedPlan,
     proposed: Proposed,
@@ -128,6 +135,7 @@ pub(crate) fn plan(inputs: &Inputs<'_>) -> (SchedPlan, Proposed) {
         book: inputs.book.clone(),
         consumed: 0,
         thread_claim: None,
+        port_claim: None,
         resource_claims: BTreeMap::new(),
         plan: SchedPlan {
             candidates: Vec::new(),
@@ -150,7 +158,7 @@ impl Pass<'_> {
         let cpu_blocked = !covers(budget.threads, min);
         let (mut blocked, grant_cap) = self.control_blockers(entry, budget);
         let trial = self.lease_trial(entry);
-        if let Some((key, refusal)) = &trial.refused {
+        if let Some(LeaseRefusal { key, refusal, .. }) = &trial.refused {
             blocked.push(Blocked::new(
                 WaitReason::Resource(key.name.clone()),
                 refusal.need.clone(),
@@ -198,11 +206,15 @@ impl Pass<'_> {
             if cpu_blocked && self.thread_claim.is_none() {
                 self.thread_claim = Some(spec.request.clone());
             }
-            if let Some((key, refusal)) = trial.refused {
-                self.resource_claims.entry(key).or_insert(Need {
+            if let Some(LeaseRefusal { key, kind, refusal }) = trial.refused {
+                let need = Need {
                     holder: Some(spec.request.clone()),
                     ..refusal.need
-                });
+                };
+                match kind {
+                    ResourceKind::Ports(_) => self.port_claim.get_or_insert(need),
+                    _ => self.resource_claims.entry(key).or_insert(need),
+                };
             }
         }
         let first = blocked.remove(0);
@@ -298,7 +310,11 @@ impl Pass<'_> {
             match outcome {
                 Ok(lease) => trial.leases.push((key, lease)),
                 Err(refusal) => {
-                    trial.refused = Some((key, refusal));
+                    trial.refused = Some(LeaseRefusal {
+                        key,
+                        kind: resource.kind,
+                        refusal,
+                    });
                     break;
                 }
             }
@@ -317,7 +333,11 @@ impl Pass<'_> {
         trial
             .leases
             .iter()
-            .find_map(|(key, _)| self.resource_claims.get(key).cloned())
+            .find_map(|(key, lease)| match lease.grant {
+                Grant::Ports { .. } => self.port_claim.as_ref(),
+                _ => self.resource_claims.get(key),
+            })
+            .cloned()
     }
 
     fn admit(&mut self, entry: &Entry, trial: Trial, threads: u32) {
