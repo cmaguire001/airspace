@@ -1,1 +1,97 @@
+#![deny(unsafe_code)]
 
+mod cgroup;
+pub mod fake;
+mod procfs;
+mod shim;
+mod spawn;
+mod traits;
+
+use std::collections::BTreeMap;
+use std::io;
+use std::path::PathBuf;
+use std::process::Child;
+use std::sync::{Mutex, PoisonError};
+
+use airspace_model::HostFacts;
+
+pub use cgroup::CgroupFs;
+pub use shim::shim_main;
+pub use traits::*;
+
+use procfs::ProcFs;
+
+/// The real host: [`HostProbe`] over `/proc` and `/sys`, [`Spawner`] through the shim, and
+/// [`PortProbe`] by binding.
+#[derive(Debug)]
+pub struct LinuxHost {
+    procfs: ProcFs,
+    shim: ShimProgram,
+    /// Spawned shims are kept until they exit so they are reaped rather than left as zombies.
+    children: Mutex<Vec<Child>>,
+}
+
+impl LinuxHost {
+    pub fn new() -> io::Result<Self> {
+        Ok(Self::with_roots(
+            "/proc",
+            "/sys",
+            ShimProgram::current_exe()?,
+        ))
+    }
+
+    pub fn with_roots(
+        proc_root: impl Into<PathBuf>,
+        sys_root: impl Into<PathBuf>,
+        shim: ShimProgram,
+    ) -> Self {
+        Self {
+            procfs: ProcFs::new(proc_root, sys_root),
+            shim,
+            children: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn reap(&self) {
+        self.children
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+    }
+}
+
+impl HostProbe for LinuxHost {
+    fn facts(&self) -> Result<HostFacts, HostError> {
+        self.procfs.facts()
+    }
+
+    fn cpu_times(&self) -> Result<BTreeMap<u32, CpuTimes>, HostError> {
+        self.procfs.cpu_times()
+    }
+
+    fn meminfo(&self) -> Result<MemInfo, HostError> {
+        self.procfs.meminfo()
+    }
+
+    fn pressure(&self) -> Result<Pressure, HostError> {
+        self.procfs.pressure()
+    }
+
+    fn start_token(&self, pid: u32) -> Result<Option<StartToken>, HostError> {
+        let Some(stat) = self.procfs.pid_stat(pid)? else {
+            return Ok(None);
+        };
+        Ok(Some(StartToken {
+            boot_id: self.procfs.boot_id()?,
+            starttime: stat.starttime,
+        }))
+    }
+
+    fn boot_id(&self) -> Result<String, HostError> {
+        self.procfs.boot_id()
+    }
+
+    fn session_usage(&self, sid: u32) -> Result<SessionUsage, HostError> {
+        self.procfs.session_usage(sid)
+    }
+}

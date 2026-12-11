@@ -1,0 +1,720 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::io;
+use std::ops::Range;
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+
+use airspace_model::{Guard, ThreadRange, parse_duration, parse_size};
+use globset::GlobBuilder;
+use serde::Deserialize;
+use serde::de::{self, Deserializer, Visitor};
+use toml::Spanned;
+
+use crate::placeholders::{Allowed, check};
+use crate::{DeclError, Source};
+
+pub const REPO_FILE: &str = "airspace.toml";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RepoDecl {
+    pub file: PathBuf,
+    pub defaults: RepoDefaults,
+    pub resources: BTreeMap<String, ResourceDecl>,
+    pub steps: BTreeMap<String, StepDecl>,
+    pub gates: BTreeMap<String, Vec<String>>,
+    pub lint: LintDecl,
+}
+
+/// Repo-wide defaults; an absent value falls back to the machine config.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RepoDefaults {
+    pub timeout: Option<Duration>,
+    pub threads: Option<ThreadRange>,
+    pub shard_target: Option<Duration>,
+    pub guard: Option<Guard>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ResourceDecl {
+    Hooked {
+        setup: String,
+        teardown: Option<String>,
+        pool: u32,
+    },
+    Ports {
+        count: u16,
+    },
+    Capacity {
+        limit: u32,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StepDecl {
+    pub id: String,
+    pub run: String,
+    pub needs: Vec<String>,
+    pub units: Vec<UnitPattern>,
+    pub uses: Vec<String>,
+    pub threads: Option<ThreadRange>,
+    pub mem: Option<u64>,
+    pub env: BTreeMap<String, String>,
+    /// Relative to the repo root.
+    pub dir: PathBuf,
+    pub timeout: Option<Duration>,
+    pub shards: Shards,
+    pub rerunnable: bool,
+}
+
+/// One `units` entry as written: a glob, or a Go package pattern prefixed `go:`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnitPattern {
+    pub pattern: String,
+    pub line: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Shards {
+    #[default]
+    Auto,
+    Range {
+        min: u32,
+        max: u32,
+    },
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LintDecl {
+    pub gate: LintGate,
+    pub allow: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LintGate {
+    #[default]
+    Report,
+    Fail,
+}
+
+/// Reads `airspace.toml` at `repo_root`; `Ok(None)` when the repo has none.
+pub fn load_repo(repo_root: &Path) -> Result<Option<RepoDecl>, DeclError> {
+    let file = repo_root.join(REPO_FILE);
+    match std::fs::read_to_string(&file) {
+        Ok(text) => parse_repo(&text, &file).map(Some),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(DeclError {
+            file,
+            line: None,
+            key: String::new(),
+            message: error.to_string(),
+        }),
+    }
+}
+
+pub fn parse_repo(text: &str, file: &Path) -> Result<RepoDecl, DeclError> {
+    let source = Source { file, text };
+    let raw: RawRepo = toml::from_str(text).map_err(|error| source.toml_error(&error))?;
+    raw.validate(&source)
+}
+
+impl RepoDecl {
+    /// The steps gate `name` runs, narrowed to `only_steps` when it is non-empty, with every
+    /// transitively needed step placed before the steps that need it.
+    pub fn gate_steps(&self, name: &str, only_steps: &[String]) -> Result<Vec<String>, DeclError> {
+        let error = |key: String, message: String| DeclError {
+            file: self.file.clone(),
+            line: None,
+            key,
+            message,
+        };
+        let listed = self.gates.get(name).ok_or_else(|| {
+            error(
+                format!("gates.{name}"),
+                format!("no gate named {name:?} is declared"),
+            )
+        })?;
+        let roots = if only_steps.is_empty() {
+            listed.clone()
+        } else {
+            let whole = self.closure(listed);
+            for step in only_steps {
+                if !whole.contains(step) {
+                    return Err(error(
+                        format!("gates.{name}"),
+                        format!("gate {name:?} does not run step {step:?}"),
+                    ));
+                }
+            }
+            only_steps.to_vec()
+        };
+        Ok(self.closure(&roots))
+    }
+
+    fn closure(&self, roots: &[String]) -> Vec<String> {
+        fn visit(decl: &RepoDecl, id: &str, seen: &mut BTreeSet<String>, order: &mut Vec<String>) {
+            if !seen.insert(id.to_owned()) {
+                return;
+            }
+            if let Some(step) = decl.steps.get(id) {
+                for need in &step.needs {
+                    visit(decl, need, seen, order);
+                }
+            }
+            order.push(id.to_owned());
+        }
+        let mut seen = BTreeSet::new();
+        let mut order = Vec::new();
+        for root in roots {
+            visit(self, root, &mut seen, &mut order);
+        }
+        order
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRepo {
+    version: Spanned<u32>,
+    #[serde(default)]
+    defaults: RawDefaults,
+    #[serde(default)]
+    resources: BTreeMap<String, Spanned<RawResource>>,
+    #[serde(default)]
+    steps: BTreeMap<String, Spanned<RawStep>>,
+    #[serde(default)]
+    gates: BTreeMap<String, Spanned<Vec<Spanned<String>>>>,
+    #[serde(default)]
+    lint: RawLint,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDefaults {
+    timeout: Option<Time>,
+    threads: Option<Threads>,
+    shard_target: Option<Time>,
+    guard: Option<Guard>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawResource {
+    setup: Option<Spanned<String>>,
+    teardown: Option<Spanned<String>>,
+    pool: Option<Spanned<u32>>,
+    ports: Option<Spanned<u16>>,
+    capacity: Option<Spanned<u32>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawStep {
+    run: Spanned<String>,
+    #[serde(default)]
+    needs: Vec<Spanned<String>>,
+    #[serde(default)]
+    units: Vec<Spanned<String>>,
+    #[serde(default)]
+    uses: Vec<Spanned<String>>,
+    threads: Option<Threads>,
+    mem: Option<Size>,
+    #[serde(default)]
+    env: BTreeMap<String, Spanned<String>>,
+    dir: Option<Spanned<String>>,
+    timeout: Option<Time>,
+    shards: Option<Shards>,
+    #[serde(default)]
+    rerunnable: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawLint {
+    #[serde(default)]
+    gate: LintGate,
+    #[serde(default)]
+    allow: Vec<String>,
+}
+
+impl RawRepo {
+    fn validate(self, source: &Source<'_>) -> Result<RepoDecl, DeclError> {
+        if *self.version.get_ref() != 1 {
+            return Err(source.error(
+                Some(self.version.span()),
+                "version",
+                format!("unsupported version {}; expected 1", self.version.get_ref()),
+            ));
+        }
+
+        let mut resources = BTreeMap::new();
+        for (name, raw) in self.resources {
+            let key = format!("resources.{name}");
+            if !valid_name(&name, 32, b"-") {
+                return Err(source.error(
+                    Some(raw.span()),
+                    key,
+                    "resource names match [a-z0-9][a-z0-9-]{0,31}",
+                ));
+            }
+            let span = raw.span();
+            let decl = raw.into_inner().validate(source, &key, span)?;
+            resources.insert(name, decl);
+        }
+
+        for (id, raw) in &self.steps {
+            let key = format!("steps.{id}");
+            if !valid_name(id, 64, b"_-") {
+                return Err(source.error(
+                    Some(raw.span()),
+                    key,
+                    "step ids match [a-z0-9][a-z0-9_-]{0,63}",
+                ));
+            }
+            raw.get_ref()
+                .validate(source, &key, &self.steps, &resources)?;
+        }
+
+        for (name, steps) in &self.gates {
+            for step in steps.get_ref() {
+                if !self.steps.contains_key(step.get_ref()) {
+                    return Err(source.error(
+                        Some(step.span()),
+                        format!("gates.{name}"),
+                        format!("unknown step {:?}", step.get_ref()),
+                    ));
+                }
+            }
+        }
+
+        find_cycle(source, &self.steps)?;
+
+        let steps = self
+            .steps
+            .into_iter()
+            .map(|(id, raw)| {
+                let step = raw.into_inner().into_decl(&id, source);
+                (id, step)
+            })
+            .collect();
+
+        Ok(RepoDecl {
+            file: source.file.to_path_buf(),
+            defaults: RepoDefaults {
+                timeout: self.defaults.timeout.map(|time| time.0),
+                threads: self.defaults.threads.map(|threads| threads.0),
+                shard_target: self.defaults.shard_target.map(|time| time.0),
+                guard: self.defaults.guard,
+            },
+            resources,
+            steps,
+            gates: self
+                .gates
+                .into_iter()
+                .map(|(name, steps)| {
+                    let steps = steps.into_inner().into_iter().map(Spanned::into_inner);
+                    (name, steps.collect())
+                })
+                .collect(),
+            lint: LintDecl {
+                gate: self.lint.gate,
+                allow: self.lint.allow,
+            },
+        })
+    }
+}
+
+impl RawResource {
+    fn validate(
+        self,
+        source: &Source<'_>,
+        key: &str,
+        span: Range<usize>,
+    ) -> Result<ResourceDecl, DeclError> {
+        let hooked = [
+            ("setup", self.setup.as_ref().map(Spanned::span)),
+            ("teardown", self.teardown.as_ref().map(Spanned::span)),
+            ("pool", self.pool.as_ref().map(Spanned::span)),
+        ]
+        .into_iter()
+        .find_map(|(field, span)| Some((field, span?)));
+        let ports = self.ports.as_ref().map(|ports| ("ports", ports.span()));
+        let capacity = self
+            .capacity
+            .as_ref()
+            .map(|limit| ("capacity", limit.span()));
+        let kinds: Vec<_> = [hooked.clone(), ports, capacity]
+            .into_iter()
+            .flatten()
+            .collect();
+        match kinds.as_slice() {
+            [] => {
+                return Err(source.error(
+                    Some(span),
+                    key,
+                    "a resource declares exactly one of setup, ports or capacity",
+                ));
+            }
+            [_] => {}
+            [(first, _), (second, span), ..] => {
+                return Err(source.error(
+                    Some(span.clone()),
+                    format!("{key}.{second}"),
+                    format!(
+                        "a resource is exactly one of hooked (setup), ports or capacity; \
+                         {first} and {second} cannot be combined"
+                    ),
+                ));
+            }
+        }
+        let positive = |value: &Spanned<u32>, field: &str| {
+            if *value.get_ref() == 0 {
+                Err(source.error(
+                    Some(value.span()),
+                    format!("{key}.{field}"),
+                    format!("{field} must be at least 1"),
+                ))
+            } else {
+                Ok(*value.get_ref())
+            }
+        };
+        let no_ports: &[&str] = &[];
+        let allowed = Allowed {
+            units: false,
+            ports: no_ports,
+        };
+        let template = |text: &Spanned<String>, field: &str| {
+            check(text.get_ref(), &allowed).map_err(|message| {
+                source.error(Some(text.span()), format!("{key}.{field}"), message)
+            })
+        };
+
+        if let Some(ports) = &self.ports {
+            if *ports.get_ref() == 0 {
+                return Err(source.error(
+                    Some(ports.span()),
+                    format!("{key}.ports"),
+                    "ports must be at least 1",
+                ));
+            }
+            return Ok(ResourceDecl::Ports {
+                count: *ports.get_ref(),
+            });
+        }
+        if let Some(limit) = &self.capacity {
+            return Ok(ResourceDecl::Capacity {
+                limit: positive(limit, "capacity")?,
+            });
+        }
+        let Some(setup) = &self.setup else {
+            let (field, span) = hooked.expect("one resource kind is present");
+            return Err(source.error(
+                Some(span),
+                format!("{key}.{field}"),
+                format!("{field} needs setup in the same resource"),
+            ));
+        };
+        template(setup, "setup")?;
+        if let Some(teardown) = &self.teardown {
+            template(teardown, "teardown")?;
+        }
+        Ok(ResourceDecl::Hooked {
+            setup: setup.get_ref().clone(),
+            teardown: self.teardown.map(Spanned::into_inner),
+            pool: self
+                .pool
+                .as_ref()
+                .map_or(Ok(1), |pool| positive(pool, "pool"))?,
+        })
+    }
+}
+
+impl RawStep {
+    fn validate(
+        &self,
+        source: &Source<'_>,
+        key: &str,
+        steps: &BTreeMap<String, Spanned<RawStep>>,
+        resources: &BTreeMap<String, ResourceDecl>,
+    ) -> Result<(), DeclError> {
+        for need in &self.needs {
+            if !steps.contains_key(need.get_ref()) {
+                return Err(source.error(
+                    Some(need.span()),
+                    format!("{key}.needs"),
+                    format!("unknown step {:?}", need.get_ref()),
+                ));
+            }
+        }
+
+        let mut ports = Vec::new();
+        for used in &self.uses {
+            match resources.get(used.get_ref()) {
+                None => {
+                    return Err(source.error(
+                        Some(used.span()),
+                        format!("{key}.uses"),
+                        format!("unknown resource {:?}", used.get_ref()),
+                    ));
+                }
+                Some(ResourceDecl::Ports { .. }) => ports.push(used.get_ref().as_str()),
+                Some(_) => {}
+            }
+        }
+
+        for unit in &self.units {
+            let pattern = unit.get_ref();
+            let invalid = |message: String| {
+                Err(source.error(Some(unit.span()), format!("{key}.units"), message))
+            };
+            if let Some(go) = pattern.strip_prefix("go:") {
+                if go.trim().is_empty() {
+                    return invalid("go: needs a package pattern".into());
+                }
+            } else if pattern.starts_with('/') {
+                return invalid(format!("{pattern:?} must be relative to the step dir"));
+            } else if let Err(error) = GlobBuilder::new(pattern).literal_separator(true).build() {
+                return invalid(format!("invalid glob {pattern:?}: {error}"));
+            }
+        }
+
+        if let Some(dir) = &self.dir {
+            let path = Path::new(dir.get_ref());
+            let escapes = path
+                .components()
+                .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir));
+            if dir.get_ref().is_empty() || escapes {
+                return Err(source.error(
+                    Some(dir.span()),
+                    format!("{key}.dir"),
+                    "dir must be a relative path inside the repo",
+                ));
+            }
+        }
+
+        let allowed = Allowed {
+            units: !self.units.is_empty(),
+            ports: &ports,
+        };
+        check(self.run.get_ref(), &allowed).map_err(|message| {
+            source.error(Some(self.run.span()), format!("{key}.run"), message)
+        })?;
+        for (name, value) in &self.env {
+            let env_key = format!("{key}.env.{name}");
+            if !valid_env_name(name) {
+                return Err(source.error(
+                    Some(value.span()),
+                    env_key,
+                    "environment names match [A-Za-z_][A-Za-z0-9_]*",
+                ));
+            }
+            check(value.get_ref(), &allowed)
+                .map_err(|message| source.error(Some(value.span()), env_key, message))?;
+        }
+        Ok(())
+    }
+
+    fn into_decl(self, id: &str, source: &Source<'_>) -> StepDecl {
+        StepDecl {
+            id: id.to_owned(),
+            run: self.run.into_inner(),
+            needs: self.needs.into_iter().map(Spanned::into_inner).collect(),
+            units: self
+                .units
+                .into_iter()
+                .map(|unit| UnitPattern {
+                    line: crate::line_at(source.text, unit.span().start),
+                    pattern: unit.into_inner(),
+                })
+                .collect(),
+            uses: self.uses.into_iter().map(Spanned::into_inner).collect(),
+            threads: self.threads.map(|threads| threads.0),
+            mem: self.mem.map(|mem| mem.0),
+            env: self
+                .env
+                .into_iter()
+                .map(|(name, value)| (name, value.into_inner()))
+                .collect(),
+            dir: self
+                .dir
+                .map_or_else(|| PathBuf::from("."), |dir| dir.into_inner().into()),
+            timeout: self.timeout.map(|time| time.0),
+            shards: self.shards.unwrap_or_default(),
+            rerunnable: self.rerunnable,
+        }
+    }
+}
+
+fn find_cycle(
+    source: &Source<'_>,
+    steps: &BTreeMap<String, Spanned<RawStep>>,
+) -> Result<(), DeclError> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mark {
+        Active,
+        Done,
+    }
+
+    fn visit<'s>(
+        id: &'s str,
+        steps: &'s BTreeMap<String, Spanned<RawStep>>,
+        marks: &mut BTreeMap<&'s str, Mark>,
+        path: &mut Vec<&'s str>,
+        source: &Source<'_>,
+    ) -> Result<(), DeclError> {
+        marks.insert(id, Mark::Active);
+        path.push(id);
+        for need in &steps[id].get_ref().needs {
+            let need_id = need.get_ref().as_str();
+            match marks.get(need_id) {
+                Some(Mark::Done) => {}
+                Some(Mark::Active) => {
+                    let start = path.iter().position(|step| *step == need_id).unwrap_or(0);
+                    let mut cycle = path[start..].to_vec();
+                    cycle.push(need_id);
+                    return Err(source.error(
+                        Some(need.span()),
+                        format!("steps.{id}.needs"),
+                        format!("needs form a cycle: {}", cycle.join(" -> ")),
+                    ));
+                }
+                None => visit(need_id, steps, marks, path, source)?,
+            }
+        }
+        path.pop();
+        marks.insert(id, Mark::Done);
+        Ok(())
+    }
+
+    let mut marks = BTreeMap::new();
+    for id in steps.keys() {
+        if !marks.contains_key(id.as_str()) {
+            visit(id, steps, &mut marks, &mut Vec::new(), source)?;
+        }
+    }
+    Ok(())
+}
+
+fn valid_name(name: &str, max: usize, extra: &[u8]) -> bool {
+    let bytes = name.as_bytes();
+    let plain = |byte: &u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    !bytes.is_empty()
+        && bytes.len() <= max
+        && plain(&bytes[0])
+        && bytes.iter().all(|byte| plain(byte) || extra.contains(byte))
+}
+
+fn valid_env_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+enum Scalar<'de> {
+    Int(u64),
+    Text(std::borrow::Cow<'de, str>),
+}
+
+struct ScalarVisitor(&'static str);
+
+impl<'de> Visitor<'de> for ScalarVisitor {
+    type Value = Scalar<'de>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(Scalar::Int(value))
+    }
+
+    fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+        u64::try_from(value)
+            .map(Scalar::Int)
+            .map_err(|_| E::invalid_value(de::Unexpected::Signed(value), &self))
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(Scalar::Text(value.to_owned().into()))
+    }
+
+    fn visit_borrowed_str<E: de::Error>(self, value: &'de str) -> Result<Self::Value, E> {
+        Ok(Scalar::Text(value.into()))
+    }
+
+    fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+        Ok(Scalar::Text(value.into()))
+    }
+}
+
+fn scalar<'de, D: Deserializer<'de>>(
+    deserializer: D,
+    expecting: &'static str,
+) -> Result<Scalar<'de>, D::Error> {
+    deserializer.deserialize_any(ScalarVisitor(expecting))
+}
+
+fn count<E: de::Error>(value: u64) -> Result<u32, E> {
+    u32::try_from(value).map_err(|_| E::custom("count is too large"))
+}
+
+struct Threads(ThreadRange);
+
+impl<'de> Deserialize<'de> for Threads {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let range = match scalar(deserializer, "a thread count N or a string \"A..B\"")? {
+            Scalar::Int(value) => ThreadRange::new(count(value)?, count(value)?),
+            Scalar::Text(text) => text.parse(),
+        };
+        range.map(Self).map_err(de::Error::custom)
+    }
+}
+
+struct Size(u64);
+
+impl<'de> Deserialize<'de> for Size {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match scalar(deserializer, "a byte count or a size such as \"2GiB\"")? {
+            Scalar::Int(bytes) => Ok(Self(bytes)),
+            Scalar::Text(text) => parse_size(&text).map(Self).map_err(de::Error::custom),
+        }
+    }
+}
+
+struct Time(Duration);
+
+impl<'de> Deserialize<'de> for Time {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        parse_duration(&text).map(Self).map_err(de::Error::custom)
+    }
+}
+
+impl<'de> Deserialize<'de> for Shards {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let invalid = "shards is \"auto\", a count N, or a range \"A..B\" with 1 <= A <= B";
+        let range = |min: u32, max: u32| {
+            if min == 0 || min > max {
+                Err(de::Error::custom(invalid))
+            } else {
+                Ok(Self::Range { min, max })
+            }
+        };
+        match scalar(deserializer, "\"auto\", a count N, or a range \"A..B\"")? {
+            Scalar::Int(value) => range(count(value)?, count(value)?),
+            Scalar::Text(text) if text == "auto" => Ok(Self::Auto),
+            Scalar::Text(text) => {
+                let (min, max) = text.split_once("..").unwrap_or((&*text, &*text));
+                let parse = |part: &str| {
+                    part.trim()
+                        .parse::<u32>()
+                        .map_err(|_| de::Error::custom(invalid))
+                };
+                range(parse(min)?, parse(max)?)
+            }
+        }
+    }
+}

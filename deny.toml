@@ -1,0 +1,30 @@
+[graph]
+targets = ["x86_64-unknown-linux-gnu"]
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = [
+    { id = "RUSTSEC-2026-0542", reason = "humantime is unmaintained, not unsound; it reaches only the test build, through trycmd" },
+]
+
+[licenses]
+version = 2
+# unicode-ident requires Unicode-3.0 alongside its MIT or Apache-2.0 license.
+allow = ["Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-3-Clause", "MIT", "Unicode-3.0"]
+private = { ignore = true }
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Private workspace crates resolve their local dependencies by path.
+allow-wildcard-paths = true
+deny = [
+    { name = "tokio", reason = "Blocking sockets and channels keep the engine independent of an async runtime." },
+    { name = "nix", reason = "rustix supplies the Linux system call bindings." },
+    { name = "chrono", reason = "jiff supplies duration parsing and local-time conversion." },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

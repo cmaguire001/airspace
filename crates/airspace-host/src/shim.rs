@@ -1,0 +1,162 @@
+use std::ffi::OsString;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+use jiff::Timestamp;
+
+use crate::procfs::ProcFs;
+use crate::traits::ExitRecord;
+
+const SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
+const EXIT_SPAWN_FAILED: i32 = 125;
+const EXIT_USAGE: i32 = 64;
+const EXIT_INTERNAL: i32 = 70;
+
+/// Body of the hidden `__shim EXIT_FILE COMMAND` subcommand; `args` follow `__shim`. Runs
+/// `COMMAND` under `/bin/sh -c`, waits for it, writes its [`ExitRecord`] to `EXIT_FILE` and
+/// returns the status the shim process should exit with.
+pub fn shim_main<I>(args: I) -> i32
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut args = args.into_iter();
+    let (Some(exit_file), Some(command), None) = (args.next(), args.next(), args.next()) else {
+        eprintln!("usage: __shim EXIT_FILE COMMAND");
+        return EXIT_USAGE;
+    };
+    let exit_file = PathBuf::from(exit_file);
+
+    // The command gets its own process group so a signal sent to the session's job groups
+    // spares the shim, which must outlive the command to record how it ended.
+    let spawned = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(&command)
+        .process_group(0)
+        .spawn();
+    let mut child = match spawned {
+        Ok(child) => child,
+        Err(err) => {
+            eprintln!("airspace shim: cannot start /bin/sh: {err}");
+            let record = ExitRecord {
+                exit_code: Some(EXIT_SPAWN_FAILED),
+                signal: None,
+                ended_at: Timestamp::now(),
+                max_rss_kib: 0,
+            };
+            return finish(&exit_file, &record, EXIT_SPAWN_FAILED);
+        }
+    };
+
+    let sampler = PeakSampler::start();
+    let status = child.wait();
+    let max_rss_kib = sampler.finish();
+    let status = match status {
+        Ok(status) => status,
+        Err(err) => {
+            eprintln!("airspace shim: cannot wait for the command: {err}");
+            return EXIT_INTERNAL;
+        }
+    };
+    let record = ExitRecord {
+        exit_code: status.code(),
+        signal: if status.code().is_some() {
+            None
+        } else {
+            status.signal()
+        },
+        ended_at: Timestamp::now(),
+        max_rss_kib,
+    };
+    let code = record
+        .exit_code
+        .or(record.signal.map(|signal| 128 + signal))
+        .unwrap_or(EXIT_INTERNAL);
+    finish(&exit_file, &record, code)
+}
+
+fn finish(exit_file: &Path, record: &ExitRecord, code: i32) -> i32 {
+    match write_atomically(exit_file, record) {
+        Ok(()) => code,
+        Err(err) => {
+            eprintln!("airspace shim: cannot write {}: {err}", exit_file.display());
+            EXIT_INTERNAL
+        }
+    }
+}
+
+/// A reader polling for the exit file must see either no file or a complete record, so the
+/// record goes to a temporary name in the same directory and is renamed into place.
+fn write_atomically(path: &Path, record: &ExitRecord) -> io::Result<()> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "exit file has no name"))?;
+    let mut temporary_name = OsString::from(".");
+    temporary_name.push(name);
+    temporary_name.push(format!(".{}.tmp", std::process::id()));
+    let temporary = path.with_file_name(temporary_name);
+    let mut file = File::create(&temporary)?;
+    serde_json::to_writer(&mut file, record)?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    fs::rename(&temporary, path)
+}
+
+/// Rejected: `getrusage(RUSAGE_CHILDREN)`, which needs libc or a rustix feature this crate does
+/// not have. The peak is sampled from `/proc` instead, over every process of the shim's session.
+struct PeakSampler {
+    stop: mpsc::Sender<()>,
+    worker: thread::JoinHandle<u64>,
+}
+
+impl PeakSampler {
+    fn start() -> Self {
+        let (stop, stopped) = mpsc::channel::<()>();
+        let worker = thread::spawn(move || {
+            let procfs = ProcFs::new("/proc", "/sys");
+            let own = std::process::id();
+            let Some(sid) = rustix::process::getsid(None)
+                .ok()
+                .and_then(|sid| u32::try_from(sid.as_raw_nonzero().get()).ok())
+            else {
+                return 0;
+            };
+            let mut peak = 0;
+            loop {
+                peak = peak.max(session_rss_kib(&procfs, sid, own));
+                match stopped.recv_timeout(SAMPLE_INTERVAL) {
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    _ => return peak,
+                }
+            }
+        });
+        Self { stop, worker }
+    }
+
+    fn finish(self) -> u64 {
+        let _ = self.stop.send(());
+        self.worker.join().unwrap_or(0)
+    }
+}
+
+/// The larger of the summed resident set and the biggest single high-water mark, so a short
+/// spike in one process between samples still counts.
+fn session_rss_kib(procfs: &ProcFs, sid: u32, own: u32) -> u64 {
+    let Ok(members) = procfs.session_members(sid) else {
+        return 0;
+    };
+    let mut sum = 0;
+    let mut single = 0;
+    for (pid, _) in members.into_iter().filter(|(pid, _)| *pid != own) {
+        if let Some(memory) = procfs.pid_memory(pid) {
+            sum += memory.rss_kib;
+            single = single.max(memory.hwm_kib);
+        }
+    }
+    sum.max(single)
+}
