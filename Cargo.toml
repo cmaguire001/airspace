@@ -6,6 +6,7 @@ members = ["crates/*"]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
+publish = false
 
 [workspace.dependencies]
 serde = { version = "=1.0.230", features = ["derive"] }

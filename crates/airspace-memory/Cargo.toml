@@ -3,6 +3,7 @@ name = "airspace-memory"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+publish.workspace = true
 
 [dependencies]
 airspace-model = { path = "../airspace-model" }
