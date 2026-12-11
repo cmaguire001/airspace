@@ -515,6 +515,7 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+publish = false
 rust-version = "1.88"
 
 [workspace.dependencies]
@@ -578,7 +579,7 @@ use_try_shorthand = true
             let manifest = read_table(&crates.join(name).join("Cargo.toml"));
             let package = manifest["package"].as_table().unwrap();
             assert_eq!(package["name"].as_str(), Some(name));
-            for key in ["edition", "rust-version", "version"] {
+            for key in ["edition", "publish", "rust-version", "version"] {
                 assert_eq!(package[key], inherited, "{name} package.{key}");
             }
             assert_eq!(manifest["lints"], inherited, "{name} lints");
@@ -661,7 +662,7 @@ use_try_shorthand = true
 features = ["event", "fs", "net", "pipe", "process", "rand", "thread"]"#
                     }
                     ("airspace-server", "rustix") => "workspace = true\nfeatures = ['net']",
-                    ("airspace-store", "rustix") => "workspace = true\nfeatures = ['fs']",
+                    ("airspace-store", "rustix") => "workspace = true\nfeatures = ['fs', 'rand']",
                     ("aspc", "rustix") => {
                         "workspace = true\nfeatures = ['event', 'net', 'termios']"
                     }
