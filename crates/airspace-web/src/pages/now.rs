@@ -414,12 +414,12 @@ fn ring_cells(snapshot: &Snapshot) -> Ring {
     let status = &snapshot.status;
     let threads = usize::try_from(status.host.threads).unwrap_or(usize::MAX);
     let mut cells = vec![Cell::Free; threads];
-    let kept: Vec<usize> = match snapshot
+    let profile = snapshot
         .profiles
         .profiles
         .iter()
-        .find(|profile| profile.name == status.profile.name)
-    {
+        .find(|profile| profile.name == status.profile.name);
+    let kept: Vec<usize> = match profile {
         Some(profile) => cpu_list(&profile.keep_cpus, threads),
         None => (0..usize::try_from(status.kept_threads)
             .unwrap_or(0)
@@ -429,7 +429,7 @@ fn ring_cells(snapshot: &Snapshot) -> Ring {
     for index in kept {
         cells[index] = Cell::Kept;
     }
-    let kept = cells.iter().filter(|cell| **cell == Cell::Kept).count();
+    let kept_cpus = cells.iter().filter(|cell| **cell == Cell::Kept).count();
     let busy = whole_threads(status.host.busy_threads);
     let held: usize = status
         .holds
@@ -445,9 +445,20 @@ fn ring_cells(snapshot: &Snapshot) -> Ring {
     for cell in free_slots.by_ref().take(busy) {
         *cell = Cell::Busy;
     }
-    for cell in free_slots.take(held) {
+    for cell in free_slots.by_ref().take(held) {
         *cell = Cell::Held;
     }
+    // Threads above the profile's max_threads stay idle but are never offered, so the ring
+    // draws them kept; otherwise its free cells would outnumber the free count in the centre.
+    let capped = profile.map_or(0, |profile| {
+        threads
+            .saturating_sub(usize::try_from(profile.max_threads).unwrap_or(usize::MAX))
+            .saturating_sub(kept_cpus)
+    });
+    for cell in free_slots.rev().take(capped) {
+        *cell = Cell::Kept;
+    }
+    let kept = cells.iter().filter(|cell| **cell == Cell::Kept).count();
     Ring { cells, kept, busy }
 }
 

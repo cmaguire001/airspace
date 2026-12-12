@@ -52,6 +52,8 @@ pub fn gate_finished(gate: &GateDetail, _: &Ctx) -> Html {
     let wall = gate.result.as_ref().map_or(0, |result| result.wall_ms);
     let wall_time = fmt::elapsed(wall);
     let id = Html::text(&gate.id);
+    let project = Html::text(fmt::repo_name(&gate.repo));
+    let step = Html::text(&gate.gate);
     let (class, icon, label) = match outcome {
         Some(Outcome::Passed) => ("passed", PASS_ICON, "passed"),
         Some(Outcome::Failed) => ("failed", FAIL_ICON, "failed"),
@@ -85,7 +87,7 @@ pub fn gate_finished(gate: &GateDetail, _: &Ctx) -> Html {
         String::new()
     };
     Html::raw(format!(
-        r#"<div class="toast {class}"><span class="ic">{icon}</span><div><p><strong><code>{id}</code> {label} · {wall_time}</strong></p>{comparison}</div></div>"#
+        r#"<div class="toast {class}"><span class="ic">{icon}</span><div><p><strong>{project} {step} <code>{id}</code> {label} · {wall_time}</strong></p>{comparison}</div></div>"#
     ))
 }
 

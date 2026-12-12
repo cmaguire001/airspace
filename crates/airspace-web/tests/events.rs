@@ -349,6 +349,30 @@ fn only_matching_finished_gate_details_produce_toasts() {
 }
 
 #[test]
+fn the_toast_leads_with_the_project_and_gate_before_the_id() {
+    let (_, Reply::Document(airspace_proto::Message::Response(Response::GateDetail(detail)))) =
+        finished("g-a210", "passed", 182_000, &[])
+    else {
+        panic!("expected gate detail")
+    };
+    let ctx = airspace_web::pages::Ctx {
+        now: SAMPLE.parse().unwrap(),
+        zone: jiff::tz::TimeZone::UTC,
+        reach: airspace_web::pages::Reach {
+            bound: vec![],
+            lan_on: false,
+        },
+        config_path: "unused".into(),
+        host: None,
+    };
+    let html = airspace_web::pages::states::gate_finished(&detail, &ctx);
+    assert!(
+        html.as_str()
+            .contains("<p><strong>repo unit <code>g-a210</code> passed · 3m 02s</strong></p>")
+    );
+}
+
+#[test]
 fn passing_comparison_scales_when_wall_wins_and_when_both_are_zero() {
     for (wall, shards, widths, times) in [
         (

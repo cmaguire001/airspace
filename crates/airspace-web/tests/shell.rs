@@ -120,21 +120,22 @@ fn hold_switch_and_active_profile_follow_status_even_when_idle() {
         assert!(html.contains(&format!(r#"data-op="{op}""#)));
         assert!(html.contains(&format!(r#"data-cmd="{command}""#)));
         assert!(html.contains("Hold new starts"));
-        assert!(html.contains("in use · default"));
+        assert!(html.contains("<em>in use · default</em>"));
+        assert!(!html.contains("profile-note"));
     }
     snapshot.status.profile.name = "<gaming>".into();
     snapshot.status.profile.source = ProfileSource::Set;
     snapshot.status.profile.until = Some("2026-12-11T21:40:00Z".into());
     let html = shell::header(&snapshot, &ctx()).html.to_string();
     assert!(html.contains("&lt;gaming&gt;"));
-    assert!(html.contains("in use · until 15:40"));
-    assert!(!html.contains("in use · default"));
+    assert!(html.contains(r#"<span class="profile-note">until 15:40</span>"#));
+    assert!(!html.contains("in use"));
     snapshot.status.profile.until = Some("invalid".into());
     assert!(
-        shell::header(&snapshot, &ctx())
+        !shell::header(&snapshot, &ctx())
             .html
             .as_str()
-            .contains("in use</")
+            .contains("profile-note")
     );
 }
 
@@ -183,7 +184,8 @@ fn an_empty_profile_list_keeps_the_active_profile_and_hold_form() {
     let html = shell::header(&snapshot, &ctx()).html.to_string();
     assert_eq!(html.matches(r#"data-op="profile_use""#).count(), 0);
     assert_eq!(html.matches(r#"data-op="hold_threads""#).count(), 1);
-    assert!(html.contains("in use · default"));
+    assert!(html.contains(r#"<span class="profile-name">desk</span><svg"#));
+    assert!(!html.contains("in use"));
 }
 
 #[test]
@@ -329,7 +331,7 @@ window.addEventListener("load", () => (async () => {
   check(getComputedStyle(find('.tabs')).order, '3', 'phone moves tabs to their own row');
   root.style.removeProperty('inline-size');
   const hold = find('[role=switch]');
-  check(getComputedStyle(hold).display, 'none', 'view-only writes hidden');
+  check(getComputedStyle(hold).pointerEvents, 'none', 'view-only switch is inert');
   for (const invalid of ['', 'a'.repeat(63), 'a'.repeat(65), 'A'.repeat(64), 'g'.repeat(64)]) {
     unlock(invalid);
     check([viewOnly(), localStorage.getItem('airspace.token')], [true, null], 'invalid token stays locked');

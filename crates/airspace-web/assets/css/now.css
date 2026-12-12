@@ -90,7 +90,7 @@
 @keyframes sweep { to { transform: rotate(360deg); } }
 .read { width: 100%; display: grid; gap: 7px; font-size: 13px; color: var(--ink-2); }
 .read > div { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: baseline; }
-.read .kv { display: inline-flex; gap: 8px; align-items: baseline; }
+.read .kv { display: inline-flex; gap: 8px; align-items: baseline; margin: 0; border-top: 0; }
 .read .link { margin-left: auto; font-size: 13px; }
 .read .k { width: 9px; height: 9px; border-radius: 2px; flex: none; transform: translateY(1px); }
 .read .k.out { border: 1.4px solid var(--sage); }

@@ -66,6 +66,7 @@ pub fn header(snapshot: &Snapshot, ctx: &Ctx) -> Region {
     let status = &snapshot.status;
     let active = &status.profile;
     let note = profile_note(active, ctx);
+    let until = profile_until(active, ctx);
     let menu = profile_menu(snapshot, &note);
     let held = status.holds.starts.is_some();
     let (op, command) = if held {
@@ -78,13 +79,27 @@ pub fn header(snapshot: &Snapshot, ctx: &Ctx) -> Region {
         html: Html::raw(format!(
             r#"<div class="header-reading" data-region="header"><div class="brand">{MARK}<b>airspace</b><span class="host">{}</span></div>
             <div class="bar-end"><div class="profile-control" data-menu-root>
-            <button class="profile" type="button" data-menu-toggle aria-expanded="false" aria-controls="profile-menu"><span class="dot"></span><span class="profile-name">{}</span><span class="profile-note">{note}</span>{CHEVRON}</button>{menu}</div>
+            <button class="profile" type="button" data-menu-toggle aria-expanded="false" aria-controls="profile-menu"><span class="dot"></span><span class="profile-name">{}</span>{until}{CHEVRON}</button>{menu}</div>
             <button class="switch" type="button" role="switch" aria-checked="{held}" aria-label="Hold new starts" data-op="{op}" data-args="{{}}" data-cmd="{command}" data-write>
             <i aria-hidden="true"></i><span class="lbl">Hold new starts</span><span class="lbl-s" aria-hidden="true">Hold</span></button></div></div>"#,
             Html::text(&status.host.name),
             Html::text(&active.name),
         )),
     }
+}
+
+fn profile_until(profile: &ProfileStatus, ctx: &Ctx) -> String {
+    profile
+        .until
+        .as_ref()
+        .and_then(|time| time.parse().ok())
+        .map(|time| {
+            format!(
+                r#"<span class="profile-note">until {}</span>"#,
+                fmt::clock(time, &ctx.zone)
+            )
+        })
+        .unwrap_or_default()
 }
 
 fn profile_note(profile: &ProfileStatus, ctx: &Ctx) -> String {

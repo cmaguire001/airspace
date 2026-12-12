@@ -375,28 +375,41 @@ fn local_midnights_move_the_day_lines_and_labels() {
         .iter()
         .map(|tag| attribute(tag, "x1"))
         .collect();
-    assert_eq!(vertical, ["10", "34", "58", "82", "106", "130", "154"]);
+    assert_eq!(vertical, ["24", "48", "72", "96", "120", "144"]);
     let labels = x_labels(&html);
     let names: Vec<_> = labels.iter().map(|(_, name)| name.as_str()).collect();
-    assert_eq!(
-        names,
-        ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun", "Mon"]
-    );
-    assert_eq!(labels[0].0, "2.98");
-    assert_eq!(labels[1].0, "13.1");
-    assert_eq!(labels[7].0, "95.83");
+    assert_eq!(names, ["Tue", "Wed", "Thu", "Fri", "Sat", "Sun", "Mon"]);
+    assert_eq!(labels[0].0, "7.14");
+    assert_eq!(labels[6].0, "92.86");
 }
 
 #[test]
-fn a_sliver_of_day_at_the_edge_gets_no_label() {
-    let html = region(&render_in(doc(), TimeZone::fixed(tz::offset(20))), "hourly");
-    let vertical: Vec<_> = tags(&html, r#"class="vg""#)
-        .iter()
-        .map(|tag| attribute(tag, "x1"))
-        .collect();
-    assert_eq!(vertical, ["4", "28", "52", "76", "100", "124", "148"]);
-    let names: Vec<_> = x_labels(&html).into_iter().map(|(_, name)| name).collect();
-    assert_eq!(names, ["Tue", "Wed", "Thu", "Fri", "Sat", "Sun", "Mon"]);
+fn the_hourly_axis_names_the_same_days_in_the_same_order_as_waiting_added_per_day() {
+    for offset in [0, 14, 20, -11] {
+        let page = render_in(doc(), TimeZone::fixed(tz::offset(offset)));
+        let hourly: Vec<_> = x_labels(&region(&page, "hourly"))
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect();
+        let waiting = region(&page, "waiting");
+        let bars: Vec<_> = waiting
+            .split("<text ")
+            .skip(1)
+            .map(|label| {
+                label
+                    .split_once('>')
+                    .unwrap()
+                    .1
+                    .split_once("</text>")
+                    .unwrap()
+                    .0
+            })
+            .filter(|label| label.chars().next().unwrap().is_alphabetic())
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(hourly, bars, "offset {offset}");
+        assert_eq!(hourly.len(), 7, "offset {offset}");
+    }
 }
 
 #[test]

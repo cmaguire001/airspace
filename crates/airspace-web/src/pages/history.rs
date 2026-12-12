@@ -4,7 +4,7 @@ use airspace_proto::{
     DailyWait, HeldWindow, HistoryDoc, HistoryMemory, HourlyUse, MemoryMode, MemoryStop, Message,
     Request, Response, SlowUnit,
 };
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use serde_json::json;
 
 use super::{Ctx, Page, PageError, PageRequest, Region, Tab, fmt};
@@ -149,11 +149,7 @@ fn hourly(doc: &HistoryDoc, host_threads: u32, ctx: &Ctx) -> Region {
             .max(host_threads)
             .max(1),
     );
-    let origin = from.or_else(|| {
-        doc.hourly
-            .iter()
-            .find_map(|hour| hour.hour.parse::<Timestamp>().ok())
-    });
+    let origin = axis_origin(doc, from, to, ctx);
 
     let mut points = Vec::new();
     let (mut busy_total, mut held_total, mut thread_total) = (0.0, 0.0, 0.0);
@@ -161,6 +157,9 @@ fn hourly(doc: &HistoryDoc, host_threads: u32, ctx: &Ctx) -> Region {
         let (Some(origin), Ok(time)) = (origin, hour.hour.parse::<Timestamp>()) else {
             continue;
         };
+        if hours_since(origin, time) < 0.0 {
+            continue;
+        }
         let used = usage(hour);
         busy_total += used.busy;
         held_total += used.held;
@@ -281,6 +280,34 @@ fn held_band(
         number(((end - start) * scale).max(0.2)),
         number(height),
     ))
+}
+
+/// The axis starts on a local midnight so its days are the ones the per-day chart names, not a
+/// rolling window that opens mid-day.
+fn axis_origin(
+    doc: &HistoryDoc,
+    from: Option<Timestamp>,
+    to: Option<Timestamp>,
+    ctx: &Ctx,
+) -> Option<Timestamp> {
+    to.and_then(|end| first_day_start(end, doc.days.max(1), ctx))
+        .or(from)
+        .or_else(|| {
+            doc.hourly
+                .iter()
+                .find_map(|hour| hour.hour.parse::<Timestamp>().ok())
+        })
+}
+
+fn first_day_start(to: Timestamp, days: u32, ctx: &Ctx) -> Option<Timestamp> {
+    let last = to.checked_sub(SignedDuration::from_nanos(1)).ok()?;
+    let mut date = last.to_zoned_datetime(ctx.zone.clone()).date();
+    for _ in 1..days {
+        date = date.yesterday().ok()?;
+    }
+    date.to_zoned_datetime(ctx.zone.clone())
+        .ok()
+        .map(|start| start.timestamp())
 }
 
 fn day_marks(origin: Option<Timestamp>, slots: f64, ctx: &Ctx) -> (Vec<f64>, Vec<(f64, String)>) {

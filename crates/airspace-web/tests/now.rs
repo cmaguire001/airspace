@@ -2,7 +2,7 @@ mod support;
 
 use std::sync::Arc;
 
-use airspace_proto::{QueueEntry, Request, StatusDoc, ThreadsHold};
+use airspace_proto::{ProfilesDoc, QueueEntry, Request, StatusDoc, ThreadsHold};
 use airspace_web::Backend;
 use airspace_web::pages::{Ctx, Page, PageRequest, Reach, Snapshot, Tab, now};
 use serde_json::{Value, json};
@@ -22,11 +22,12 @@ fn ctx() -> Ctx {
 }
 
 fn page(status: StatusDoc) -> Page {
+    page_with(status, support::profiles_fixture())
+}
+
+fn page_with(status: StatusDoc, profiles: ProfilesDoc) -> Page {
     let backend: Arc<dyn Backend> = Arc::new(ScriptedBackend::default());
-    let snapshot = Snapshot {
-        status,
-        profiles: support::profiles_fixture(),
-    };
+    let snapshot = Snapshot { status, profiles };
     let ctx = ctx();
     now::render(&PageRequest {
         backend: &backend,
@@ -537,14 +538,14 @@ fn kept_cells_sit_at_the_active_profiles_cpu_indices() {
     let scope = region(&page(status), "scope");
     let expected: Vec<&str> = (0..32)
         .map(|index| match index {
-            0..=7 | 16..=23 => "kept",
+            0..=7 | 16..=23 | 28..=31 => "kept",
             8..=11 => "busy",
             12..=14 => "held",
             _ => "free",
         })
         .collect();
     assert_eq!(cells(&scope), expected);
-    assert!(scope.contains("<strong>16</strong> gaming"));
+    assert!(scope.contains("<strong>20</strong> gaming"));
 }
 
 #[test]
@@ -581,6 +582,36 @@ fn an_away_profile_with_no_kept_cpus_draws_no_kept_cells_or_legend_line() {
         0
     );
     assert!(!scope.contains(r#"<i class="k out"></i>"#));
+}
+
+#[test]
+fn threads_above_the_profile_cap_are_drawn_and_keyed_as_kept() {
+    let mut status = status_fixture();
+    status.host.busy_threads = 6.0;
+    status.free_threads = 16;
+    status.holds.threads[0].threads = 8;
+    let mut profiles = support::profiles_fixture();
+    let desk = &mut profiles.profiles[0];
+    desk.keep_cpus = String::new();
+    desk.max_threads = 30;
+    let scope = region(&page_with(status, profiles), "scope");
+    let mut expected = vec!["busy"; 6];
+    expected.extend(vec!["held"; 8]);
+    expected.extend(vec!["free"; 16]);
+    expected.extend(vec!["kept"; 2]);
+    assert_eq!(cells(&scope), expected);
+    assert!(scope.contains("<strong>16 free</strong>"));
+    assert!(scope.contains("<strong>2</strong> desk"));
+}
+
+#[test]
+fn the_legend_swatches_carry_no_rule_above_them() {
+    let css = include_str!("../assets/css/now.css");
+    let rule = css
+        .lines()
+        .find(|line| line.starts_with(".read .kv {"))
+        .expect("legend swatch rule");
+    assert!(rule.contains("border-top: 0"), "{rule}");
 }
 
 #[test]
