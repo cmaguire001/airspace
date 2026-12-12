@@ -458,6 +458,64 @@ fn instances_recorded_but_not_re_adopted_are_torn_down_after_a_restart() {
 }
 
 #[test]
+fn a_lease_adopted_after_restart_survives_orphan_cleanup_and_is_torn_down_on_release() {
+    let mut before = pools();
+    let hook = hook(2);
+    let idle = lease(&mut before, REPO, "mysql", &hook, "");
+    let busy = lease(&mut before, REPO, "mysql", &hook, "A=2\n");
+    before.release(&idle, true, 0);
+    let recorded = before.records();
+    let busy_record = recorded
+        .iter()
+        .find(|record| record.instance == busy)
+        .unwrap();
+
+    let mut after = pools();
+    let resumed_job = job("j-lease");
+    after.adopt_busy(busy_record, resumed_job.clone());
+    assert_eq!(
+        after.orphans(&recorded),
+        vec![teardown(&idle, &format!("drop.sh {idle}"))]
+    );
+    assert_eq!(after.leased_by(&resumed_job), vec![busy.clone()]);
+
+    assert_eq!(
+        after.release(&busy, true, 0),
+        Some(teardown(&busy, &format!("drop.sh {busy}")))
+    );
+    assert_eq!(after.leased_by(&resumed_job), Vec::<String>::new());
+
+    let next_job = job("j-next");
+    assert_eq!(
+        after.acquire(REPO, "mysql", &hook, &next_job).unwrap(),
+        Acquire::Full
+    );
+    after.teardown_finished(&busy);
+    needs_setup(after.acquire(REPO, "mysql", &hook, &next_job).unwrap());
+}
+
+#[test]
+fn adopting_an_already_known_instance_keeps_its_original_lease() {
+    let mut pools = pools();
+    let name = instance_name(&repo_slug(REPO), "mysql", 0);
+    let record = InstanceRecord {
+        repo: REPO.into(),
+        resource: "mysql".into(),
+        teardown: Some(format!("drop.sh {name}")),
+        instance: name.clone(),
+    };
+    let original_job = job("j-original");
+    let duplicate_job = job("j-duplicate");
+
+    pools.adopt_busy(&record, original_job.clone());
+    pools.adopt_busy(&record, duplicate_job.clone());
+
+    assert_eq!(pools.records(), vec![record]);
+    assert_eq!(pools.leased_by(&original_job), vec![name]);
+    assert_eq!(pools.leased_by(&duplicate_job), Vec::<String>::new());
+}
+
+#[test]
 fn a_tracked_instance_is_not_an_orphan() {
     let mut pools = pools();
     let hook = hook(4);
