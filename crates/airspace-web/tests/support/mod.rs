@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use airspace_proto::{LogChunk, Message, ProfilesDoc, Request, Response, StatusDoc};
+use airspace_proto::{HistoryDoc, LogChunk, Message, ProfilesDoc, Request, Response, StatusDoc};
 use airspace_server::{Caller, ServeError};
 use airspace_web::{Backend, WebConfig, serve};
 
@@ -116,6 +116,27 @@ pub fn status_fixture() -> StatusDoc {
 
 pub fn profiles_fixture() -> ProfilesDoc {
     serde_json::from_str(include_str!("../fixtures/profiles.json")).unwrap()
+}
+
+pub fn history_fixture() -> HistoryDoc {
+    serde_json::from_str(include_str!("../fixtures/history.json")).unwrap()
+}
+
+pub fn history_reading() -> [(Request, Reply); 3] {
+    [
+        (
+            Request::Status {},
+            Response::Status(Box::new(status_fixture())).into(),
+        ),
+        (
+            Request::ProfileList {},
+            Response::Profiles(profiles_fixture()).into(),
+        ),
+        (
+            Request::History { days: 7 },
+            Response::History(Box::new(history_fixture())).into(),
+        ),
+    ]
 }
 
 pub fn log_read(offset: u64, shard: u32) -> Request {

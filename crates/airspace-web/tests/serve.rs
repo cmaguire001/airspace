@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use airspace_proto::{GateDetail, GateState, LogChunk, Message, Request, Response};
 use airspace_web::{WebError, serve};
 use support::{
-    HttpResponse, Reply, ScriptedBackend, connect, get, log_backend, log_read, log_reply, post,
-    profiles_fixture, read_response, run, status_fixture,
+    HttpResponse, Reply, ScriptedBackend, connect, get, history_reading, log_backend, log_read,
+    log_reply, post, profiles_fixture, read_response, run, status_fixture,
 };
 
 const READS: [Request; 2] = [Request::Status {}, Request::ProfileList {}];
@@ -43,12 +43,19 @@ fn each_page_route_renders_a_document() {
         ("/gates", "Gates"),
         ("/profiles", "Profiles"),
         ("/profiles/gaming", "Profiles"),
-        ("/history", "History"),
     ] {
         let backend = ScriptedBackend::reading();
         assert_page(&get(run(&backend), path), title);
         backend.assert_calls(&READS);
     }
+
+    let backend = ScriptedBackend::script(history_reading());
+    assert_page(&get(run(&backend), "/history"), "History");
+    backend.assert_calls(&[
+        READS[0].clone(),
+        READS[1].clone(),
+        Request::History { days: 7 },
+    ]);
 
     let detail: GateDetail =
         serde_json::from_str(include_str!("fixtures/gate_detail.json")).unwrap();

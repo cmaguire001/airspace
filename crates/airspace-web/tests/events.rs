@@ -6,7 +6,11 @@ use std::time::{Duration, Instant};
 
 use airspace_proto::{ProfilesDoc, Request, Response, StatusDoc};
 use serde_json::{Value, json};
-use support::{Reply, ScriptedBackend, connect, get, profiles_fixture, run, status_fixture};
+use support::{
+    Reply, ScriptedBackend, connect, get, history_fixture, profiles_fixture, run, status_fixture,
+};
+
+const HISTORY_REGIONS: [&str; 6] = ["header", "lede", "hourly", "waiting", "slowest", "memory"];
 
 const SAMPLE: &str = "2026-12-11T14:52:00-06:00";
 const NEXT: &str = "2026-12-11T14:52:01-06:00";
@@ -25,6 +29,18 @@ fn reading_with_profiles(status: StatusDoc, profiles: ProfilesDoc) -> [Step; 2] 
             Response::Status(Box::new(status)).into(),
         ),
         (Request::ProfileList {}, Response::Profiles(profiles).into()),
+    ]
+}
+
+fn history_reading(status: StatusDoc) -> Vec<Step> {
+    let [status, profiles] = reading(status);
+    vec![
+        status,
+        profiles,
+        (
+            Request::History { days: 7 },
+            Response::History(Box::new(history_fixture())).into(),
+        ),
     ]
 }
 
@@ -387,29 +403,29 @@ fn contact_loss_reports_last_good_sample_once_then_recovers_all_regions() {
     unseen.sampled_at = NEXT.into();
     let mut good = status_fixture();
     good.sampled_at = LATER.into();
-    let script: Vec<_> = reading(status_fixture())
+    let script: Vec<_> = history_reading(status_fixture())
         .into_iter()
-        .chain(reading(unseen))
+        .chain(history_reading(unseen))
         .chain([
             (Request::Status {}, Reply::Fail),
             (Request::Status {}, Reply::Closed),
         ])
-        .chain(reading(good))
+        .chain(history_reading(good))
         .collect();
     let expected: Vec<_> = script.iter().map(|(request, _)| request.clone()).collect();
     let backend = ScriptedBackend::script(script);
     let mut stream = Stream::open(run(&backend), "%2Fhistory");
-    assert_eq!(ids(&stream.event("regions")), ["header", "history"]);
+    assert_eq!(ids(&stream.event("regions")), HISTORY_REGIONS);
     assert_eq!(
         stream.event("contact"),
         json!({"state":"lost","since":NEXT})
     );
-    backend.wait_for_calls(6);
+    backend.wait_for_calls(8);
     stream.silent(Duration::from_millis(180));
     assert_eq!(stream.event("contact"), json!({"state":"ok","since":LATER}));
     let recovered = stream.event("regions");
     assert_eq!(recovered["sampled_at"], LATER);
-    assert_eq!(ids(&recovered), ["header", "history"]);
+    assert_eq!(ids(&recovered), HISTORY_REGIONS);
     backend.assert_calls(&expected);
 }
 
