@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use airspace_proto::{Message, Request as DaemonRequest, Response as DaemonResponse};
 
 use crate::assets;
@@ -35,7 +37,7 @@ fn view(path: &str) -> Option<(View, Vec<String>)> {
     Some((view, params.iter().map(|param| (*param).into()).collect()))
 }
 
-fn read_snapshot(backend: &dyn Backend) -> Result<Snapshot, QueryError> {
+fn read_snapshot(backend: &Arc<dyn Backend>) -> Result<Snapshot, QueryError> {
     let Message::Response(DaemonResponse::Status(status)) =
         query(backend, Message::Request(DaemonRequest::Status {}))?
     else {
@@ -54,7 +56,7 @@ fn read_snapshot(backend: &dyn Backend) -> Result<Snapshot, QueryError> {
 
 pub(crate) fn route<'a>(
     request: Request,
-    backend: &'a dyn Backend,
+    backend: &'a Arc<dyn Backend>,
     config: &WebConfig,
     reach: &Reach,
 ) -> Response<'a> {

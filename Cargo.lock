@@ -164,6 +164,7 @@ dependencies = [
  "airspace-server",
  "httparse",
  "jiff",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

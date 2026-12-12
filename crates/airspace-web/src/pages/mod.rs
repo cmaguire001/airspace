@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use airspace_proto::{ProfilesDoc, StatusDoc};
 
@@ -35,7 +36,7 @@ pub struct Snapshot {
 }
 
 pub struct PageRequest<'a> {
-    pub backend: &'a dyn Backend,
+    pub backend: &'a Arc<dyn Backend>,
     pub snapshot: &'a Snapshot,
     pub ctx: &'a Ctx,
     pub params: Vec<String>,

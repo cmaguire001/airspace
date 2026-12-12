@@ -370,7 +370,10 @@ impl<'a> Response<'a> {
                     Err(StreamError::Response(response)) if stream.head.is_some() => {
                         response.write_to(writer)
                     }
-                    Err(StreamError::Response(_)) => Ok(()),
+                    Err(StreamError::Response(_)) => Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "response stream ended before completion",
+                    )),
                 }
             }
         }

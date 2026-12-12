@@ -5,6 +5,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
+use std::time::Duration;
+
+use rustix::io::Errno;
+use rustix::net::sockopt::set_socket_linger;
 
 use crate::backend::Backend;
 use crate::http::{Limits, Response, read_request};
@@ -44,8 +48,8 @@ impl std::error::Error for WebError {
     }
 }
 
-struct Server<B> {
-    backend: B,
+struct Server {
+    backend: Arc<dyn Backend>,
     config: WebConfig,
     reach: Reach,
     limits: Limits,
@@ -63,7 +67,7 @@ pub fn serve(config: WebConfig, backend: impl Backend) -> Result<WebRunning, Web
     }
 
     let server = Arc::new(Server {
-        backend,
+        backend: Arc::new(backend),
         reach: Reach {
             bound: bound.clone(),
             lan_on: config.lan.is_some(),
@@ -79,24 +83,41 @@ pub fn serve(config: WebConfig, backend: impl Backend) -> Result<WebRunning, Web
     Ok(WebRunning { bound })
 }
 
-struct Connection<B>(Arc<Server<B>>);
+struct Connection(Arc<Server>);
 
-impl<B> Drop for Connection<B> {
+impl Drop for Connection {
     fn drop(&mut self) {
         self.0.connections.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
-fn accept_loop<B: Backend>(listener: &TcpListener, server: &Arc<Server<B>>) {
+fn accept_loop(listener: &TcpListener, server: &Arc<Server>) {
     for result in listener.incoming() {
         let mut stream = match result {
             Ok(stream) => stream,
             Err(error)
                 if matches!(
-                    error.kind(),
-                    io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+                    Errno::from_io_error(&error),
+                    Some(
+                        Errno::INTR
+                            | Errno::CONNABORTED
+                            | Errno::AGAIN
+                            | Errno::MFILE
+                            | Errno::NFILE
+                            | Errno::NOBUFS
+                            | Errno::NOMEM
+                            | Errno::NETDOWN
+                            | Errno::PROTO
+                            | Errno::NOPROTOOPT
+                            | Errno::HOSTDOWN
+                            | Errno::NONET
+                            | Errno::HOSTUNREACH
+                            | Errno::OPNOTSUPP
+                            | Errno::NETUNREACH
+                    )
                 ) =>
             {
+                thread::sleep(Duration::from_millis(50));
                 continue;
             }
             Err(_) => break,
@@ -134,11 +155,15 @@ fn accept_loop<B: Backend>(listener: &TcpListener, server: &Arc<Server<B>>) {
     }
 }
 
-fn handle(mut stream: TcpStream, server: &Server<impl Backend>) {
+fn handle(mut stream: TcpStream, server: &Server) {
     let response = match read_request(&mut stream, &server.limits) {
         Ok(request) => route(request, &server.backend, &server.config, &server.reach),
         Err(error) => Response::text(error.status(), error.to_string()),
     };
-    let _ = response.write_to(&mut stream);
-    let _ = stream.shutdown(Shutdown::Write);
+    if response.write_to(&mut stream).is_ok() {
+        let _ = stream.shutdown(Shutdown::Write);
+    } else {
+        // A normal close would mark a truncated log as complete.
+        let _ = set_socket_linger(&stream, Some(Duration::ZERO));
+    }
 }
