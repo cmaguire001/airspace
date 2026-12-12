@@ -112,7 +112,17 @@ impl Stream {
 
     fn silent(&mut self, timeout: Duration) {
         self.0.get_ref().set_read_timeout(Some(timeout)).unwrap();
-        let error = self.0.read(&mut [0]).unwrap_err();
+        let t = Instant::now();
+        let mut dbg = [0u8; 64];
+        let got = self.0.read(&mut dbg);
+        if got.is_ok() {
+            let mut rest = String::new();
+            self.0.read_line(&mut rest).unwrap();
+            let mut data = String::new();
+            self.0.read_line(&mut data).unwrap();
+            eprintln!("DBG {:?} {:?}{} {}", t.elapsed(), String::from_utf8_lossy(&dbg[..1]), rest, data);
+        }
+        let error = got.unwrap_err();
         assert!(matches!(
             error.kind(),
             std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
