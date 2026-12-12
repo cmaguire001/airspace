@@ -7,7 +7,6 @@ publish.workspace = true
 
 [dependencies]
 airspace-decl = { path = "../airspace-decl" }
-airspace-host = { path = "../airspace-host" }
 airspace-model = { path = "../airspace-model" }
 
 [dev-dependencies]
