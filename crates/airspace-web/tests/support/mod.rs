@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use airspace_proto::{Message, ProfilesDoc, Request, Response, StatusDoc};
+use airspace_proto::{LogChunk, Message, ProfilesDoc, Request, Response, StatusDoc};
 use airspace_server::{Caller, ServeError};
 use airspace_web::{Backend, WebConfig, serve};
 
@@ -20,6 +20,7 @@ pub enum Reply {
     Closed,
     Never,
     Wait(Receiver<Message>),
+    WaitBeforeDispatchReturns(Receiver<Message>),
 }
 
 impl From<Response> for Reply {
@@ -99,6 +100,11 @@ impl Backend for ScriptedBackend {
             Reply::Closed => {}
             Reply::Never => script.pending.push(send),
             Reply::Wait(receive) => return Ok(receive),
+            Reply::WaitBeforeDispatchReturns(reply) => {
+                drop(script);
+                let message = reply.recv().map_err(|_| ServeError::EngineStopped)?;
+                send.send(message).unwrap();
+            }
         }
         Ok(receive)
     }
@@ -110,6 +116,47 @@ pub fn status_fixture() -> StatusDoc {
 
 pub fn profiles_fixture() -> ProfilesDoc {
     serde_json::from_str(include_str!("../fixtures/profiles.json")).unwrap()
+}
+
+pub fn log_read(offset: u64, shard: u32) -> Request {
+    Request::Log {
+        id: "g-91c0".into(),
+        step: "unit + test".into(),
+        shard,
+        offset,
+        max_bytes: 524_288,
+    }
+}
+
+pub fn log_reply(offset: u64, shard: u32, data: String, eof: bool, size_bytes: u64) -> Reply {
+    Response::Log(LogChunk {
+        id: "g-91c0".into(),
+        step: "unit + test".into(),
+        shard,
+        path: "/tmp/unused".into(),
+        offset,
+        data,
+        eof,
+        size_bytes,
+    })
+    .into()
+}
+
+pub fn log_backend(reads: impl IntoIterator<Item = (Request, Reply)>) -> ScriptedBackend {
+    ScriptedBackend::script(
+        [
+            (
+                Request::Status {},
+                Response::Status(Box::new(status_fixture())).into(),
+            ),
+            (
+                Request::ProfileList {},
+                Response::Profiles(profiles_fixture()).into(),
+            ),
+        ]
+        .into_iter()
+        .chain(reads),
+    )
 }
 
 pub fn run(backend: &ScriptedBackend) -> SocketAddr {

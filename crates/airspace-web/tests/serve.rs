@@ -5,11 +5,11 @@ use std::net::TcpListener;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use airspace_proto::{GateState, LogChunk, Message, Request, Response};
+use airspace_proto::{GateState, Message, Request, Response};
 use airspace_web::{WebError, serve};
 use support::{
-    HttpResponse, Reply, ScriptedBackend, connect, get, post, profiles_fixture, read_response, run,
-    status_fixture,
+    HttpResponse, Reply, ScriptedBackend, connect, get, log_backend, log_read, log_reply, post,
+    profiles_fixture, read_response, run, status_fixture,
 };
 
 const READS: [Request; 2] = [Request::Status {}, Request::ProfileList {}];
@@ -150,6 +150,27 @@ fn a_missing_reply_times_out_at_five_seconds() {
 }
 
 #[test]
+fn a_dispatch_that_has_not_returned_times_out_at_five_seconds() {
+    let (reply_tx, reply_rx) = mpsc::channel();
+    let backend = script_after_status(Reply::WaitBeforeDispatchReturns(reply_rx));
+    let mut conn = connect(run(&backend));
+    conn.set_read_timeout(Some(Duration::from_secs(7))).unwrap();
+    let start = Instant::now();
+    conn.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    backend.wait_for_calls(2);
+    assert_eq!(
+        conn.peek(&mut [0])
+            .expect("no response while dispatch was blocked"),
+        1,
+    );
+    assert_lost_contact(&read_response(conn));
+    assert!((Duration::from_secs(5)..Duration::from_secs(7)).contains(&start.elapsed()));
+    drop(reply_tx);
+    backend.assert_calls(&READS);
+}
+
+#[test]
 fn unexpected_replies_in_either_read_render_lost_contact() {
     let backend = ScriptedBackend::script([(
         Request::Status {},
@@ -267,47 +288,6 @@ fn latest_redirects_to_newest_live_gate_or_the_list() {
     assert_eq!(response.status, 302);
     assert_eq!(response.header("location"), "/gates");
     backend.assert_calls(&READS);
-}
-
-fn log_read(offset: u64, shard: u32) -> Request {
-    Request::Log {
-        id: "g-91c0".into(),
-        step: "unit + test".into(),
-        shard,
-        offset,
-        max_bytes: 524_288,
-    }
-}
-
-fn log_reply(offset: u64, shard: u32, data: String, eof: bool, size_bytes: u64) -> Reply {
-    Response::Log(LogChunk {
-        id: "g-91c0".into(),
-        step: "unit + test".into(),
-        shard,
-        path: "/tmp/unused".into(),
-        offset,
-        data,
-        eof,
-        size_bytes,
-    })
-    .into()
-}
-
-fn log_backend(reads: impl IntoIterator<Item = (Request, Reply)>) -> ScriptedBackend {
-    ScriptedBackend::script(
-        [
-            (
-                Request::Status {},
-                Response::Status(Box::new(status_fixture())).into(),
-            ),
-            (
-                Request::ProfileList {},
-                Response::Profiles(profiles_fixture()).into(),
-            ),
-        ]
-        .into_iter()
-        .chain(reads),
-    )
 }
 
 #[test]

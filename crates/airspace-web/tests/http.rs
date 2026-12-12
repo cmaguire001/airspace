@@ -1,12 +1,16 @@
 mod support;
 
-use std::io::Write;
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use airspace_proto::Request;
 use airspace_web::http::{Limits, Response, read_request};
-use support::{ScriptedBackend, connect, exchange, get, post, read_response, run};
+use support::{
+    Reply, ScriptedBackend, connect, exchange, get, log_backend, log_read, log_reply, post,
+    read_response, run,
+};
 
 #[test]
 fn serves_the_mock_fonts_byte_for_byte() {
@@ -359,4 +363,47 @@ fn json_and_writer_responses_share_the_wire_headers() {
         assert_eq!(wire.body, body);
         assert_eq!(wire.headers.contains_key("content-length"), has_length);
     }
+}
+
+#[test]
+fn a_log_failure_after_the_first_chunk_resets_the_connection() {
+    let first = "a".repeat(524_288);
+    let (reply_tx, reply_rx) = mpsc::channel();
+    let backend = log_backend([
+        (
+            log_read(0, 6),
+            log_reply(0, 6, first.clone(), false, 524_300),
+        ),
+        (log_read(524_288, 6), Reply::Wait(reply_rx)),
+    ]);
+    let mut client = connect(run(&backend));
+    client
+        .write_all(b"GET /gates/g-91c0/log/unit%20+%20test/6 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    let mut reader = BufReader::new(client);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line, "HTTP/1.1 200 OK\r\n");
+    loop {
+        line.clear();
+        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+        if line == "\r\n" {
+            break;
+        }
+    }
+    let mut body = vec![0; first.len()];
+    reader.read_exact(&mut body).unwrap();
+    assert_eq!(body, first.as_bytes());
+    drop(reply_tx);
+    let end = reader.read(&mut [0]);
+    backend.assert_calls(&[
+        Request::Status {},
+        Request::ProfileList {},
+        log_read(0, 6),
+        log_read(524_288, 6),
+    ]);
+    assert!(
+        matches!(end, Err(ref error) if error.kind() == ErrorKind::ConnectionReset),
+        "expected a connection reset after the first log chunk, got {end:?}",
+    );
 }
