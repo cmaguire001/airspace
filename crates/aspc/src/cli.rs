@@ -30,7 +30,11 @@ pub enum Command {
     /// Cancel a request; running jobs are stopped.
     Cancel { id: String },
     /// Host use, active profile, holds, running jobs and the queue.
-    Status,
+    Status {
+        /// Print the one-line status segment.
+        #[arg(long)]
+        line: bool,
+    },
     /// The ordered queue.
     Queue,
     /// Every wait record of a request.
@@ -44,6 +48,36 @@ pub enum Command {
     Serial(SerialCommand),
     /// List, show or switch profiles.
     Profile(ProfileArgs),
+    /// Hold new starts or reserve threads for another purpose.
+    #[command(subcommand)]
+    Hold(HoldCommand),
+    /// End a hold early.
+    #[command(subcommand)]
+    Release(ReleaseCommand),
+    /// Update the thread limit for a gate.
+    Limit {
+        id: String,
+        #[arg(long, value_name = "N|none")]
+        threads: String,
+    },
+    /// Edit machine configuration.
+    #[command(subcommand)]
+    Config(ConfigCommand),
+    /// Manage the dashboard write token.
+    #[command(subcommand)]
+    Dashboard(DashboardCommand),
+    /// Show a live board of host use and work.
+    Top {
+        #[arg(long, value_name = "DUR", default_value = "1s")]
+        interval: String,
+        #[arg(long)]
+        once: bool,
+    },
+    /// Summarise recent scheduler history.
+    Report {
+        #[arg(long, default_value_t = 7)]
+        days: u32,
+    },
     /// Re-run one shard of a gate alone.
     Repro(ReproArgs),
     /// Check the host, the daemon and the configuration.
@@ -222,6 +256,54 @@ pub enum ProfileCommand {
         for_: Option<String>,
         #[arg(long, value_name = "TIME")]
         until: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HoldCommand {
+    Starts {
+        #[arg(long = "for", value_name = "DUR", conflicts_with = "until")]
+        for_: Option<String>,
+        #[arg(long, value_name = "TIME")]
+        until: Option<String>,
+    },
+    Threads {
+        #[arg(value_parser = clap::value_parser!(u32).range(1..))]
+        threads: u32,
+        #[arg(long, value_name = "NAME")]
+        purpose: String,
+        #[arg(
+            long = "for",
+            value_name = "DUR",
+            conflicts_with = "until",
+            required_unless_present = "until"
+        )]
+        for_: Option<String>,
+        #[arg(long, value_name = "TIME")]
+        until: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ReleaseCommand {
+    Starts,
+    Threads { purpose: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigCommand {
+    Set {
+        key: String,
+        #[arg(allow_hyphen_values = true)]
+        value: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DashboardCommand {
+    Token {
+        #[arg(long)]
+        rotate: bool,
     },
 }
 

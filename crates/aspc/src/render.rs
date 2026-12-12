@@ -1,14 +1,22 @@
 use std::fmt::Write as _;
+use std::fs::File;
+use std::io::{self, BufReader, Read, Write as _};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::Command;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use airspace_decl::{SerialFile, load_repo};
 use airspace_gate::{GateOptions, GatePlan, GateSource, ShardKind};
+use airspace_model::{CpuList, HostFacts, MachineConfig};
 use airspace_proto::{
-    DoctorCheck, DoctorDoc, EnforcementState, ExitCode, JobKind, PROTOCOL, QueueEntry, Request,
-    Response, StatusDoc, WaitRecord,
+    DoctorCheck, DoctorDoc, EnforcementState, ExitCode, JobKind, Message, PROTOCOL, ProfileSource,
+    QueueEntry, Request, Response, StatusDoc, WaitRecord, read_line, write_line,
 };
-use airspace_term::{Level, Role, paint};
+use airspace_term::{Level, LineInput, Role, paint, render_line};
+use rustix::fs::{Mode, OFlags};
+use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 use serde::Serialize;
 
 use crate::client::{self, CLIENT_VERSION, Connect};
@@ -21,6 +29,168 @@ fn gib(bytes: u64) -> String {
 
 fn unexpected(verb: &str) -> Failure {
     Failure::new(ExitCode::Internal, format!("unexpected reply to {verb}"))
+}
+
+// Leave room in the status-bar deadline to render and write the reply.
+pub const STATUS_BUDGET: Duration = Duration::from_millis(475);
+
+pub fn status_line(ctx: &Ctx) -> ExitCode {
+    let deadline = Instant::now() + STATUS_BUDGET;
+    let socket = ctx.socket.clone();
+    let paths = local::Paths {
+        state_dir: ctx.paths.state_dir.clone(),
+        config: ctx.paths.config.clone(),
+    };
+    let level = ctx.out_level;
+    let (send, receive) = mpsc::sync_channel(1);
+    let _ = std::thread::Builder::new().spawn(move || {
+        let line = match read_status(&socket, deadline) {
+            Ok(status) => {
+                let config = (status.profile.source == ProfileSource::Set)
+                    .then(|| status_config(&paths, &status))
+                    .flatten();
+                let default_profile = config.as_ref().map_or_else(
+                    || match status.profile.source {
+                        ProfileSource::Default => status.profile.name.as_str(),
+                        ProfileSource::Set => "desk",
+                    },
+                    |config| config.profile.default.as_str(),
+                );
+                render_line(
+                    LineInput::Status {
+                        status: &status,
+                        default_profile,
+                    },
+                    level,
+                )
+            }
+            Err(StatusError::Off) => render_line(LineInput::Off, level),
+            Err(StatusError::Skew) => render_line(LineInput::Skew, level),
+        };
+        let _ = send.send(line);
+    });
+    let line = receive
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .unwrap_or_else(|_| render_line(LineInput::Off, level));
+    let _ = writeln!(io::stdout().lock(), "{line}");
+    ExitCode::Success
+}
+
+pub fn status_config(paths: &local::Paths, status: &StatusDoc) -> Option<MachineConfig> {
+    // Views can still render when a replacement config is unreadable or is a pipe.
+    let mut file = File::from(
+        rustix::fs::open(
+            &paths.config,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?,
+    );
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text).ok()?;
+    let facts = HostFacts {
+        name: status.host.name.clone(),
+        threads: status.host.threads,
+        mem_total: status.host.mem_total,
+        l3_cpu0: CpuList::default(),
+    };
+    MachineConfig::resolve_with_state_dir(Some(&text), &facts, &paths.state_dir).ok()
+}
+
+pub enum StatusError {
+    Off,
+    Skew,
+}
+
+pub fn read_status(path: &Path, deadline: Instant) -> Result<Box<StatusDoc>, StatusError> {
+    let stream = DeadlineStream::connect(path, deadline).map_err(|_| StatusError::Off)?;
+    let mut socket = BufReader::new(stream);
+    let hello = Request::Hello {
+        proto: PROTOCOL,
+        client: "aspc".into(),
+        client_version: CLIENT_VERSION.into(),
+    };
+    match status_exchange(&mut socket, hello)? {
+        Some(Message::Response(Response::Hello {
+            proto, min_proto, ..
+        })) => {
+            if !(min_proto..=proto).contains(&PROTOCOL) {
+                return Err(StatusError::Skew);
+            }
+        }
+        other => return Err(status_error(other)),
+    }
+    match status_exchange(&mut socket, Request::Status {})? {
+        Some(Message::Response(Response::Status(status))) => Ok(status),
+        other => Err(status_error(other)),
+    }
+}
+
+fn status_exchange(
+    socket: &mut BufReader<DeadlineStream>,
+    request: Request,
+) -> Result<Option<Message>, StatusError> {
+    write_line(socket.get_mut(), &Message::Request(request))
+        .and_then(|()| read_line(socket))
+        .map_err(|_| StatusError::Off)
+}
+
+fn status_error(message: Option<Message>) -> StatusError {
+    match message {
+        Some(Message::Response(Response::Error { code, .. })) if code == "version_skew" => {
+            StatusError::Skew
+        }
+        _ => StatusError::Off,
+    }
+}
+
+struct DeadlineStream {
+    stream: UnixStream,
+    deadline: Instant,
+}
+
+impl DeadlineStream {
+    fn connect(path: &Path, deadline: Instant) -> io::Result<Self> {
+        // A Linux Unix socket with a full listen queue would block a normal connect.
+        let socket = rustix::net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+            None,
+        )?;
+        rustix::net::connect(&socket, &SocketAddrUnix::new(path)?)?;
+        let stream = UnixStream::from(socket);
+        stream.set_nonblocking(false)?;
+        Ok(Self { stream, deadline })
+    }
+
+    fn remaining(&self) -> io::Result<Duration> {
+        self.deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or_else(|| io::ErrorKind::TimedOut.into())
+    }
+}
+
+impl Read for DeadlineStream {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.remaining()?))?;
+        self.stream.read(bytes)
+    }
+}
+
+impl io::Write for DeadlineStream {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.remaining()?))?;
+        self.stream.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
 }
 
 pub fn status(ctx: &Ctx) -> Done {

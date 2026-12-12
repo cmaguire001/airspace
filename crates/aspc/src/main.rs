@@ -2,13 +2,16 @@
 
 mod cli;
 mod client;
+mod control_cmd;
 mod hook;
 mod lint_cmd;
 mod local;
 mod profile_cmd;
 mod render;
+mod report_cmd;
 mod repro_cmd;
 mod serial_cmd;
+mod top;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -180,6 +183,7 @@ fn main() {
     let level = |terminal: bool| airspace_term::detect(env_var, terminal);
     let cwd = match std::env::current_dir() {
         Ok(cwd) => cwd,
+        Err(_) if matches!(cli.command, Verb::Status { line: true }) => PathBuf::new(),
         Err(error) => fail(&Failure::new(
             ExitCode::Internal,
             format!("working directory: {error}"),
@@ -220,13 +224,25 @@ fn dispatch(ctx: &Ctx, command: Verb) -> Done {
         Verb::Gate(args) => gate(ctx, args),
         Verb::Attach(args) => attach(ctx, &args.id, args.report),
         Verb::Cancel { id } => cancel(ctx, id),
-        Verb::Status => render::status(ctx),
+        Verb::Status { line: true } => Ok(render::status_line(ctx)),
+        Verb::Status { line: false } => render::status(ctx),
         Verb::Queue => render::queue(ctx),
         Verb::Why { id } => render::why(ctx, id),
         Verb::Check(args) => render::check(ctx, args.repo.as_deref()),
         Verb::Lint(args) => lint_cmd::lint(ctx, &args),
         Verb::Serial(command) => serial_cmd::serial(ctx, command),
         Verb::Profile(args) => profile_cmd::profile(ctx, args.command),
+        Verb::Hold(command) => control_cmd::hold(ctx, command),
+        Verb::Release(command) => control_cmd::release(ctx, command),
+        Verb::Limit { id, threads } => control_cmd::limit(ctx, id, &threads),
+        Verb::Config(cli::ConfigCommand::Set { key, value }) => {
+            control_cmd::config_set(ctx, key, value)
+        }
+        Verb::Dashboard(cli::DashboardCommand::Token { rotate }) => {
+            control_cmd::dashboard_token(ctx, rotate)
+        }
+        Verb::Top { interval, once } => top::top(ctx, &interval, once),
+        Verb::Report { days } => report_cmd::report(ctx, days),
         Verb::Repro(args) => repro_cmd::repro(ctx, args),
         Verb::Doctor => render::doctor(ctx),
         Verb::Version => render::version(ctx),

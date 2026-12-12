@@ -1,0 +1,8 @@
+bin.name = "aspc"
+args = ["hold", "starts"]
+status.code = 69
+stdout = ""
+stderr = """
+aspc: no daemon at [..]missing.sock; hold needs a running daemon
+ERROR_CODE=daemon_unreachable
+"""

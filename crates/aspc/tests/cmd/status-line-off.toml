@@ -1,0 +1,5 @@
+bin.name = "aspc"
+args = ["status", "--line"]
+status.code = 0
+stdout = "airspace off\n"
+stderr = ""

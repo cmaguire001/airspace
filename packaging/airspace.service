@@ -1,0 +1,15 @@
+[Unit]
+Description=airspace scheduler daemon
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/airspaced
+Delegate=yes
+# Shims and their jobs outlive a daemon restart and are re-adopted.
+KillMode=process
+Restart=on-failure
+RuntimeDirectory=airspace
+RuntimeDirectoryPreserve=yes
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,13 @@
+bin.name = "aspc"
+args = ["report"]
+status.code = 0
+stdout = """
+gates  0 · 0s with airspace · 0s one at a time
+hourly use (UTC)
+...
+held windows  0
+waiting per day (UTC)
+slowest units
+memory model  shadow · 0/7 days recorded · 0 paused · 0 waited · 0 stopped
+"""
+stderr = ""

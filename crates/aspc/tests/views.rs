@@ -1,0 +1,711 @@
+use std::fs::{self, File};
+use std::io::{BufReader, Read as _, Write as _};
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use airspace_proto::{Message, read_line, write_line};
+use jiff::{SignedDuration, Timestamp};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::{Mode, OFlags, open};
+use rustix::ioctl::{Getter, Setter, ioctl, opcode};
+use rustix::termios::{LocalModes, Termios, Winsize, tcgetattr, tcsetwinsize};
+use serde_json::{Value, json};
+
+struct Fixture(tempfile::TempDir);
+
+impl Fixture {
+    fn new() -> Self {
+        Self(tempfile::tempdir().unwrap())
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.path().join(name)
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        self.command_for(Path::new(env!("CARGO_BIN_EXE_aspc")), args)
+    }
+
+    fn command_for(&self, bin: &Path, args: &[&str]) -> Command {
+        let mut command = Command::new(bin);
+        command
+            .args(args)
+            .current_dir(self.0.path())
+            .env("AIRSPACE_CONFIG", self.path("machine.toml"))
+            .env("AIRSPACE_STATE_DIR", self.path("state"))
+            .env("AIRSPACE_SOCKET", self.path("aspc.sock"))
+            .env("NO_COLOR", "1");
+        command
+    }
+
+    fn output(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
+    }
+
+    fn listen(&self) -> UnixListener {
+        UnixListener::bind(self.path("aspc.sock")).unwrap()
+    }
+}
+
+struct Peer {
+    stream: UnixStream,
+    reader: BufReader<UnixStream>,
+}
+
+impl Peer {
+    fn accept(listener: &UnixListener) -> Self {
+        let timeout = Timespec {
+            tv_sec: 2,
+            tv_nsec: 0,
+        };
+        assert_eq!(
+            poll(&mut [PollFd::new(listener, PollFlags::IN)], Some(&timeout)).unwrap(),
+            1,
+            "aspc did not connect to the status socket"
+        );
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut peer = Self {
+            reader: BufReader::new(stream.try_clone().unwrap()),
+            stream,
+        };
+        peer.expect(&json!({"type":"hello","proto":1,"client":"aspc","client_version":env!("CARGO_PKG_VERSION")}));
+        peer
+    }
+
+    fn expect(&mut self, expected: &Value) {
+        let message = read_line(&mut self.reader).unwrap().unwrap();
+        assert_eq!(&serde_json::to_value(message).unwrap(), expected);
+    }
+
+    fn send(&mut self, reply: Value) {
+        let message: Message = serde_json::from_value(reply).unwrap();
+        write_line(&mut self.stream, &message).unwrap();
+    }
+
+    fn request(&mut self) {
+        self.send(json!({"type":"hello","proto":1,"min_proto":1,
+            "server_version":env!("CARGO_PKG_VERSION"),"pid":1}));
+        self.expect(&json!({"type":"status"}));
+    }
+}
+
+fn status() -> Value {
+    json!({
+        "type":"status","server_version":"0.1.0","proto":1,"mode":"desk",
+        "enforcement":{"state":"advisory","reason":""},"memory_model":"shadow","pressure":"open",
+        "host":{"name":"box","threads":4,"busy_threads":1.0,"mem_total":8_589_934_592_u64,
+            "mem_available":4_294_967_296_u64,"mem_used":4_294_967_296_u64,"psi_mem_some_avg10":0.0,"psi_mem_full_avg10":null},
+        "running":[],"queued":[],"conflicts":[],"sampled_at":"2026-01-01T00:00:00Z",
+        "free_threads":2,"kept_threads":0,"margin_bytes":0,
+        "profile":{"name":"desk","source":"default","until":null},"holds":{"starts":null,"threads":[]},
+        "gates":[],"serial":[]
+    })
+}
+
+fn status_with_work() -> Value {
+    let mut doc = status();
+    doc["running"] = json!([{"id":"g-1","job":"j-1","kind":"shard","repo":"/repo","gate":"unit",
+        "step":"test","shard":1,"of":3,"threads":1,"started_at":"2025-12-31T23:59:59Z",
+        "mem_current":0,"label":null,"argv":["true"]}]);
+    doc["queued"] = json!([
+        {"position":1,"id":"g-1","job":"j-2","kind":"shard","repo":"/repo","gate":"unit",
+         "step":"test","shard":2,"since":"2025-12-31T23:59:59Z","reason":"cpu","detail":"",
+         "need":{"kind":"threads","name":null,"need":3,"free":2,"total":4,"holder":null,"eta_ms":null}},
+        {"position":2,"id":"g-1","job":"j-3","kind":"shard","repo":"/repo","gate":"unit",
+         "step":"test","shard":3,"since":"2025-12-31T23:59:59Z","reason":"hold","detail":"",
+         "need":{"kind":"hold","name":null,"need":null,"free":null,"total":null,"holder":null,"eta_ms":null}}
+    ]);
+
+    doc
+}
+
+const BOARD: &str = concat!(
+    "airspace · box · 4 threads · 8 GiB · desk · advisory\n",
+    "cpu  ■···  1/4 busy · 2 idle after 1 headroom\n",
+    "mem  ███████████████░░░░░░░░░░░░░░░  4.0G used · 4.0G avail · psi 0.0%\n",
+    "\nrunning\nqueued\nserial lane  0 units\n",
+);
+
+fn printed(output: &Output, expected: &str) {
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+    assert_eq!(output.stderr, b"");
+}
+
+fn scripted(args: &[&str], reply: impl FnOnce(Peer) + Send) -> Output {
+    let fixture = Fixture::new();
+    let listener = fixture.listen();
+    std::thread::scope(|scope| {
+        scope.spawn(|| reply(Peer::accept(&listener)));
+        fixture.output(args)
+    })
+}
+
+#[test]
+fn offline_views_are_plain_text_and_succeed() {
+    let fixture = Fixture::new();
+    let started = Instant::now();
+    printed(&fixture.output(&["status", "--line"]), "airspace off\n");
+    assert!(started.elapsed() <= Duration::from_millis(500));
+    printed(&fixture.output(&["top", "--once"]), "Offline · 0 s\n");
+    printed(&fixture.output(&["top"]), "Offline · 0 s\n");
+}
+
+#[test]
+fn status_line_uses_the_first_wait_and_every_count_on_one_request() {
+    let output = scripted(&["status", "--line"], |mut peer| {
+        peer.request();
+        let mut doc = status_with_work();
+        doc["profile"] = json!({"name":"game","source":"set","until":null});
+        doc["holds"]["starts"] = json!({"until":null});
+        peer.send(doc);
+        assert!(read_line(&mut peer.reader).unwrap().is_none());
+    });
+    printed(
+        &output,
+        "2 idle · 1 running · 2 queued (cpu) · game · hold\n",
+    );
+    printed(
+        &scripted(&["status", "--line"], |mut peer| {
+            peer.request();
+            peer.send(status());
+        }),
+        "2 idle\n",
+    );
+}
+
+#[test]
+fn status_line_treats_skew_at_hello_or_status_as_success() {
+    for during_hello in [true, false] {
+        printed(
+            &scripted(&["status", "--line"], move |mut peer| {
+                if !during_hello {
+                    peer.request();
+                }
+                peer.send(json!({"type":"error","code":"version_skew","message":"incompatible"}));
+            }),
+            "airspace skew\n",
+        );
+    }
+    printed(
+        &scripted(&["status", "--line"], |mut peer| {
+            peer.send(
+                json!({"type":"hello","proto":3,"min_proto":2,"server_version":"next","pid":1}),
+            );
+        }),
+        "airspace skew\n",
+    );
+}
+
+#[test]
+fn status_line_returns_off_for_wrong_malformed_and_missing_responses() {
+    for reply in [
+        b"garbage\n".as_slice(),
+        b"{\"type\":\"applied\",\"op\":\"x\",\"detail\":\"y\"}\n",
+        b"",
+    ] {
+        printed(
+            &scripted(&["status", "--line"], |mut peer| {
+                peer.request();
+                peer.stream.write_all(reply).unwrap();
+            }),
+            "airspace off\n",
+        );
+    }
+}
+
+#[test]
+fn status_line_bounds_a_silent_hello_and_a_trickling_status() {
+    for answer_hello in [false, true] {
+        let fixture = Fixture::new();
+        let listener = fixture.listen();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut peer = Peer::accept(&listener);
+                if answer_hello {
+                    peer.request();
+                }
+                for part in [b"{".as_slice(), b" ", b" ", b" ", b" ", b" ", b" "] {
+                    if peer.stream.write_all(part).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            });
+            let started = Instant::now();
+            printed(&fixture.output(&["status", "--line"]), "airspace off\n");
+            assert!(
+                started.elapsed() <= Duration::from_millis(500),
+                "{:?}",
+                started.elapsed()
+            );
+        });
+    }
+}
+
+#[test]
+fn top_once_and_redirected_top_print_one_empty_contract_frame() {
+    for args in [&["top", "--once"][..], &["top"][..]] {
+        printed(
+            &scripted(args, |mut peer| {
+                peer.request();
+                peer.send(status());
+                assert!(read_line(&mut peer.reader).unwrap().is_none());
+            }),
+            BOARD,
+        );
+    }
+}
+
+#[test]
+fn top_once_includes_the_running_shard_and_both_queued_shards() {
+    let output = scripted(&["top", "--once"], |mut peer| {
+        peer.request();
+        peer.send(status_with_work());
+    });
+    printed(
+        &output,
+        concat!(
+            "airspace · box · 4 threads · 8 GiB · desk · advisory\n",
+            "cpu  ■···  1/4 busy · 2 idle after 1 headroom\n",
+            "mem  ███████████████░░░░░░░░░░░░░░░  4.0G used · 4.0G avail · psi 0.0%\n",
+            "\nrunning\n",
+            "  ▶ g-1     repo        unit   test    shard 1/3  1 thr  0.0G     1s\n",
+            "queued\n",
+            "  … g-1     repo        unit   test    shard 2/3  wait cpu: needs 3, 2 idle\n",
+            "  … g-1     repo        unit   test    shard 3/3  wait hold\n",
+            "serial lane  0 units\n",
+        ),
+    );
+}
+
+#[test]
+fn status_line_and_top_once_read_a_real_daemon() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.path("machine.toml"),
+        concat!(
+            "[enforcement]\nmode = 'advisory'\nconflicts = []\n",
+            "[profile]\ndefault = 'custom'\n[profiles.custom]\nmax_threads = 0\n",
+        ),
+    )
+    .unwrap();
+    let binary = Path::new(env!("CARGO_BIN_EXE_aspc")).with_file_name("airspaced");
+    assert!(
+        binary.is_file(),
+        "missing {}; run cargo build -p airspaced",
+        binary.display()
+    );
+    let logfile = fixture.path("daemon.log");
+    let mut daemon = Process(
+        fixture
+            .command_for(&binary, &[])
+            .stderr(File::create(&logfile).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let started = Instant::now();
+    while UnixStream::connect(fixture.path("aspc.sock")).is_err() {
+        assert!(
+            daemon.0.try_wait().unwrap().is_none() && started.elapsed() < Duration::from_secs(5),
+            "{}",
+            fs::read_to_string(&logfile).unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let selected = fixture.output(&["profile", "use", "custom"]);
+    printed(&selected, "using custom\n");
+    printed(&fixture.output(&["status", "--line"]), "0 idle\n");
+    let output = fixture.output(&["top", "--once"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(output.stderr, b"");
+    let text = String::from_utf8(output.stdout).unwrap();
+    let rows = text.lines().collect::<Vec<_>>();
+    assert!(!text.contains('\x1b'), "{text}");
+    assert_eq!(rows.len(), 7, "{text}");
+    assert!(
+        rows[0].starts_with("airspace · ") && rows[0].ends_with(" · custom · advisory"),
+        "{text}"
+    );
+    assert!(rows[1].starts_with("cpu  "), "{text}");
+    assert!(
+        rows[2].starts_with("mem  ") && rows[2].contains(" used · "),
+        "{text}"
+    );
+    assert_eq!(
+        &rows[3..],
+        ["", "running", "queued", "serial lane  0 units"]
+    );
+}
+
+struct Top {
+    child: Process,
+    master: File,
+    slave: File,
+    original: Termios,
+    bytes: Vec<u8>,
+}
+
+impl Top {
+    fn start(fixture: &Fixture, interval: &str, readable_input: bool) -> Self {
+        const NUMBER: rustix::ioctl::Opcode = opcode::read::<u32>(b'T', 0x30);
+        const UNLOCK: rustix::ioctl::Opcode = opcode::write::<i32>(b'T', 0x31);
+        let open_terminal = |path: &Path, access| {
+            File::from(
+                open(
+                    path,
+                    access | OFlags::NOCTTY | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .unwrap(),
+            )
+        };
+        let master = open_terminal(Path::new("/dev/ptmx"), OFlags::RDWR);
+        // The PTY ioctls take pointers to the lock value and PTY number, respectively.
+        let number = unsafe {
+            ioctl(&master, Setter::<UNLOCK, i32>::new(0)).unwrap();
+            ioctl(&master, Getter::<NUMBER, u32>::new()).unwrap()
+        };
+        let path = PathBuf::from(format!("/dev/pts/{number}"));
+        let slave = open_terminal(&path, OFlags::RDWR);
+        let original = tcgetattr(&slave).unwrap();
+        set_width(&slave, 100);
+        let access = if readable_input {
+            OFlags::RDWR
+        } else {
+            OFlags::WRONLY
+        };
+        let stdin = open_terminal(&path, access);
+        let child = fixture
+            .command(&["top", "--interval", interval])
+            .stdin(stdin)
+            .stdout(slave.try_clone().unwrap())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        Self {
+            child: Process(child),
+            master,
+            slave,
+            original,
+            bytes: Vec::new(),
+        }
+    }
+
+    fn see(&mut self, marker: &str) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !self
+            .bytes
+            .windows(marker.len())
+            .any(|bytes| bytes == marker.as_bytes())
+        {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let ready = poll(
+                &mut [PollFd::new(&self.master, PollFlags::IN)],
+                Some(&Timespec::try_from(remaining).unwrap()),
+            )
+            .unwrap();
+            assert_ne!(
+                ready,
+                0,
+                "missing {marker:?} in {:?}",
+                String::from_utf8_lossy(&self.bytes)
+            );
+            let mut buffer = [0; 2048];
+            let count = self.master.read(&mut buffer).unwrap();
+            self.bytes.extend_from_slice(&buffer[..count]);
+        }
+    }
+
+    fn finish(&mut self, key: u8, expected: i32) {
+        assert!(
+            !tcgetattr(&self.slave)
+                .unwrap()
+                .local_modes
+                .intersects(LocalModes::ICANON | LocalModes::ISIG | LocalModes::ECHO)
+        );
+        self.master.write_all(&[key]).unwrap();
+        self.see("\x1b[?25h\x1b[?1049l");
+        assert_eq!(self.child.0.wait().unwrap().code(), Some(expected));
+        assert_eq!(
+            format!("{:?}", tcgetattr(&self.slave).unwrap()),
+            format!("{:?}", self.original)
+        );
+    }
+}
+
+struct Process(Child);
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn set_width(terminal: &File, width: u16) {
+    tcsetwinsize(
+        terminal,
+        Winsize {
+            ws_row: 50,
+            ws_col: width,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn live_top_connects_loses_readings_retries_and_resizes() {
+    let fixture = Fixture::new();
+    let listener = fixture.listen();
+    let mut top = Top::start(&fixture, "150ms", true);
+    top.see("\x1b[?1049h\x1b[?25l");
+    let mut first = Peer::accept(&listener);
+    first.request();
+    top.see("airspace · Connecting…");
+    first.send(status());
+    drop(first);
+    top.see("serial lane  0 units");
+
+    let time = Instant::now();
+    let mut failed = Peer::accept(&listener);
+    failed.request();
+    failed.stream.write_all(b"not a status reply\n").unwrap();
+    drop(failed);
+    top.see("Offline · 0 s · last reading 2026-01-01T00:00:00Z");
+    assert!(time.elapsed() < Duration::from_millis(450));
+
+    drop(listener);
+    fs::remove_file(fixture.path("aspc.sock")).unwrap();
+    top.see("Offline · 1 s · last reading 2026-01-01T00:00:00Z");
+    set_width(&top.slave, 20);
+    let listener = fixture.listen();
+    let mut recovered = Peer::accept(&listener);
+    recovered.request();
+    recovered.send(status());
+    top.see("airspace · box · 4 t\r\n");
+    top.finish(b'q', 0);
+}
+
+#[test]
+fn live_top_restores_terminal_on_ctrl_c() {
+    let fixture = Fixture::new();
+    let mut top = Top::start(&fixture, "30ms", true);
+    top.see("Offline · 0 s");
+    top.finish(3, 0);
+}
+
+#[test]
+fn live_top_restores_terminal_on_input_error() {
+    let fixture = Fixture::new();
+    let mut top = Top::start(&fixture, "30ms", false);
+    top.see("Offline · 0 s");
+    top.finish(b'q', 70);
+}
+
+#[test]
+fn top_and_report_refuse_bad_arguments() {
+    let fixture = Fixture::new();
+    for args in [
+        &["top", "--interval", "0s"][..],
+        &["top", "--interval", "bad"],
+        &["top", "--interval=-1s"],
+        &["top", "--interval"],
+        &["report", "--days=-1"],
+        &["report", "--days", "4294967296"],
+        &["report", "--days", "bad"],
+        &["report", "--days"],
+    ] {
+        let output = fixture.output(args);
+        assert_eq!(output.status.code(), Some(64), "{output:?}");
+        assert_eq!(output.stdout, b"");
+        assert!(String::from_utf8_lossy(&output.stderr).ends_with("ERROR_CODE=usage\n"));
+    }
+}
+
+fn write_rows(path: &Path, rows: &[Value]) {
+    let mut file = File::create(path).unwrap();
+    for row in rows {
+        writeln!(file, "{row}").unwrap();
+    }
+}
+
+fn history_fixture(fixture: &Fixture) -> (Timestamp, Timestamp, PathBuf) {
+    fs::create_dir(fixture.path("state")).unwrap();
+    let now = Timestamp::now();
+    let ts = Timestamp::from_second(now.as_second().div_euclid(3600) * 3600 - 7200).unwrap();
+    let finish = ts + SignedDuration::from_mins(1);
+    let repo = fixture.path("project");
+    let old = ts - SignedDuration::from_hours(8 * 24);
+    let result = json!({
+        "type":"gate_result","proto":1,"id":"g-7","repo":repo,"gate":"default",
+        "outcome":"passed","exit_code":0,"submitted_at":ts,"finished_at":finish,
+        "wall_ms":2000,"waited_ms":5000,"steps":[{"step":"test","outcome":"passed",
+            "needs":[],"wall_ms":2000,"shards":[{"shard":1,"of":1,"serial":false,
+                "units":["alpha"],"threads":2,"attempts":1,"outcome":"passed","exit_code":0,
+                "duration_ms":1000,"log":"/logs/test","peak_bytes":0,"waits":[]}],"guard":[]}],
+        "serial_proposals":[],"serial_written":false,"lint":[],"resource_interruptions":[]
+    });
+    write_rows(
+        &fixture.path("state/ledger.jsonl"),
+        &[
+            json!({"v":1,"rec":{"type":"hold_set","ts":ts,"purpose":"build","threads":2,"until":finish}}),
+            json!({"v":1,"rec":{"type":"request_finished","ts":finish,"result":result}}),
+            json!({"v":1,"rec":{"type":"hold_set","ts":old,"purpose":"old","threads":10,"until":old + SignedDuration::from_secs(1)}}),
+        ],
+    );
+    write_rows(
+        &fixture.path("state/utilisation.jsonl"),
+        &[
+            json!({"ts":ts,"threads":4,"busy_avg":2.0}),
+            json!({"ts":old,"threads":4,"busy_avg":4.0}),
+        ],
+    );
+    write_rows(
+        &fixture.path("state/waits.jsonl"),
+        &[json!({"ts":ts,"event":"admit","reason":"hold","waited_ms":5000})],
+    );
+    write_rows(
+        &fixture.path("state/decisions.jsonl"),
+        &[
+            json!({"ts":ts,"would":"pause","enforced":true}),
+            json!({"ts":ts,"would":"wait","enforced":true}),
+            json!({"ts":ts,"would":"stop","enforced":true,"job":"j-7","repo":repo,"step":"test","bytes":2_147_483_648_u64}),
+        ],
+    );
+
+    (ts, finish, repo)
+}
+
+#[test]
+fn report_uses_the_requested_window_and_all_history_sections_without_a_daemon() {
+    let fixture = Fixture::new();
+    let (ts, finish, repo) = history_fixture(&fixture);
+    let day = ts.strftime("%Y-%m-%d").to_string();
+    let hour = ts.strftime("%Y-%m-%dT%H:00:00Z").to_string();
+    let wants = format!(
+        concat!(
+            "gates  1 · 2s with airspace · 1s one at a time\n",
+            "hourly use (UTC)\nheld windows  1\n  build  2 thr  {} → {}\n",
+            "waiting per day (UTC)\n  {}  5s · hold 5s\n",
+            "slowest units\n  project  test  alpha  1s median · 1 runs\n",
+            "memory model  enforce · 1/7 days recorded · 1 paused · 1 waited · 1 stopped\n",
+            "  {}  j-7  project  test  2.0G\n"
+        ),
+        ts, finish, day, ts
+    );
+    let listener = fixture.listen();
+    listener.set_nonblocking(true).unwrap();
+    for online in [true, false] {
+        let output = fixture.output(&["report", "--days", "7"]);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert_eq!(output.stderr, b"");
+        let text = String::from_utf8(output.stdout).unwrap();
+        let mut lines = text.lines();
+        let without_days = lines.by_ref().take(2).collect::<Vec<_>>().join("\n");
+        let (calendar, rest): (Vec<_>, Vec<_>) = lines.partition(|line| {
+            line.chars()
+                .last()
+                .is_some_and(|last| matches!(last, '·' | '▄'))
+        });
+        let used_hour: usize = ts.strftime("%H").to_string().parse().unwrap();
+        let mut cells = ['·'; 24];
+        cells[used_hour] = '▄';
+        assert!(
+            calendar.contains(&format!("  {day}  {}", cells.iter().collect::<String>()).as_str())
+        );
+        assert_eq!(format!("{without_days}\n{}\n", rest.join("\n")), wants);
+        if online {
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            fs::remove_file(fixture.path("aspc.sock")).unwrap();
+        }
+    }
+    let output = fixture.output(&["report", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(output.stderr, b"");
+    let mut doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let from: Timestamp = doc
+        .as_object_mut()
+        .unwrap()
+        .remove("from")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let to: Timestamp = doc
+        .as_object_mut()
+        .unwrap()
+        .remove("to")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(to.duration_since(from), SignedDuration::from_hours(7 * 24));
+    assert_eq!(
+        doc,
+        json!({"type":"history","days":7,"gates":{"count":1,"wall_ms":2000,"one_at_a_time_ms":1000},
+        "hourly":[{"hour":hour,"threads":4,"busy_avg":2.0,"held_avg":2.0 / 60.0}],
+        "held_windows":[{"purpose":"build","threads":2,"from":ts,"to":finish}],
+        "waiting_per_day":[{"day":day,"waited_ms":5000,"by_reason":{"hold":5000}}],
+        "slowest_units":[{"repo":repo,"step":"test","unit":"alpha","median_ms":1000,"runs":1}],
+        "memory":{"mode":"enforce","days_recorded":1,"days_required":7,"paused_starts":1,"waited_starts":1,
+            "stops":[{"ts":ts,"repo":repo,"step":"test","job":"j-7","bytes":2_147_483_648_u64}]}})
+    );
+    let output = fixture.output(&["report", "--days", "0", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        doc,
+        json!({"type":"history","from":doc["to"],"to":doc["to"],"days":0,
+        "gates":{"count":0,"wall_ms":0,"one_at_a_time_ms":0},
+        "hourly":[],"held_windows":[],"waiting_per_day":[],"slowest_units":[],
+        "memory":{"mode":"shadow","days_recorded":0,"days_required":7,"paused_starts":0,"waited_starts":0,"stops":[]}})
+    );
+}
+
+#[test]
+fn report_rejects_an_unreadable_state_directory() {
+    let fixture = Fixture::new();
+    fs::write(fixture.path("state"), "").unwrap();
+    let output = fixture.output(&["report"]);
+    assert_eq!(output.status.code(), Some(70), "{output:?}");
+    assert_eq!(output.stdout, b"");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr
+            .as_bytes()
+            .windows(fixture.path("state").as_os_str().as_bytes().len())
+            .any(|path| path == fixture.path("state").as_os_str().as_bytes())
+    );
+    assert!(stderr.ends_with("ERROR_CODE=internal\n"));
+}
+
+#[test]
+fn report_json_accepts_the_largest_day_count() {
+    let fixture = Fixture::new();
+    let output = fixture.output(&["report", "--days", "4294967295", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(output.stderr, b"");
+    let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        doc,
+        json!({"type":"history","from":Timestamp::MIN,"to":doc["to"],"days":4_294_967_295_u32,
+        "gates":{"count":0,"wall_ms":0,"one_at_a_time_ms":0},
+        "hourly":[],"held_windows":[],"waiting_per_day":[],"slowest_units":[],
+        "memory":{"mode":"shadow","days_recorded":0,"days_required":7,"paused_starts":0,"waited_starts":0,"stops":[]}})
+    );
+}
