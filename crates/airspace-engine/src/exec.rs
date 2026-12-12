@@ -858,6 +858,11 @@ impl Engine {
             .retain(|leaf| match groups.remove(leaf) {
                 Ok(()) => false,
                 Err(airspace_host::HostError::Io { source, .. })
+                    if source.kind() == io::ErrorKind::NotFound =>
+                {
+                    false
+                }
+                Err(airspace_host::HostError::Io { source, .. })
                     if matches!(
                         source.kind(),
                         io::ErrorKind::ResourceBusy | io::ErrorKind::DirectoryNotEmpty

@@ -1,3 +1,4 @@
+use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::net::UnixStream;
 
 use airspace_model::EnforcementMode;
@@ -50,33 +51,17 @@ impl Engine {
         self.enforcement.conflicts = config
             .conflicts
             .iter()
-            .map(|conflict| {
-                let path = conflict.socket.strip_prefix("$XDG_RUNTIME_DIR/");
-                let active = match path {
-                    Some(path) => {
-                        let runtime = std::env::var_os("XDG_RUNTIME_DIR")
-                            .map(std::path::PathBuf::from)
-                            .or_else(|| {
-                                std::fs::metadata("/proc/self").ok().map(|metadata| {
-                                    use std::os::unix::fs::MetadataExt as _;
-                                    std::path::PathBuf::from(format!(
-                                        "/run/user/{}",
-                                        metadata.uid()
-                                    ))
-                                })
-                            });
-                        runtime
-                            .is_some_and(|runtime| UnixStream::connect(runtime.join(path)).is_ok())
-                    }
-                    None => UnixStream::connect(&conflict.socket).is_ok(),
-                };
-                ConflictStatus {
-                    name: conflict.name.clone(),
-                    active,
-                }
+            .map(|conflict| ConflictStatus {
+                name: conflict.name.clone(),
+                active: conflict_active(&conflict.socket),
             })
             .collect();
-        let supported = self.deps.cgroups.as_ref().map(|groups| groups.support());
+        let supported = self
+            .deps
+            .cgroups
+            .as_ref()
+            .filter(|_| !self.deps.in_process && config.mode != EnforcementMode::Advisory)
+            .map(|groups| groups.support());
         self.enforcement.delegated = supported.as_ref().is_some_and(|support| {
             support
                 .as_ref()
@@ -132,4 +117,18 @@ impl Engine {
             },
         };
     }
+}
+
+fn conflict_active(socket: &str) -> bool {
+    let Some(path) = socket.strip_prefix("$XDG_RUNTIME_DIR/") else {
+        return UnixStream::connect(socket).is_ok();
+    };
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::fs::metadata("/proc/self")
+                .ok()
+                .map(|metadata| std::path::PathBuf::from(format!("/run/user/{}", metadata.uid())))
+        });
+    runtime.is_some_and(|runtime| UnixStream::connect(runtime.join(path)).is_ok())
 }

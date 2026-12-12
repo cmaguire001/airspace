@@ -18,6 +18,8 @@ use crate::exec::{Finished, Job, LaunchRecord, Running, SetupRecord};
 use crate::requests::safe_component;
 use crate::{Engine, EngineError};
 
+pub(crate) const WAIT_LOG: &str = "waits.jsonl";
+
 #[derive(Default)]
 struct Replay {
     ready: HashMap<RequestId, Vec<ShardSpec>>,
@@ -26,9 +28,37 @@ struct Replay {
     instances: BTreeMap<String, (PathBuf, String)>,
 }
 
+pub(crate) fn load_waits(
+    state_dir: &Path,
+    waits: &mut BTreeMap<RequestId, Vec<WaitRecord>>,
+) -> Result<u64, EngineError> {
+    let mut corrupt_lines = 0;
+    for name in ["waits.jsonl.1", WAIT_LOG] {
+        let file = match File::open(state_dir.join(name)) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        while reader.read_until(b'\n', &mut line)? > 0 {
+            match serde_json::from_slice::<WaitRecord>(&line) {
+                Ok(row) if name != WAIT_LOG || line.ends_with(b"\n") => {
+                    waits
+                        .entry(RequestId(row.id.clone()))
+                        .or_default()
+                        .push(row);
+                }
+                _ => corrupt_lines += 1,
+            }
+            line.clear();
+        }
+    }
+    Ok(corrupt_lines)
+}
+
 impl Engine {
     pub(crate) fn reconcile(&mut self, records: Vec<LedgerRecord>) -> Result<(), EngineError> {
-        self.load_waits()?;
         let mut replay = Replay::default();
         for record in &records {
             match record {
@@ -387,25 +417,6 @@ impl Engine {
             Err(_) if finished => Ok(None),
             Err(error) => Err(error),
         }
-    }
-
-    fn load_waits(&mut self) -> Result<(), EngineError> {
-        for name in ["waits.jsonl.1", "waits.jsonl"] {
-            let path = self.deps.state_dir.join(name);
-            let file = match File::open(path) {
-                Ok(file) => file,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-            };
-            for line in BufReader::new(file).lines() {
-                let row: WaitRecord = serde_json::from_str(&line?)?;
-                self.waits
-                    .entry(RequestId(row.id.clone()))
-                    .or_default()
-                    .push(row);
-            }
-        }
-        Ok(())
     }
 
     fn restore_queue(

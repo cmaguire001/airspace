@@ -23,6 +23,8 @@ use crate::engine::{add_ms, elapsed, millis};
 use crate::exec::{Job, Relay, StopReason, atomic_write};
 use crate::{CallerKind, Engine, EngineError, Stdio};
 
+const MAX_PROVE_RUNS: u32 = 100;
+
 pub(crate) struct RequestState {
     pub(crate) request: Request,
     pub(crate) submitted: Timestamp,
@@ -219,8 +221,11 @@ impl Engine {
         request: Request,
         caller: CallerKind,
     ) -> Result<RequestId, EngineError> {
-        if !matches!(request, Request::SerialProve { .. }) {
+        let Request::SerialProve { runs, .. } = request else {
             return Err(bad("expected serial_prove"));
+        };
+        if runs > MAX_PROVE_RUNS {
+            return Err(bad(format!("prove allows at most {MAX_PROVE_RUNS} runs")));
         }
         let id = self.submit_planned(request)?;
         self.audit("serial_prove", caller)?;

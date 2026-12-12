@@ -13,6 +13,7 @@ use jiff::{SignedDuration, Timestamp};
 
 use crate::enforce::Enforcement;
 use crate::exec::{HookProcess, Job, Running, StopReason};
+use crate::reconcile::{WAIT_LOG, load_waits};
 use crate::requests::RequestState;
 use crate::sampler::Sampler;
 use crate::{EngineDeps, EngineError};
@@ -45,6 +46,7 @@ pub struct Engine {
     pub(crate) proposals: BTreeMap<String, Vec<PendingProposal>>,
     pub(crate) recent_repos: BTreeMap<String, Timestamp>,
     pub(crate) waits: BTreeMap<RequestId, Vec<WaitRecord>>,
+    corrupt_wait_lines: u64,
     pub(crate) used_ids: BTreeSet<RequestId>,
     pub(crate) used_jobs: BTreeSet<JobId>,
     pub(crate) reconciling_until: u64,
@@ -110,8 +112,11 @@ impl Engine {
         let mut memory = MemoryModel::new(&deps.config.memory, &deps.config.pressure);
         memory.set_cushion(controls.profile.margin);
         let rotate = deps.config.sampler.rotate_bytes;
+        let mut waits = BTreeMap::new();
+        // The append writer truncates an incomplete final row on open.
+        let corrupt_wait_lines = load_waits(&deps.state_dir, &mut waits)?;
         let mut engine = Self {
-            waits_log: AppendLog::open(&deps.state_dir, "waits.jsonl", rotate)?,
+            waits_log: AppendLog::open(&deps.state_dir, WAIT_LOG, rotate)?,
             decisions_log: AppendLog::open(&deps.state_dir, "decisions.jsonl", rotate)?,
             utilisation_log: AppendLog::open(&deps.state_dir, "utilisation.jsonl", rotate)?,
             estimates: Estimates::load_with_history_runs(
@@ -140,7 +145,8 @@ impl Engine {
             orphans: BTreeMap::new(),
             proposals: BTreeMap::new(),
             recent_repos: BTreeMap::new(),
-            waits: BTreeMap::new(),
+            waits,
+            corrupt_wait_lines,
             used_ids: BTreeSet::new(),
             used_jobs: BTreeSet::new(),
             reconciling_until: 0,
@@ -155,6 +161,11 @@ impl Engine {
             pid: std::process::id(),
         })?;
         Ok(engine)
+    }
+
+    /// Counts malformed wait log rows and the incomplete active tail skipped at startup.
+    pub fn corrupt_wait_lines(&self) -> u64 {
+        self.corrupt_wait_lines
     }
 
     pub fn tick(&mut self) -> Result<(), EngineError> {
