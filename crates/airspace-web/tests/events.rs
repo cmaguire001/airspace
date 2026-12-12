@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
-use airspace_proto::{Request, Response, StatusDoc};
+use airspace_proto::{ProfilesDoc, Request, Response, StatusDoc};
 use serde_json::{Value, json};
 use support::{Reply, ScriptedBackend, connect, get, profiles_fixture, run, status_fixture};
 
@@ -15,15 +15,16 @@ const LATER: &str = "2026-12-11T14:52:02-06:00";
 type Step = (Request, Reply);
 
 fn reading(status: StatusDoc) -> [Step; 2] {
+    reading_with_profiles(status, profiles_fixture())
+}
+
+fn reading_with_profiles(status: StatusDoc, profiles: ProfilesDoc) -> [Step; 2] {
     [
         (
             Request::Status {},
             Response::Status(Box::new(status)).into(),
         ),
-        (
-            Request::ProfileList {},
-            Response::Profiles(profiles_fixture()).into(),
-        ),
+        (Request::ProfileList {}, Response::Profiles(profiles).into()),
     ]
 }
 
@@ -60,14 +61,18 @@ fn finished(id: &str, outcome: &str, wall: u64, shards: &[&[u64]]) -> Step {
 struct Stream(BufReader<TcpStream>);
 
 impl Stream {
-    fn open(addr: SocketAddr, view: &str) -> Self {
+    fn request(addr: SocketAddr, view: &str) -> Self {
         let mut socket = connect(addr);
         write!(
             socket,
             "GET /events?view={view} HTTP/1.1\r\nHost: {addr}\r\n\r\n"
         )
         .unwrap();
-        let mut stream = Self(BufReader::new(socket));
+        Self(BufReader::new(socket))
+    }
+
+    fn open(addr: SocketAddr, view: &str) -> Self {
+        let mut stream = Self::request(addr, view);
         assert_eq!(stream.line(), "HTTP/1.1 200 OK");
         let mut headers = Vec::new();
         loop {
@@ -92,10 +97,17 @@ impl Stream {
     }
 
     fn event(&mut self, name: &str) -> Value {
-        assert_eq!(self.line(), format!("event: {name}"));
+        let (received, data) = self.next_event();
+        assert_eq!(received, name);
+        data
+    }
+
+    fn next_event(&mut self) -> (String, Value) {
+        let event = self.line();
+        let name = event.strip_prefix("event: ").unwrap();
         let data = serde_json::from_str(self.line().strip_prefix("data: ").unwrap()).unwrap();
         assert_eq!(self.line(), "");
-        data
+        (name.into(), data)
     }
 
     fn silent(&mut self, timeout: Duration) {
@@ -390,6 +402,41 @@ fn contact_loss_reports_last_good_sample_once_then_recovers_all_regions() {
 }
 
 #[test]
+fn a_missing_profile_does_not_report_lost_contact() {
+    let mut missing = status_fixture();
+    missing.sampled_at = NEXT.into();
+    let mut without_gaming = profiles_fixture();
+    without_gaming
+        .profiles
+        .retain(|profile| profile.name != "gaming");
+    let mut restored = status_fixture();
+    restored.sampled_at = LATER.into();
+    restored.host.name = "new-host".into();
+    let backend = ScriptedBackend::script(
+        reading(status_fixture())
+            .into_iter()
+            .chain(reading_with_profiles(missing, without_gaming))
+            .chain(reading(restored)),
+    );
+    let mut stream = Stream::open(run(&backend), "%2Fprofiles%2Fgaming");
+    let first = stream.event("regions");
+    assert_eq!(first["sampled_at"], SAMPLE);
+    assert_eq!(ids(&first), ["header", "profiles"]);
+
+    loop {
+        let (name, data) = stream.next_event();
+        assert!(
+            name != "contact" || data["state"] != "lost",
+            "the daemon answered every read, but the stream reported {data}"
+        );
+        if name == "regions" && data["sampled_at"] == LATER {
+            assert!(ids(&data).contains(&"header"));
+            break;
+        }
+    }
+}
+
+#[test]
 fn missing_or_non_page_views_are_rejected_without_dispatch() {
     let backend = ScriptedBackend::default();
     let addr = run(&backend);
@@ -413,6 +460,29 @@ fn missing_or_non_page_views_are_rejected_without_dispatch() {
 fn seventeenth_stream_is_refused_and_dead_streams_release_their_slots() {
     use rustix::net::sockopt::set_socket_linger;
 
+    let (addr, mut streams) = saturated_event_streams();
+    let stream = streams.pop().unwrap();
+    set_socket_linger(stream.0.get_ref(), Some(Duration::ZERO)).unwrap();
+    drop(stream);
+    wait_for_event_slot(addr, Duration::from_secs(18));
+
+    streams[0]
+        .0
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(4)))
+        .unwrap();
+    assert_eq!(streams[0].line(), ": keep-alive");
+    assert_eq!(streams[0].line(), "");
+}
+
+#[test]
+fn normally_closed_event_stream_releases_its_slot_before_keep_alive() {
+    let (addr, mut streams) = saturated_event_streams();
+    drop(streams.pop().unwrap());
+    wait_for_event_slot(addr, Duration::from_secs(3));
+}
+
+fn saturated_event_streams() -> (SocketAddr, Vec<Stream>) {
     struct Offline;
     impl airspace_web::Backend for Offline {
         fn dispatch(
@@ -439,32 +509,21 @@ fn seventeenth_stream_is_refused_and_dead_streams_release_their_slots() {
     let response = get(addr, "/events?view=%2F");
     assert_eq!(response.status, 503);
     assert_eq!(response.text(), "Too many open event streams");
+    (addr, streams)
+}
 
-    let stream = streams.pop().unwrap();
-    set_socket_linger(stream.0.get_ref(), Some(Duration::ZERO)).unwrap();
-    drop(stream);
-    let deadline = Instant::now() + Duration::from_secs(18);
+fn wait_for_event_slot(addr: SocketAddr, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
     loop {
-        let mut socket = connect(addr);
-        write!(
-            socket,
-            "GET /events?view=%2F HTTP/1.1\r\nHost: {addr}\r\n\r\n"
-        )
-        .unwrap();
-        let mut stream = Stream(BufReader::new(socket));
-        let status = stream.line();
+        let status = Stream::request(addr, "%2F").line();
         if status == "HTTP/1.1 200 OK" {
             break;
         }
         assert_eq!(status, "HTTP/1.1 503 Service Unavailable");
-        assert!(Instant::now() < deadline, "event slot was not released");
+        assert!(
+            Instant::now() < deadline,
+            "event slot was not released within {timeout:?}"
+        );
         std::thread::sleep(Duration::from_millis(100));
     }
-    streams[0]
-        .0
-        .get_ref()
-        .set_read_timeout(Some(Duration::from_secs(4)))
-        .unwrap();
-    assert_eq!(streams[0].line(), ": keep-alive");
-    assert_eq!(streams[0].line(), "");
 }
