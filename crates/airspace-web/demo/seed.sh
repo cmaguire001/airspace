@@ -7,7 +7,18 @@ fail() {
 }
 
 is_session() {
-    [[ -O $1 && -S $1/aspc.sock && -f $1/aspc.path && -f $1/machine.toml ]]
+    [[ -O $1 && -S $1/aspc.sock && -f $1/aspc.path && -f $1/machine.toml ]] &&
+        python3 - "$1/aspc.sock" <<'PY'
+import socket
+import sys
+
+with socket.socket(socket.AF_UNIX) as connection:
+    connection.settimeout(0.5)
+    try:
+        connection.connect(sys.argv[1])
+    except OSError:
+        sys.exit(1)
+PY
 }
 
 active_requests() {

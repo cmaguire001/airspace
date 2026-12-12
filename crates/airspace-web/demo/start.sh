@@ -45,7 +45,7 @@ smoke_test() {
     jq -e '.code == "token_required"' "$demo_dir/http.body" >/dev/null ||
         fail '/api/hold_starts: expected token_required'
 
-    "$demo/seed.sh" idle "$demo_dir"
+    "$demo/seed.sh" idle
     check_page / '<b>Nothing running</b>'
     "$demo/seed.sh" idle "$demo_dir"
     check_page /gates/latest '<b>No gates running</b>'

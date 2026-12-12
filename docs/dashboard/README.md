@@ -21,4 +21,4 @@ The demo uses Bash, Cargo, Python 3, jq, curl, and flock. Run from the checkout 
 bash crates/airspace-web/demo/start.sh
 ```
 
-Open `http://127.0.0.1:7499`. For the idle view, run `bash crates/airspace-web/demo/seed.sh idle` in another terminal. Stop the demo with Ctrl+C. Add `--smoke` to the start command to check the dashboard and exit.
+Wait for the script to print `Dashboard http://127.0.0.1:7499`, then open that URL. For the idle view, run `bash crates/airspace-web/demo/seed.sh idle` in another terminal. You can pass the printed demo state directory after `idle` to select that session. Stop the demo with Ctrl+C. Add `--smoke` to the start command to check the dashboard and exit.
