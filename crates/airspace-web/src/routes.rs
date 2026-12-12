@@ -8,9 +8,9 @@ use crate::pages::{
     Ctx, Page, PageError, PageRequest, Reach, Snapshot, gate, history, now, profiles, shell, states,
 };
 use crate::server::WebConfig;
-use crate::{api, assets};
+use crate::{api, assets, events};
 
-type Render = fn(&PageRequest<'_>) -> Result<Page, PageError>;
+pub(crate) type Render = fn(&PageRequest<'_>) -> Result<Page, PageError>;
 
 enum View {
     Page(Render),
@@ -37,7 +37,7 @@ fn view(path: &str) -> Option<(View, Vec<String>)> {
     Some((view, params.iter().map(|param| (*param).into()).collect()))
 }
 
-fn read_snapshot(backend: &Arc<dyn Backend>) -> Result<Snapshot, QueryError> {
+pub(crate) fn read_snapshot(backend: &Arc<dyn Backend>) -> Result<Snapshot, QueryError> {
     let Message::Response(DaemonResponse::Status(status)) =
         query(backend, Message::Request(DaemonRequest::Status {}))?
     else {
@@ -70,10 +70,6 @@ pub(crate) fn route<'a>(
     if let Some(asset) = assets::get(&request.path) {
         return asset;
     }
-    let Some((view, params)) = view(&request.path) else {
-        return not_found();
-    };
-
     let ctx = Ctx {
         now: jiff::Timestamp::now(),
         zone: config.zone.clone(),
@@ -81,6 +77,25 @@ pub(crate) fn route<'a>(
         config_path: config.config_path.clone(),
         host: request.header("host").map(str::to_owned),
     };
+    if request.path == "/events" {
+        let mut paths = request.query.iter().filter(|(key, _)| key == "view");
+        let Some((_, path)) = paths.next().filter(|_| paths.next().is_none()) else {
+            return not_found();
+        };
+        let Some((View::Page(render), params)) = view(path) else {
+            return Response::html(404, states::not_found(path));
+        };
+        let query = request
+            .query
+            .into_iter()
+            .filter(|(key, _)| key != "view")
+            .collect();
+        return events::response(backend, ctx, render, params, query);
+    }
+    let Some((view, params)) = view(&request.path) else {
+        return not_found();
+    };
+
     let snapshot = match read_snapshot(backend) {
         Ok(snapshot) => snapshot,
         Err(error) => return page_error(&error.into(), &ctx, &request.path),

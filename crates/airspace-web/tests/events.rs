@@ -1,0 +1,470 @@
+mod support;
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::time::{Duration, Instant};
+
+use airspace_proto::{Request, Response, StatusDoc};
+use serde_json::{Value, json};
+use support::{Reply, ScriptedBackend, connect, get, profiles_fixture, run, status_fixture};
+
+const SAMPLE: &str = "2026-12-11T14:52:00-06:00";
+const NEXT: &str = "2026-12-11T14:52:01-06:00";
+const LATER: &str = "2026-12-11T14:52:02-06:00";
+
+type Step = (Request, Reply);
+
+fn reading(status: StatusDoc) -> [Step; 2] {
+    [
+        (
+            Request::Status {},
+            Response::Status(Box::new(status)).into(),
+        ),
+        (
+            Request::ProfileList {},
+            Response::Profiles(profiles_fixture()).into(),
+        ),
+    ]
+}
+
+fn finished(id: &str, outcome: &str, wall: u64, shards: &[&[u64]]) -> Step {
+    let steps: Vec<_> = shards
+        .iter()
+        .map(|step| {
+            let shards: Vec<_> = step.iter().map(|duration| json!({
+            "shard": 1, "of": 1, "serial": false, "units": [], "threads": 1, "attempts": 1,
+            "outcome": outcome, "exit_code": 0, "duration_ms": duration, "log": "",
+            "peak_bytes": 0, "waits": []
+        })).collect();
+            json!({"step":"go","outcome":outcome,"needs":[],"wall_ms":1,"shards":shards,"guard":[]})
+        })
+        .collect();
+    let detail = serde_json::from_value(json!({
+        "id": id, "repo": "/repo", "gate": "unit", "state": "finished", "outcome": outcome,
+        "submitted_at": SAMPLE, "started_at": SAMPLE, "finished_at": NEXT, "seed": 1,
+        "steps": [], "shards": [], "lint": [], "proposals": [],
+        "result": {
+            "proto": 1, "id": id, "repo": "/repo", "gate": "unit", "outcome": outcome,
+            "exit_code": 0, "submitted_at": SAMPLE, "finished_at": NEXT, "wall_ms": wall,
+            "waited_ms": 0, "steps": steps, "serial_proposals": [], "serial_written": false,
+            "lint": [], "resource_interruptions": []
+        }
+    }))
+    .unwrap();
+    (
+        Request::GateDetail { id: id.into() },
+        Response::GateDetail(Box::new(detail)).into(),
+    )
+}
+
+struct Stream(BufReader<TcpStream>);
+
+impl Stream {
+    fn open(addr: SocketAddr, view: &str) -> Self {
+        let mut socket = connect(addr);
+        write!(
+            socket,
+            "GET /events?view={view} HTTP/1.1\r\nHost: {addr}\r\n\r\n"
+        )
+        .unwrap();
+        let mut stream = Self(BufReader::new(socket));
+        assert_eq!(stream.line(), "HTTP/1.1 200 OK");
+        let mut headers = Vec::new();
+        loop {
+            let line = stream.line();
+            if line.is_empty() {
+                break;
+            }
+            headers.push(line);
+        }
+        assert!(headers.contains(&"Content-Type: text/event-stream".into()));
+        assert!(headers.contains(&"Cache-Control: no-store".into()));
+        assert!(headers.contains(&"X-Content-Type-Options: nosniff".into()));
+        assert_eq!(stream.line(), "retry: 2000");
+        assert_eq!(stream.line(), "");
+        stream
+    }
+
+    fn line(&mut self) -> String {
+        let mut line = String::new();
+        assert_ne!(self.0.read_line(&mut line).unwrap(), 0);
+        line.trim_end_matches(['\r', '\n']).into()
+    }
+
+    fn event(&mut self, name: &str) -> Value {
+        assert_eq!(self.line(), format!("event: {name}"));
+        let data = serde_json::from_str(self.line().strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(self.line(), "");
+        data
+    }
+
+    fn silent(&mut self, timeout: Duration) {
+        self.0.get_ref().set_read_timeout(Some(timeout)).unwrap();
+        let error = self.0.read(&mut [0]).unwrap_err();
+        assert!(matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ));
+        self.0
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+    }
+}
+
+fn ids(frame: &Value) -> Vec<&str> {
+    frame["regions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|region| {
+            let id = region["id"].as_str().unwrap();
+            assert!(
+                region["html"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!(r#"data-region="{id}""#))
+            );
+            id
+        })
+        .collect()
+}
+
+#[test]
+fn first_reading_is_full_then_only_changed_regions_are_sent() {
+    let mut unchanged = status_fixture();
+    unchanged.sampled_at = NEXT.into();
+    let mut changed = unchanged.clone();
+    changed.sampled_at = LATER.into();
+    changed.host.name = "new-host".into();
+    let script: Vec<_> = reading(status_fixture())
+        .into_iter()
+        .chain(reading(unchanged))
+        .chain(reading(changed))
+        .collect();
+    let expected: Vec<_> = script.iter().map(|(request, _)| request.clone()).collect();
+    let backend = ScriptedBackend::script(script);
+    let addr = run(&backend);
+    let start = Instant::now();
+    let mut stream = Stream::open(addr, "%2F");
+    let first = stream.event("regions");
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert_eq!(first["sampled_at"], SAMPLE);
+    assert_eq!(
+        ids(&first),
+        ["header", "running", "waiting", "scope", "lane"]
+    );
+    assert!(
+        first["regions"][0]["html"]
+            .as_str()
+            .unwrap()
+            .contains(">devbox<")
+    );
+    backend.wait_for_calls(4);
+    stream.silent(Duration::from_millis(180));
+    let next = stream.event("regions");
+    assert!(start.elapsed() >= Duration::from_secs(2));
+    assert_eq!(next["sampled_at"], LATER);
+    assert_eq!(ids(&next), ["header"]);
+    assert!(
+        next["regions"][0]["html"]
+            .as_str()
+            .unwrap()
+            .contains(">new-host<")
+    );
+    backend.assert_calls(&expected);
+}
+
+#[test]
+fn idle_reading_keeps_the_header_and_exact_empty_regions() {
+    let mut idle = status_fixture();
+    idle.running.clear();
+    idle.queued.clear();
+    idle.gates.clear();
+    let backend = ScriptedBackend::script(reading(idle));
+    let mut stream = Stream::open(run(&backend), "%2F");
+    let reading = stream.event("regions");
+    assert_eq!(
+        ids(&reading),
+        ["header", "running", "waiting", "scope", "lane"]
+    );
+    assert!(
+        reading["regions"][0]["html"]
+            .as_str()
+            .unwrap()
+            .contains(">devbox<")
+    );
+    assert!(
+        reading["regions"][0]["html"]
+            .as_str()
+            .unwrap()
+            .contains("Hold new starts")
+    );
+    assert_eq!(
+        reading["regions"][1]["html"],
+        r#"<section data-region="running">Nothing running</section>"#
+    );
+    assert_eq!(
+        reading["regions"][2]["html"],
+        r#"<section data-region="waiting">Nothing waiting</section>"#
+    );
+    backend.assert_calls(&[Request::Status {}, Request::ProfileList {}]);
+}
+
+#[test]
+fn disappearing_gates_query_each_id_once_and_report_the_result() {
+    let mut gone = status_fixture();
+    gone.sampled_at = NEXT.into();
+    gone.gates.retain(|gate| gate.id == "g-91c0");
+    let next = gone.clone();
+    let script: Vec<_> = reading(status_fixture())
+        .into_iter()
+        .chain(reading(gone))
+        .chain([
+            finished("g-7f3a", "failed", 182_000, &[]),
+            finished(
+                "g-a210",
+                "passed",
+                182_000,
+                &[&[100_000, 50_000], &[205_000]],
+            ),
+        ])
+        .chain(reading(next))
+        .collect();
+    let expected: Vec<_> = script.iter().map(|(request, _)| request.clone()).collect();
+    let backend = ScriptedBackend::script(script);
+    let mut stream = Stream::open(run(&backend), "%2Fgates");
+    assert_eq!(ids(&stream.event("regions")), ["header", "gates"]);
+    let failed = stream.event("toast");
+    let html = failed["html"].as_str().unwrap();
+    assert!(html.contains("g-7f3a</code> failed · 3m 02s"));
+    assert_eq!(html.matches("width:").count(), 0);
+    let passed = stream.event("toast");
+    let html = passed["html"].as_str().unwrap();
+    assert!(html.contains("g-a210</code> passed · 3m 02s"));
+    assert_eq!(html.matches("width:").count(), 2);
+    assert!(html.contains(r#"with airspace</span><span class="tr"><i style="width:51.3%""#));
+    assert!(
+        html.contains(
+            r#"one at a time</span><span class="tr"><i class="ghost" style="width:100%""#
+        )
+    );
+    assert!(html.contains(">5m 55s</b>"));
+    backend.wait_for_calls(expected.len());
+    stream.silent(Duration::from_millis(180));
+    backend.assert_calls(&expected);
+}
+
+#[test]
+fn only_matching_finished_gate_details_produce_toasts() {
+    let mut after = status_fixture();
+    after.sampled_at = NEXT.into();
+    after.gates.clear();
+    let following = after.clone();
+    let (_, Reply::Document(airspace_proto::Message::Response(Response::GateDetail(mut running)))) =
+        finished("g-7f3a", "passed", 182_000, &[])
+    else {
+        panic!("expected gate detail")
+    };
+    running.state = airspace_proto::GateState::Running;
+    running.result = None;
+    let (_, wrong_id) = finished("different", "passed", 182_000, &[]);
+    let script: Vec<_> = reading(status_fixture())
+        .into_iter()
+        .chain(reading(after))
+        .chain([
+            (
+                Request::GateDetail {
+                    id: "g-7f3a".into(),
+                },
+                Response::GateDetail(running).into(),
+            ),
+            (
+                Request::GateDetail {
+                    id: "g-91c0".into(),
+                },
+                Reply::Fail,
+            ),
+            (
+                Request::GateDetail {
+                    id: "g-a210".into(),
+                },
+                wrong_id,
+            ),
+        ])
+        .chain(reading(following))
+        .collect();
+    let expected: Vec<_> = script.iter().map(|(request, _)| request.clone()).collect();
+    let backend = ScriptedBackend::script(script);
+    let mut stream = Stream::open(run(&backend), "%2Fprofiles%2Fgaming");
+    let first = stream.event("regions");
+    assert_eq!(ids(&first), ["header", "profiles"]);
+    assert_eq!(
+        first["regions"][1]["html"],
+        r#"<section data-region="profiles">gaming</section>"#
+    );
+    backend.wait_for_calls(expected.len());
+    stream.silent(Duration::from_millis(180));
+    backend.assert_calls(&expected);
+}
+
+#[test]
+fn passing_comparison_scales_when_wall_wins_and_when_both_are_zero() {
+    for (wall, shards, widths, times) in [
+        (
+            120_000,
+            &[&[30_000][..]][..],
+            ["100%", "25.0%"],
+            ["2m 00s", "30s"],
+        ),
+        (0, &[][..], ["0.0%", "0.0%"], ["0s", "0s"]),
+        (
+            u64::MAX,
+            &[&[u64::MAX, u64::MAX][..]][..],
+            ["50.0%", "100%"],
+            ["5124095576030h 25m", "10248191152060h 51m"],
+        ),
+    ] {
+        let (_, Reply::Document(airspace_proto::Message::Response(Response::GateDetail(detail)))) =
+            finished("g-a210", "passed", wall, shards)
+        else {
+            panic!("expected gate detail")
+        };
+        let ctx = airspace_web::pages::Ctx {
+            now: SAMPLE.parse().unwrap(),
+            zone: jiff::tz::TimeZone::UTC,
+            reach: airspace_web::pages::Reach {
+                bound: vec![],
+                lan_on: false,
+            },
+            config_path: "unused".into(),
+            host: None,
+        };
+        let toast = airspace_web::pages::states::gate_finished(&detail, &ctx);
+        let html = toast.as_str();
+        let measured: Vec<_> = html
+            .split("width:")
+            .skip(1)
+            .map(|part| part.split('"').next().unwrap())
+            .collect();
+        assert_eq!(measured, widths);
+        let durations: Vec<_> = html
+            .split("<b>")
+            .skip(1)
+            .map(|part| part.split("</b>").next().unwrap())
+            .collect();
+        assert_eq!(durations, times);
+    }
+}
+
+#[test]
+fn contact_loss_reports_last_good_sample_once_then_recovers_all_regions() {
+    let mut unseen = status_fixture();
+    unseen.sampled_at = NEXT.into();
+    let mut good = status_fixture();
+    good.sampled_at = LATER.into();
+    let script: Vec<_> = reading(status_fixture())
+        .into_iter()
+        .chain(reading(unseen))
+        .chain([
+            (Request::Status {}, Reply::Fail),
+            (Request::Status {}, Reply::Closed),
+        ])
+        .chain(reading(good))
+        .collect();
+    let expected: Vec<_> = script.iter().map(|(request, _)| request.clone()).collect();
+    let backend = ScriptedBackend::script(script);
+    let mut stream = Stream::open(run(&backend), "%2Fhistory");
+    assert_eq!(ids(&stream.event("regions")), ["header", "history"]);
+    assert_eq!(
+        stream.event("contact"),
+        json!({"state":"lost","since":NEXT})
+    );
+    backend.wait_for_calls(6);
+    stream.silent(Duration::from_millis(180));
+    assert_eq!(stream.event("contact"), json!({"state":"ok","since":LATER}));
+    let recovered = stream.event("regions");
+    assert_eq!(recovered["sampled_at"], LATER);
+    assert_eq!(ids(&recovered), ["header", "history"]);
+    backend.assert_calls(&expected);
+}
+
+#[test]
+fn missing_or_non_page_views_are_rejected_without_dispatch() {
+    let backend = ScriptedBackend::default();
+    let addr = run(&backend);
+    for path in [
+        "/events",
+        "/events?view=",
+        "/events?view=%2Funknown",
+        "/events?view=%2Fgates%2Flatest",
+        "/events?view=%2Fgates%2Fg-91c0%2Flog%2Fgo%2F1",
+        "/events?view=%2Fevents",
+        "/events?view=%2F&view=%2Fhistory",
+    ] {
+        let response = get(addr, path);
+        assert_eq!(response.status, 404, "{path}");
+        assert!(response.text().contains("<strong>Not found</strong>"));
+    }
+    backend.assert_calls(&[]);
+}
+
+#[test]
+fn seventeenth_stream_is_refused_and_dead_streams_release_their_slots() {
+    use rustix::net::sockopt::set_socket_linger;
+
+    struct Offline;
+    impl airspace_web::Backend for Offline {
+        fn dispatch(
+            &self,
+            caller: airspace_server::Caller,
+            request: airspace_proto::Message,
+        ) -> Result<std::sync::mpsc::Receiver<airspace_proto::Message>, airspace_server::ServeError>
+        {
+            assert!(caller == airspace_server::Caller::Remote { token: None });
+            assert_eq!(
+                request,
+                airspace_proto::Message::Request(Request::Status {})
+            );
+            Err(airspace_server::ServeError::EngineStopped)
+        }
+    }
+    let addr = airspace_web::serve(support::config(), Offline)
+        .unwrap()
+        .bound[0];
+    let mut streams: Vec<_> = (0..16).map(|_| Stream::open(addr, "%2F")).collect();
+    for stream in &mut streams {
+        assert_eq!(stream.event("contact")["state"], "lost");
+    }
+    let response = get(addr, "/events?view=%2F");
+    assert_eq!(response.status, 503);
+    assert_eq!(response.text(), "Too many open event streams");
+
+    let stream = streams.pop().unwrap();
+    set_socket_linger(stream.0.get_ref(), Some(Duration::ZERO)).unwrap();
+    drop(stream);
+    let deadline = Instant::now() + Duration::from_secs(18);
+    loop {
+        let mut socket = connect(addr);
+        write!(
+            socket,
+            "GET /events?view=%2F HTTP/1.1\r\nHost: {addr}\r\n\r\n"
+        )
+        .unwrap();
+        let mut stream = Stream(BufReader::new(socket));
+        let status = stream.line();
+        if status == "HTTP/1.1 200 OK" {
+            break;
+        }
+        assert_eq!(status, "HTTP/1.1 503 Service Unavailable");
+        assert!(Instant::now() < deadline, "event slot was not released");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    streams[0]
+        .0
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(4)))
+        .unwrap();
+    assert_eq!(streams[0].line(), ": keep-alive");
+    assert_eq!(streams[0].line(), "");
+}

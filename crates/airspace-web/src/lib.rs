@@ -3,6 +3,7 @@
 mod api;
 mod assets;
 pub mod backend;
+mod events;
 pub mod html;
 pub mod http;
 pub mod pages;
