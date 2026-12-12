@@ -5,7 +5,7 @@ use std::net::TcpListener;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use airspace_proto::{GateState, Message, Request, Response};
+use airspace_proto::{GateDetail, GateState, LogChunk, Message, Request, Response};
 use airspace_web::{WebError, serve};
 use support::{
     HttpResponse, Reply, ScriptedBackend, connect, get, log_backend, log_read, log_reply, post,
@@ -41,7 +41,6 @@ fn assert_page(response: &HttpResponse, title: &str) {
 fn each_page_route_renders_a_document() {
     for (path, title) in [
         ("/gates", "Gates"),
-        ("/gates/g-91c0?step=go&shard=6", "Gate"),
         ("/profiles", "Profiles"),
         ("/profiles/gaming", "Profiles"),
         ("/history", "History"),
@@ -50,6 +49,46 @@ fn each_page_route_renders_a_document() {
         assert_page(&get(run(&backend), path), title);
         backend.assert_calls(&READS);
     }
+
+    let detail: GateDetail =
+        serde_json::from_str(include_str!("fixtures/gate_detail.json")).unwrap();
+    let log = |offset: u64, max_bytes: u32| Request::Log {
+        id: "g-91c0".into(),
+        step: "go".into(),
+        shard: 6,
+        offset,
+        max_bytes,
+    };
+    let probe = Response::Log(LogChunk {
+        id: "g-91c0".into(),
+        step: "go".into(),
+        shard: 6,
+        path: "/tmp/unused".into(),
+        offset: 0,
+        data: String::new(),
+        eof: false,
+        size_bytes: 0,
+    });
+    let gate_reads = [
+        Request::GateDetail {
+            id: "g-91c0".into(),
+        },
+        log(0, 1),
+    ];
+    let backend = log_backend([
+        (
+            gate_reads[0].clone(),
+            Response::GateDetail(Box::new(detail)).into(),
+        ),
+        (gate_reads[1].clone(), probe.into()),
+    ]);
+    assert_page(&get(run(&backend), "/gates/g-91c0?step=go&shard=6"), "Gate");
+    backend.assert_calls(&[
+        READS[0].clone(),
+        READS[1].clone(),
+        gate_reads[0].clone(),
+        gate_reads[1].clone(),
+    ]);
 }
 
 #[test]
