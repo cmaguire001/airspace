@@ -37,9 +37,11 @@
   function publish(pick) {
     const value = format(cellsOf(pick).filter(checked).map(cell => Number(cell.dataset.cpu)));
     const args = JSON.parse(pick.dataset.args);
-    args.value = value;
+    // The daemon rejects empty text as a TOML value; a quoted empty string is accepted.
+    const sent = value || '""';
+    args.value = sent;
     pick.dataset.args = JSON.stringify(args);
-    pick.dataset.cmd = "aspc config set " + word(args.key) + " " + word(value);
+    pick.dataset.cmd = "aspc config set " + word(args.key) + " " + word(sent);
     pick.querySelector(".cpu-list").textContent = value || "none";
   }
 
