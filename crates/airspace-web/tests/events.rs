@@ -320,10 +320,12 @@ fn only_matching_finished_gate_details_produce_toasts() {
     let backend = ScriptedBackend::script(script);
     let mut stream = Stream::open(run(&backend), "%2Fprofiles%2Fgaming");
     let first = stream.event("regions");
-    assert_eq!(ids(&first), ["header", "profiles"]);
-    assert_eq!(
-        first["regions"][1]["html"],
-        r#"<section data-region="profiles">gaming</section>"#
+    assert_eq!(ids(&first), ["header", "list", "editor", "machine"]);
+    assert!(
+        first["regions"][2]["html"]
+            .as_str()
+            .unwrap()
+            .contains("<h2>gaming</h2>")
     );
     backend.wait_for_calls(expected.len());
     stream.silent(Duration::from_millis(180));
@@ -431,7 +433,7 @@ fn a_missing_profile_does_not_report_lost_contact() {
     let mut stream = Stream::open(run(&backend), "%2Fprofiles%2Fgaming");
     let first = stream.event("regions");
     assert_eq!(first["sampled_at"], SAMPLE);
-    assert_eq!(ids(&first), ["header", "profiles"]);
+    assert_eq!(ids(&first), ["header", "list", "editor", "machine"]);
 
     loop {
         let (name, data) = stream.next_event();
