@@ -6,10 +6,12 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+airspace-decl = { path = "../airspace-decl" }
 airspace-engine = { path = "../airspace-engine" }
 airspace-host = { path = "../airspace-host" }
 airspace-model = { path = "../airspace-model" }
 airspace-server = { path = "../airspace-server" }
+jiff.workspace = true
 
 [lints]
 workspace = true

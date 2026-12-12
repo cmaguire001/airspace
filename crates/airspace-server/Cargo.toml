@@ -11,9 +11,12 @@ airspace-host = { path = "../airspace-host" }
 airspace-model = { path = "../airspace-model" }
 airspace-proto = { path = "../airspace-proto" }
 airspace-store = { path = "../airspace-store" }
-rustix = { workspace = true, features = ["net"] }
+rustix = { workspace = true, features = ["event", "net", "process"] }
 
 [dev-dependencies]
+airspace-decl = { path = "../airspace-decl" }
+jiff.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true
 
 [lints]

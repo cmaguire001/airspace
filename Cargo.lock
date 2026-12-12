@@ -123,12 +123,15 @@ dependencies = [
 name = "airspace-server"
 version = "0.1.0"
 dependencies = [
+ "airspace-decl",
  "airspace-engine",
  "airspace-host",
  "airspace-model",
  "airspace-proto",
  "airspace-store",
+ "jiff",
  "rustix",
+ "serde_json",
  "tempfile",
 ]
 
@@ -157,10 +160,12 @@ dependencies = [
 name = "airspaced"
 version = "0.1.0"
 dependencies = [
+ "airspace-decl",
  "airspace-engine",
  "airspace-host",
  "airspace-model",
  "airspace-server",
+ "jiff",
 ]
 
 [[package]]
