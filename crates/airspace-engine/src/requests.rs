@@ -19,7 +19,7 @@ use airspace_store::{LedgerRecord, RequestResult, RunManifest};
 use jiff::Timestamp;
 
 use crate::engine::{add_ms, elapsed, millis};
-use crate::exec::{Job, StopReason, atomic_write};
+use crate::exec::{Job, Relay, StopReason, atomic_write};
 use crate::{CallerKind, Engine, EngineError, Stdio};
 
 pub(crate) struct RequestState {
@@ -735,13 +735,19 @@ impl Engine {
             id: id.to_string(),
             state: request.accepted(ready),
         }));
-        if request.result.is_some() {
-            if let (Some(stdio), Some(job)) = (stdio, job_id.as_ref()) {
-                self.replay_stdio(job, stdio)?;
+        if let Some(result) = &request.result {
+            if let (Some(stdio), Some(job_id)) = (stdio, job_id.as_ref())
+                && let Some(job) = self.jobs.get_mut(job_id)
+                && let Some(path) = &job.log
+            {
+                match &mut job.relay {
+                    Some(relay) => relay.attach(stdio),
+                    None => job.relay = Some(Relay::replay(path, stdio)?),
+                }
+                self.requests.get_mut(&id).unwrap().client = Some(send);
+            } else {
+                let _ = send.send(Message::Response(terminal(result)));
             }
-            let _ = send.send(Message::Response(terminal(
-                self.requests[&id].result.as_ref().unwrap(),
-            )));
             return Ok(receive);
         }
         let request_id = id.clone();
@@ -758,7 +764,9 @@ impl Engine {
                 if let Some(relay) = &mut job.relay {
                     relay.attach(stdio);
                 } else if job.running.is_some() {
-                    self.replay_stdio(&job_id, stdio)?;
+                    if let Some(path) = &job.log {
+                        job.relay = Some(Relay::replay(path, stdio)?);
+                    }
                 } else {
                     request.stdio = Some(stdio);
                     if job.ready_at.take().is_some() {
@@ -780,18 +788,23 @@ impl Engine {
             .get(&id)
             .filter(|r| !r.expired)
             .ok_or_else(|| EngineError::UnknownId(id.clone()))?;
-        if request.result.is_some()
-            || (request.fail_fast && !request.fail_fast_pending && request.client.is_none())
+        if request.client.is_none()
+            && (request.result.is_some() || (request.fail_fast && !request.fail_fast_pending))
         {
             return Ok(());
         }
+        let finished = request.result.is_some();
         let request_id = id.clone();
-        self.append(LedgerRecord::Detached {
-            ts: self.time.wall,
-            id,
-        })?;
+        if !finished {
+            self.append(LedgerRecord::Detached {
+                ts: self.time.wall,
+                id,
+            })?;
+        }
         let request = self.requests.get_mut(&request_id).unwrap();
-        request.detached = Some(self.time.wall);
+        if !finished {
+            request.detached = Some(self.time.wall);
+        }
         request.client = None;
         request.stdio = None;
         for job in self
@@ -884,7 +897,7 @@ impl Engine {
         let mut cancel = Vec::new();
         for (id, request) in &mut self.requests {
             if let Some(finished) = request.finished {
-                if elapsed(finished, now) >= retention {
+                if request.client.is_none() && elapsed(finished, now) >= retention {
                     request.expired = true;
                 }
             } else if request.deadline.is_some_and(|deadline| deadline <= now) {
@@ -1052,14 +1065,28 @@ impl Engine {
             ts: self.time.wall,
             result: result.clone(),
         })?;
-        self.emit(id, terminal(&result));
         let request = self.requests.get_mut(id).unwrap();
         request.result = Some(result);
         request.finished = Some(self.time.wall);
-        request.client = None;
         request.stdio = None;
         self.controls.gate_limits.remove(id);
+        if !self
+            .jobs
+            .values()
+            .any(|job| job.spec.request == *id && job.relay.is_some())
+        {
+            self.deliver_result(id);
+        }
         Ok(())
+    }
+
+    pub(crate) fn deliver_result(&mut self, id: &RequestId) {
+        let request = self.requests.get_mut(id).unwrap();
+        if let Some(result) = &request.result
+            && let Some(sender) = request.client.take()
+        {
+            let _ = sender.send(Message::Response(terminal(result)));
+        }
     }
 
     pub(crate) fn run_result(

@@ -1,9 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::{self, Write as _};
 use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use airspace_decl::{render, shell_quote};
 use airspace_gate::{InterruptKind, Program, ShardEnv, ShardKind, ShardOutcome, ShardSpec};
@@ -56,8 +57,8 @@ impl Job {
         self.instances = instances;
     }
 
-    pub(crate) fn has_instance(&self, name: &str) -> bool {
-        self.instances.iter().any(|instance| instance == name)
+    pub(crate) fn instances(&self) -> &[String] {
+        &self.instances
     }
 
     pub(crate) fn new(
@@ -821,9 +822,6 @@ impl Engine {
         id: &JobId,
         running: &mut Running,
     ) -> Result<ProcessState, EngineError> {
-        if let Some(relay) = &mut self.jobs.get_mut(id).unwrap().relay {
-            relay.pump()?;
-        }
         if let Some((usage, sample)) = self.observe_process(running)? {
             self.memory.observe(id, sample, self.time.ms);
             running.oom_kills = running.oom_kills.max(usage.events_oom_kill);
@@ -1053,9 +1051,9 @@ impl Engine {
 
         let mut job = self.jobs.remove(id).unwrap();
         if let Some(relay) = &mut job.relay {
-            relay.pump()?;
+            relay.finish();
         }
-        job.relay = None;
+        self.release_instances(&mut job)?;
         job.running = None;
         job.reservation = None;
         job.finished = Some(Finished {
@@ -1065,12 +1063,6 @@ impl Engine {
             duration,
             peak,
         });
-        let instances = std::mem::take(&mut job.instances);
-        for instance in instances {
-            if let Some(teardown) = self.pools.release(&instance, true, self.time.ms) {
-                self.start_teardown(teardown)?;
-            }
-        }
         let tmp = self.run_dir(&request_id).join(format!("{id}.tmp"));
         match fs::remove_dir_all(tmp) {
             Ok(()) => {}
@@ -1096,6 +1088,23 @@ impl Engine {
         }
         self.jobs.insert(id.clone(), job);
         self.dispatch_finish(id, &request_id, shard_outcome, reason)
+    }
+
+    fn release_instances(&mut self, job: &mut Job) -> Result<(), EngineError> {
+        let instances = std::mem::take(&mut job.instances);
+        if job.running.as_ref().is_some_and(|running| running.adopted) {
+            for record in self.pools.records() {
+                if record.teardown.is_none() && instances.contains(&record.instance) {
+                    self.destroy_instance(&record.instance, record.repo, record.resource)?;
+                }
+            }
+        }
+        for instance in instances {
+            if let Some(teardown) = self.pools.release(&instance, true, self.time.ms) {
+                self.start_teardown(teardown)?;
+            }
+        }
+        Ok(())
     }
 
     fn dispatch_finish(
@@ -1452,19 +1461,52 @@ impl Engine {
         })
     }
 
-    pub(crate) fn replay_stdio(
-        &self,
-        job: &JobId,
-        [_, stdout, _]: Stdio,
-    ) -> Result<(), EngineError> {
-        if let Some(path) = &self.jobs[job].log {
-            let mut input = File::open(path)?;
-            let mut output = File::from(stdout);
-            std::thread::spawn(move || {
-                let _ = io::copy(&mut input, &mut output);
-            });
+    pub(crate) fn poll_relays(&mut self) -> Result<bool, EngineError> {
+        let mut progress = false;
+        let mut drained = Vec::new();
+        for job in self.jobs.values_mut() {
+            if let Some(relay) = &mut job.relay {
+                progress |= relay.pump()?;
+                if relay.drained() {
+                    job.relay = None;
+                    if job.finished.is_some() {
+                        drained.push(job.spec.request.clone());
+                    }
+                }
+            }
         }
-        Ok(())
+        for request in drained {
+            self.deliver_result(&request);
+        }
+        Ok(progress)
+    }
+
+    pub(crate) fn service_relays(&mut self, remaining: Duration) -> Result<bool, EngineError> {
+        let mut fds = Vec::new();
+        for relay in self.jobs.values().filter_map(|job| job.relay.as_ref()) {
+            relay.poll_fds(&mut fds);
+        }
+        if fds.is_empty() {
+            std::thread::park_timeout(remaining);
+            return Ok(false);
+        }
+        // A thread unpark cannot interrupt poll, so bound how long shutdown can wait.
+        let timeout = remaining.min(Duration::from_millis(20));
+        let timeout = Timespec {
+            tv_sec: 0,
+            tv_nsec: timeout.subsec_nanos().into(),
+        };
+        match poll(&mut fds, Some(&timeout)) {
+            Ok(count) if count > 0 => {
+                if !self.poll_relays()? {
+                    // A terminal can report writable while flow control prevents a write.
+                    std::thread::park_timeout(remaining.min(Duration::from_millis(1)));
+                }
+            }
+            Ok(_) | Err(rustix::io::Errno::INTR) => {}
+            Err(error) => return Err(io::Error::from(error).into()),
+        }
+        Ok(true)
     }
 }
 
@@ -1487,21 +1529,25 @@ fn stop_detail(reason: StopReason) -> &'static str {
     }
 }
 
+const RELAY_CHUNK: usize = 4096;
+const RELAY_ROUNDS: usize = 64;
+
 pub(crate) struct Relay {
     input: Option<OwnedFd>,
     outputs: [Option<OwnedFd>; 2],
-    log: File,
+    log: Option<File>,
     replay: File,
     written: u64,
     client: Option<RelayClient>,
     pending_input: Vec<u8>,
+    finishing: bool,
 }
 
 struct RelayClient {
     descriptors: Stdio,
     replay_at: u64,
     replay_end: u64,
-    pending: [Vec<u8>; 2],
+    pending: [VecDeque<u8>; 2],
 }
 
 impl Relay {
@@ -1512,28 +1558,37 @@ impl Relay {
         for fd in [&input, &out, &err] {
             fcntl_setfl(fd, fcntl_getfl(fd)? | OFlags::NONBLOCK)?;
         }
-        let log = OpenOptions::new().append(true).open(path)?;
-        let history = File::open(path)?;
-        let written = log.metadata()?.len();
-        let mut relay = Self {
-            input: Some(input),
-            outputs: [Some(out), Some(err)],
-            log,
-            replay: history,
-            written,
-            client: None,
-            pending_input: Vec::new(),
-        };
-        relay.attach(client);
+        let mut relay = Self::replay(path, client)?;
+        relay.input = Some(input);
+        relay.outputs = [Some(out), Some(err)];
+        relay.log = Some(OpenOptions::new().append(true).open(path)?);
+        relay.finishing = false;
         Ok((relay, [stdin, stdout, stderr]))
     }
 
+    pub(crate) fn replay(path: &Path, client: Stdio) -> io::Result<Self> {
+        let history = File::open(path)?;
+        let mut relay = Self {
+            input: None,
+            outputs: [None, None],
+            log: None,
+            written: history.metadata()?.len(),
+            replay: history,
+            client: None,
+            pending_input: Vec::new(),
+            finishing: true,
+        };
+        relay.attach(client);
+        Ok(relay)
+    }
+
     pub(crate) fn attach(&mut self, descriptors: Stdio) {
+        self.pending_input.clear();
         self.client = Some(RelayClient {
             descriptors,
             replay_at: 0,
             replay_end: self.written,
-            pending: [Vec::new(), Vec::new()],
+            pending: [VecDeque::new(), VecDeque::new()],
         });
     }
 
@@ -1542,39 +1597,124 @@ impl Relay {
         self.pending_input.clear();
     }
 
-    fn pump(&mut self) -> io::Result<()> {
-        if let Some(client) = &mut self.client
-            && (pump_client_input(client, &mut self.input, &mut self.pending_input).is_err()
-                || pump_client_output(client, &mut self.replay).is_err())
-        {
-            self.detach();
+    fn finish(&mut self) {
+        self.finishing = true;
+        self.input = None;
+        self.pending_input.clear();
+    }
+
+    fn drained(&self) -> bool {
+        self.finishing
+            && self.outputs.iter().all(Option::is_none)
+            && self.client.as_ref().is_none_or(|client| {
+                client.replay_at == client.replay_end
+                    && client.pending.iter().all(VecDeque::is_empty)
+            })
+    }
+
+    fn pump(&mut self) -> io::Result<bool> {
+        let mut moved = false;
+        for _ in 0..RELAY_ROUNDS {
+            let mut progress = self.pump_job_output(0)?;
+            progress |= self.pump_job_output(1)?;
+            match self.pump_client() {
+                Ok(moved) => progress |= moved,
+                Err(_) => self.detach(),
+            }
+            if !progress {
+                break;
+            }
+            moved = true;
         }
-        for channel in 0..self.outputs.len() {
-            for _ in 0..64 {
-                let Some(fd) = &self.outputs[channel] else {
-                    break;
-                };
-                let mut bytes = [0; 4096];
-                let size = match rustix::io::read(fd, &mut bytes) {
-                    Ok(0) => {
-                        self.outputs[channel] = None;
-                        break;
-                    }
-                    Ok(size) => size,
-                    Err(rustix::io::Errno::AGAIN) => break,
-                    Err(error) => return Err(error.into()),
-                };
-                self.log.write_all(&bytes[..size])?;
-                self.written = self.written.saturating_add(size as u64);
-                if let Some(client) = &mut self.client {
-                    client.pending[channel].extend_from_slice(&bytes[..size]);
-                    if pump_client_output(client, &mut self.replay).is_err() {
-                        self.detach();
-                    }
+        Ok(moved)
+    }
+
+    fn pump_job_output(&mut self, channel: usize) -> io::Result<bool> {
+        let Some(fd) = &self.outputs[channel] else {
+            return Ok(false);
+        };
+        let mut bytes = [0; RELAY_CHUNK];
+        let size = match rustix::io::read(fd, &mut bytes) {
+            Ok(size) => size,
+            // A descendant may still hold the write end after the shim reports exit.
+            Err(rustix::io::Errno::AGAIN) if self.finishing => 0,
+            Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        if size == 0 {
+            self.outputs[channel] = None;
+        } else {
+            self.log.as_mut().unwrap().write_all(&bytes[..size])?;
+            self.written = self.written.saturating_add(size as u64);
+            if let Some(client) = &mut self.client {
+                client.pending[channel].extend(&bytes[..size]);
+            }
+        }
+        Ok(true)
+    }
+
+    fn pump_client(&mut self) -> io::Result<bool> {
+        let Some(client) = &mut self.client else {
+            return Ok(false);
+        };
+        let mut progress = pump_client_input(client, &mut self.input, &mut self.pending_input)?;
+        progress |= client.pump_output(0, &self.replay)?;
+        progress |= client.pump_output(1, &self.replay)?;
+        Ok(progress)
+    }
+
+    fn poll_fds<'a>(&'a self, fds: &mut Vec<PollFd<'a>>) {
+        for fd in self.outputs.iter().flatten() {
+            fds.push(PollFd::new(fd, PollFlags::IN));
+        }
+        if let Some(client) = &self.client {
+            if let Some(input) = &self.input {
+                fds.push(if self.pending_input.is_empty() {
+                    PollFd::new(&client.descriptors[0], PollFlags::IN)
+                } else {
+                    PollFd::new(input, PollFlags::OUT)
+                });
+            }
+            for channel in 0..self.outputs.len() {
+                if client.has_output(channel) {
+                    fds.push(PollFd::new(
+                        &client.descriptors[channel + 1],
+                        PollFlags::OUT,
+                    ));
                 }
             }
         }
-        Ok(())
+    }
+}
+
+impl RelayClient {
+    fn has_output(&self, channel: usize) -> bool {
+        (channel == 0 && self.replay_at < self.replay_end) || !self.pending[channel].is_empty()
+    }
+
+    fn pump_output(&mut self, channel: usize, replay: &File) -> io::Result<bool> {
+        let fd = &self.descriptors[channel + 1];
+        if !self.has_output(channel) || !ready(fd, PollFlags::OUT)? {
+            return Ok(false);
+        }
+        if channel == 0 && self.replay_at < self.replay_end {
+            let mut bytes = [0; RELAY_CHUNK];
+            let max = (self.replay_end - self.replay_at).min(RELAY_CHUNK as u64);
+            let read =
+                replay.read_at(&mut bytes[..usize::try_from(max).unwrap()], self.replay_at)?;
+            if read == 0 {
+                self.replay_at = self.replay_end;
+                return Ok(true);
+            }
+            let written = write_client(fd, &bytes[..read])?;
+            self.replay_at += written as u64;
+            return Ok(written > 0);
+        }
+        let pending = &mut self.pending[channel];
+        let (bytes, _) = pending.as_slices();
+        let written = write_client(fd, &bytes[..bytes.len().min(RELAY_CHUNK)])?;
+        pending.drain(..written);
+        Ok(written > 0)
     }
 }
 
@@ -1584,28 +1724,36 @@ fn ready(fd: impl AsFd, want: PollFlags) -> io::Result<bool> {
         tv_sec: 0,
         tv_nsec: 0,
     };
-    poll(&mut fds, Some(&timeout))?;
-    Ok(fds[0]
-        .revents()
-        .intersects(want | PollFlags::HUP | PollFlags::ERR))
+    match poll(&mut fds, Some(&timeout)) {
+        Ok(_) => Ok(fds[0]
+            .revents()
+            .intersects(want | PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL)),
+        Err(rustix::io::Errno::INTR) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn pump_client_input(
     client: &RelayClient,
     input: &mut Option<OwnedFd>,
     pending: &mut Vec<u8>,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let Some(writer) = input.as_ref() else {
-        return Ok(());
+        return Ok(false);
     };
-    if pending.is_empty() && ready(&client.descriptors[0], PollFlags::IN)? {
-        let mut bytes = [0; 4096];
-        match rustix::io::read(&client.descriptors[0], &mut bytes) {
+    let mut progress = false;
+    let fd = &client.descriptors[0];
+    if pending.is_empty() && ready(fd, PollFlags::IN)? {
+        let mut bytes = [0; RELAY_CHUNK];
+        match with_nonblocking(fd, || rustix::io::read(fd, &mut bytes)) {
             Ok(0) => {
                 *input = None;
-                return Ok(());
+                return Ok(true);
             }
-            Ok(n) => pending.extend_from_slice(&bytes[..n]),
+            Ok(n) => {
+                pending.extend_from_slice(&bytes[..n]);
+                progress = true;
+            }
             Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => {}
             Err(error) => return Err(error.into()),
         }
@@ -1614,36 +1762,39 @@ fn pump_client_input(
         match rustix::io::write(writer, pending) {
             Ok(n) => {
                 pending.drain(..n);
+                progress |= n > 0;
             }
             Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => {}
             Err(rustix::io::Errno::PIPE) => {
                 *input = None;
                 pending.clear();
+                progress = true;
             }
             Err(error) => return Err(error.into()),
         }
     }
-    Ok(())
+    Ok(progress)
 }
 
-fn pump_client_output(client: &mut RelayClient, replay: &mut File) -> io::Result<()> {
-    if client.replay_at < client.replay_end {
-        let mut bytes = [0; 4096];
-        let max = usize::try_from((client.replay_end - client.replay_at).min(4096)).unwrap();
-        replay.seek(SeekFrom::Start(client.replay_at))?;
-        let read = replay.read(&mut bytes[..max])?;
-        if read == 0 {
-            client.replay_at = client.replay_end;
-        } else if ready(&client.descriptors[1], PollFlags::OUT)? {
-            client.replay_at += rustix::io::write(&client.descriptors[1], &bytes[..read])? as u64;
-        }
-        return Ok(());
+fn write_client(fd: &OwnedFd, bytes: &[u8]) -> io::Result<usize> {
+    match with_nonblocking(fd, || rustix::io::write(fd, bytes)) {
+        Ok(written) => Ok(written),
+        Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => Ok(0),
+        Err(error) => Err(error.into()),
     }
-    for (descriptor, bytes) in client.descriptors[1..].iter().zip(&mut client.pending) {
-        if !bytes.is_empty() && ready(descriptor, PollFlags::OUT)? {
-            let n = rustix::io::write(descriptor, &bytes[..bytes.len().min(4096)])?;
-            bytes.drain(..n);
-        }
+}
+
+fn with_nonblocking(
+    fd: &OwnedFd,
+    operation: impl FnOnce() -> rustix::io::Result<usize>,
+) -> rustix::io::Result<usize> {
+    let flags = fcntl_getfl(fd)?;
+    if flags.contains(OFlags::NONBLOCK) {
+        return operation();
     }
-    Ok(())
+    // Passed descriptors share their file status flags with the caller.
+    fcntl_setfl(fd, flags | OFlags::NONBLOCK)?;
+    let result = operation();
+    fcntl_setfl(fd, flags)?;
+    result
 }

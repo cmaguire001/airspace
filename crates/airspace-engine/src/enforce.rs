@@ -35,7 +35,11 @@ impl Engine {
             job.running
                 .as_ref()
                 .is_some_and(|running| running.leaf.is_none())
-        }) || self.hooks.iter().any(|hook| hook.running.leaf.is_none());
+        }) || self.hooks.iter().any(|hook| hook.running.leaf.is_none())
+            || self
+                .recovered_setups
+                .values()
+                .any(|running| running.leaf.is_none());
         if self.time.ms < self.enforcement.next_check
             && (advisory_jobs || self.enforcement.doc.reason != ADVISORY_JOBS)
         {

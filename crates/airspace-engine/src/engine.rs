@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use airspace_host::Pressure;
 use airspace_memory::{Decision, MemVerdict, MemoryModel, Victim};
@@ -162,6 +162,7 @@ impl Engine {
         (self.snapshot, self.pressure) = self.sampler.sample(&self.deps, self.time)?;
         self.expire_controls()?;
         self.poll_jobs()?;
+        self.poll_relays()?;
         self.poll_hooks()?;
         self.collect_retired_leaves()?;
         self.dispose_orphans()?;
@@ -190,7 +191,13 @@ impl Engine {
             } else {
                 self.deps.config.memory.sample_interval
             };
-            std::thread::park_timeout(interval);
+            let sampled = Instant::now();
+            while !stop.load(Ordering::Acquire) {
+                let remaining = interval.saturating_sub(sampled.elapsed());
+                if remaining.is_zero() || !self.service_relays(remaining)? {
+                    break;
+                }
+            }
         }
         Ok(())
     }

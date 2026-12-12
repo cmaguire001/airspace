@@ -205,6 +205,16 @@ impl Engine {
         &mut self,
         instances: BTreeMap<String, (PathBuf, String)>,
     ) -> Result<(), EngineError> {
+        let holders: BTreeMap<_, _> = self
+            .jobs
+            .values()
+            .filter(|job| job.running.is_some())
+            .flat_map(|job| {
+                job.instances()
+                    .iter()
+                    .map(|name| (name.clone(), job.spec.id.clone()))
+            })
+            .collect();
         for (name, (repo, resource)) in instances {
             let record = match self.inspect_instance(&name) {
                 Ok(record) => record,
@@ -218,8 +228,12 @@ impl Engine {
                 }
                 Err(error) => return Err(error),
             };
-            self.restore_setup(&name)?;
-            self.orphans.insert(name, record);
+            if let Some(job) = holders.get(&name) {
+                self.pools.adopt_busy(&record, job.clone());
+            } else {
+                self.restore_setup(&name)?;
+                self.orphans.insert(name, record);
+            }
         }
         Ok(())
     }
@@ -607,12 +621,7 @@ impl Engine {
     pub(crate) fn dispose_orphans(&mut self) -> Result<(), EngineError> {
         let mut pending = Vec::new();
         self.orphans.retain(|name, record| {
-            if self.recovered_setups.contains_key(name)
-                || self
-                    .jobs
-                    .values()
-                    .any(|job| job.running.is_some() && job.has_instance(name))
-            {
+            if self.recovered_setups.contains_key(name) {
                 return true;
             }
             pending.push(record.clone());
