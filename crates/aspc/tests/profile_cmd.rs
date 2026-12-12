@@ -1,0 +1,208 @@
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+use jiff::{SignedDuration, Timestamp};
+use serde_json::Value;
+
+const MACHINE: &str = "[enforcement]\nconflicts = []\n\
+[profiles.gaming]\nkeep_cpus = \"0-1\"\nmax_threads = 2\nnew_work = \"hold-heavy\"\n";
+
+struct Env {
+    dir: tempfile::TempDir,
+}
+
+impl Env {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("machine.toml"), MACHINE).unwrap();
+        Self { dir }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn aspc(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_aspc"))
+            .args(args)
+            .current_dir(self.dir.path())
+            .env("AIRSPACE_SOCKET", self.path("missing.sock"))
+            .env("AIRSPACE_STATE_DIR", self.path("state"))
+            .env("AIRSPACE_CONFIG", self.path("machine.toml"))
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap()
+    }
+
+    fn json(&self, args: &[&str]) -> Value {
+        let output = self.aspc(args);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn error_codes(output: &Output) -> Vec<String> {
+    stderr(output)
+        .lines()
+        .filter_map(|line| line.strip_prefix("ERROR_CODE="))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn timestamp(value: &Value) -> Timestamp {
+    value.as_str().unwrap().parse().unwrap()
+}
+
+#[test]
+fn list_shows_desk_and_the_defined_profile() {
+    let env = Env::new();
+    let output = env.aspc(&["profile", "list"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let lines: Vec<String> = stdout(&output).lines().map(str::to_owned).collect();
+    assert_eq!(lines, ["▶ desk · default · active", "· gaming"]);
+
+    let doc = env.json(&["--json", "profile"]);
+    assert_eq!(doc["type"], "profiles");
+    assert_eq!(doc["default"], "desk");
+    assert_eq!(doc["active"]["name"], "desk");
+    assert_eq!(doc["active"]["source"], "default");
+    let names: Vec<_> = doc["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|profile| profile["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["desk", "gaming"]);
+    let gaming = &doc["profiles"][1];
+    assert_eq!(gaming["builtin"], false);
+    assert_eq!(gaming["keep_cpus"], "0-1");
+    assert_eq!(gaming["max_threads"], 2);
+    assert_eq!(gaming["new_work"], "hold-heavy");
+}
+
+#[test]
+fn show_prints_one_profile_and_defaults_to_the_active_one() {
+    let env = Env::new();
+    let gaming = env.json(&["--json", "profile", "show", "gaming"]);
+    assert_eq!(gaming["name"], "gaming");
+    assert_eq!(gaming["max_threads"], 2);
+    let active = env.json(&["--json", "profile", "show"]);
+    assert_eq!(active["name"], "desk");
+    let text = stdout(&env.aspc(&["profile", "show", "gaming"]));
+    assert!(text.starts_with("gaming\n"), "{text}");
+    assert!(text.contains("max threads  2"), "{text}");
+    assert!(text.contains("new work     hold-heavy"), "{text}");
+}
+
+#[test]
+fn use_for_one_hour_makes_status_report_gaming_until_an_hour_ahead() {
+    let env = Env::new();
+    let before = Timestamp::now();
+    let output = env.aspc(&["profile", "use", "gaming", "--for", "1h"]);
+    let after = Timestamp::now();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        stderr(&output)
+            .lines()
+            .filter(|line| line.contains("no daemon"))
+            .count(),
+        1,
+        "{}",
+        stderr(&output)
+    );
+    let status = env.json(&["--json", "status"]);
+    assert_eq!(status["type"], "status");
+    assert_eq!(status["mode"], "gaming");
+    assert_eq!(status["profile"]["name"], "gaming");
+    assert_eq!(status["profile"]["source"], "set");
+    let until = timestamp(&status["profile"]["until"]);
+    let hour = SignedDuration::from_hours(1);
+    assert!(until >= before + hour && until <= after + hour, "{until}");
+
+    let listed = env.json(&["--json", "profile", "list"]);
+    assert_eq!(listed["active"]["name"], "gaming");
+    assert_eq!(timestamp(&listed["active"]["until"]), until);
+}
+
+#[test]
+fn use_until_an_rfc3339_time_ends_at_that_instant() {
+    let env = Env::new();
+    let end = (Timestamp::now() + SignedDuration::from_hours(2))
+        .round(jiff::Unit::Second)
+        .unwrap();
+    let output = env.aspc(&["profile", "use", "gaming", "--until", &end.to_string()]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let status = env.json(&["--json", "status"]);
+    assert_eq!(status["profile"]["name"], "gaming");
+    assert_eq!(timestamp(&status["profile"]["until"]), end);
+}
+
+#[test]
+fn use_without_a_time_has_no_end() {
+    let env = Env::new();
+    assert_eq!(
+        env.aspc(&["profile", "use", "gaming"]).status.code(),
+        Some(0)
+    );
+    let status = env.json(&["--json", "status"]);
+    assert_eq!(status["profile"]["name"], "gaming");
+    assert_eq!(status["profile"]["until"], Value::Null);
+}
+
+#[test]
+fn undefined_profile_exits_64_with_unknown_profile() {
+    let env = Env::new();
+    for args in [
+        &["profile", "use", "racing"][..],
+        &["profile", "use", "racing", "--for", "1h"][..],
+        &["profile", "show", "racing"][..],
+    ] {
+        let output = env.aspc(args);
+        assert_eq!(
+            output.status.code(),
+            Some(64),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert_eq!(error_codes(&output), ["unknown_profile"], "{args:?}");
+    }
+    let status = env.json(&["--json", "status"]);
+    assert_eq!(status["profile"]["name"], "desk");
+}
+
+#[test]
+fn bad_times_are_usage_errors() {
+    let env = Env::new();
+    for args in [
+        &["profile", "use", "gaming", "--for", "soon"][..],
+        &["profile", "use", "gaming", "--until", "tomorrow"][..],
+        &[
+            "profile",
+            "use",
+            "gaming",
+            "--until",
+            "2000-01-01T00:00:00Z",
+        ][..],
+        &[
+            "profile", "use", "gaming", "--for", "1h", "--until", "23:00",
+        ][..],
+    ] {
+        let output = env.aspc(args);
+        assert_eq!(
+            output.status.code(),
+            Some(64),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert_eq!(error_codes(&output), ["usage"], "{args:?}");
+    }
+}

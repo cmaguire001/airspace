@@ -1,0 +1,691 @@
+use std::fmt::Write as _;
+use std::path::Path;
+use std::process::Command;
+
+use airspace_decl::{SerialFile, load_repo};
+use airspace_gate::{GateOptions, GatePlan, GateSource, ShardKind};
+use airspace_proto::{
+    DoctorCheck, DoctorDoc, EnforcementState, ExitCode, JobKind, PROTOCOL, QueueEntry, Request,
+    Response, StatusDoc, WaitRecord,
+};
+use airspace_term::{Level, Role, paint};
+use serde::Serialize;
+
+use crate::client::{self, CLIENT_VERSION, Connect};
+use crate::{Ctx, Done, Failure, decl_failure, local};
+
+#[allow(clippy::cast_precision_loss)]
+fn gib(bytes: u64) -> String {
+    format!("{:.1}G", bytes as f64 / f64::from(1u32 << 30))
+}
+
+fn unexpected(verb: &str) -> Failure {
+    Failure::new(ExitCode::Internal, format!("unexpected reply to {verb}"))
+}
+
+pub fn status(ctx: &Ctx) -> Done {
+    let (response, daemon) = ctx.request_from(Request::Status {})?;
+    let Response::Status(doc) = response else {
+        return Err(unexpected("status"));
+    };
+    if ctx.json {
+        println!("{}", status_json(&doc)?);
+        return Ok(ExitCode::Success);
+    }
+    let repo = ctx.repo(None).ok();
+    let serial = repo
+        .as_deref()
+        .filter(|repo| {
+            repo.join(airspace_decl::REPO_FILE).exists()
+                || repo.join(airspace_decl::SERIAL_FILE).exists()
+        })
+        .and_then(|repo| {
+            SerialFile::load(repo)
+                .ok()
+                .map(|file| (repo.to_path_buf(), file))
+        });
+    print!(
+        "{}",
+        render_status(&doc, daemon.as_deref(), serial.as_ref(), ctx.out_level)
+    );
+    Ok(ExitCode::Success)
+}
+
+pub fn status_json(doc: &StatusDoc) -> Result<String, Failure> {
+    serde_json::to_string(&Response::Status(Box::new(doc.clone())))
+        .map_err(|error| Failure::new(ExitCode::Internal, error.to_string()))
+}
+
+fn location(repo: Option<&String>, gate: Option<&String>, step: Option<&String>) -> String {
+    [
+        repo.map(|repo| {
+            Path::new(repo)
+                .file_name()
+                .map_or_else(|| repo.clone(), |name| name.to_string_lossy().into_owned())
+        }),
+        gate.cloned(),
+        step.cloned(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" ")
+}
+
+pub fn render_status(
+    doc: &StatusDoc,
+    daemon: Option<&str>,
+    serial: Option<&(std::path::PathBuf, SerialFile)>,
+    level: Level,
+) -> String {
+    let label = |text: &str| paint(text, Role::Label, level);
+    let enforcement = match doc.enforcement.state {
+        EnforcementState::Advisory => "advisory",
+        EnforcementState::Cgroup => "cgroup",
+    };
+    let mut text = format!(
+        "airspace · {} · {} threads · {} · {}",
+        doc.host.name,
+        doc.host.threads,
+        gib(doc.host.mem_total),
+        doc.profile.name
+    );
+    if let Some(until) = &doc.profile.until {
+        let _ = write!(text, " until {until}");
+    }
+    let _ = write!(text, " · {enforcement}");
+    if !doc.enforcement.reason.is_empty() {
+        let _ = write!(text, " ({})", doc.enforcement.reason);
+    }
+    text.push('\n');
+    let _ = writeln!(
+        text,
+        "{}  {:.1}/{} busy · {} idle · {} kept",
+        label("cpu "),
+        doc.host.busy_threads,
+        doc.host.threads,
+        doc.free_threads,
+        doc.kept_threads
+    );
+    let _ = writeln!(
+        text,
+        "{}  {} used · {} available · {} margin · memory model {} · pressure {}",
+        label("mem "),
+        gib(doc.host.mem_used),
+        gib(doc.host.mem_available),
+        gib(doc.margin_bytes),
+        format!("{:?}", doc.memory_model).to_lowercase(),
+        format!("{:?}", doc.pressure).to_lowercase(),
+    );
+    if let Some(starts) = &doc.holds.starts {
+        let until = starts.until.as_deref().unwrap_or("released");
+        let _ = writeln!(
+            text,
+            "{}  starts held until {until}",
+            paint("hold", Role::Waiting, level)
+        );
+    }
+    for hold in &doc.holds.threads {
+        let _ = writeln!(
+            text,
+            "{}  {} threads for {} until {}",
+            paint("hold", Role::Waiting, level),
+            hold.threads,
+            hold.purpose,
+            hold.until
+        );
+    }
+    render_running(&mut text, doc, level);
+    let _ = writeln!(text, "{} {}", label("queued"), doc.queued.len());
+    for entry in &doc.queued {
+        text.push_str(&queue_line(entry, level));
+    }
+    for conflict in doc.conflicts.iter().filter(|conflict| conflict.active) {
+        let _ = writeln!(text, "{}  {} answers", label("conflict"), conflict.name);
+    }
+    if let Some((repo, file)) = serial {
+        render_serial_lane(&mut text, repo, file, level);
+    }
+    let _ = match daemon {
+        Some(version) => writeln!(
+            text,
+            "{}  client {CLIENT_VERSION} · daemon {version} · protocol {PROTOCOL}",
+            label("versions")
+        ),
+        None => writeln!(
+            text,
+            "{}  client {CLIENT_VERSION} · no daemon, in-process engine {} · protocol {PROTOCOL}",
+            label("versions"),
+            doc.server_version
+        ),
+    };
+    text
+}
+
+fn render_running(text: &mut String, doc: &StatusDoc, level: Level) {
+    let _ = writeln!(
+        text,
+        "{} {}",
+        paint("running", Role::Label, level),
+        doc.running.len()
+    );
+    for entry in &doc.running {
+        let what = match entry.kind {
+            JobKind::Run if entry.argv.is_empty() => {
+                entry.label.clone().unwrap_or_else(|| entry.job.clone())
+            }
+            JobKind::Run => entry.argv.join(" "),
+            JobKind::Shard => {
+                let mut shard = location(
+                    entry.repo.as_ref(),
+                    entry.gate.as_ref(),
+                    entry.step.as_ref(),
+                );
+                if let (Some(shard_index), Some(of)) = (entry.shard, entry.of) {
+                    let _ = write!(shard, " {shard_index}/{of}");
+                }
+                shard
+            }
+        };
+        let _ = writeln!(
+            text,
+            "  {} {} {what} · {} threads · {}",
+            paint(Role::Running.glyph(), Role::Running, level),
+            entry.id,
+            entry.threads,
+            gib(entry.mem_current)
+        );
+    }
+}
+
+fn render_serial_lane(text: &mut String, repo: &Path, file: &SerialFile, level: Level) {
+    let label = |text: &str| paint(text, Role::Label, level);
+    let _ = writeln!(
+        text,
+        "{} {} · {} entries",
+        label("serial lane"),
+        repo.display(),
+        file.entries().len()
+    );
+    for entry in file.entries() {
+        let _ = writeln!(
+            text,
+            "  {} {} {}  {}",
+            paint("■", Role::Waiting, level),
+            entry.step,
+            entry.unit,
+            label(&format!("since {}", entry.since))
+        );
+    }
+}
+
+fn queue_line(entry: &QueueEntry, level: Level) -> String {
+    let mut what = location(
+        entry.repo.as_ref(),
+        entry.gate.as_ref(),
+        entry.step.as_ref(),
+    );
+    if let Some(shard) = entry.shard {
+        let _ = write!(what, " shard {shard}");
+    }
+    let detail = if entry.detail.is_empty() {
+        String::new()
+    } else {
+        format!(": {}", entry.detail)
+    };
+    format!(
+        "  {} {} {} {what} · since {} · wait {}{detail}\n",
+        paint(Role::Waiting.glyph(), Role::Waiting, level),
+        entry.position,
+        entry.id,
+        entry.since,
+        paint(&entry.reason, Role::Waiting, level),
+    )
+}
+
+pub fn queue(ctx: &Ctx) -> Done {
+    let response = ctx.request(Request::Queue {})?;
+    let Response::Queue { entries } = &response else {
+        return Err(unexpected("queue"));
+    };
+    if ctx.json {
+        ctx.print_json(&response)?;
+    } else {
+        println!("{} queued", entries.len());
+        for entry in entries {
+            print!("{}", queue_line(entry, ctx.out_level));
+        }
+    }
+    Ok(ExitCode::Success)
+}
+
+pub fn why(ctx: &Ctx, id: String) -> Done {
+    let response = ctx.request(Request::Why { id })?;
+    let Response::Why { waits, .. } = &response else {
+        return Err(unexpected("why"));
+    };
+    if ctx.json {
+        ctx.print_json(&response)?;
+    } else {
+        print!("{}", render_waits(waits, ctx.out_level));
+    }
+    Ok(ExitCode::Success)
+}
+
+fn render_waits(waits: &[WaitRecord], level: Level) -> String {
+    let mut text = format!("{} wait records\n", waits.len());
+    for wait in waits {
+        let event = format!("{:?}", wait.event).to_lowercase();
+        let mut line = format!(
+            "{} {event} {} {} · position {}/{} · {:.1} busy · {} available",
+            wait.ts,
+            wait.job,
+            paint(&wait.reason, Role::Waiting, level),
+            wait.position,
+            wait.queue_depth,
+            wait.busy_threads,
+            gib(wait.mem_available),
+        );
+        if !wait.detail.is_empty() {
+            let _ = write!(line, " · {}", wait.detail);
+        }
+        if let Some(waited) = wait.waited_ms {
+            let _ = write!(line, " · waited {waited}ms");
+        }
+        text.push_str(&line);
+        text.push('\n');
+    }
+    text
+}
+
+#[derive(Serialize)]
+struct CheckDoc {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    repo: String,
+    serial_entries: usize,
+    gates: Vec<CheckGate>,
+}
+
+#[derive(Serialize)]
+struct CheckGate {
+    gate: String,
+    steps: Vec<CheckStep>,
+}
+
+#[derive(Serialize)]
+struct CheckStep {
+    step: String,
+    needs: Vec<String>,
+    shards: Vec<CheckShard>,
+}
+
+#[derive(Serialize)]
+struct CheckShard {
+    shard: u32,
+    of: u32,
+    serial: bool,
+    threads: String,
+    units: Vec<String>,
+}
+
+pub fn check(ctx: &Ctx, repo: Option<&Path>) -> Done {
+    let repo = ctx.repo(repo)?;
+    let decl = load_repo(&repo)
+        .map_err(|error| decl_failure(&error))?
+        .ok_or_else(|| {
+            Failure::usage(format!(
+                "{} has no {}",
+                repo.display(),
+                airspace_decl::REPO_FILE
+            ))
+        })?;
+    let serial = SerialFile::load(&repo).map_err(|error| decl_failure(&error))?;
+    let facts = local::host_facts()?;
+    let config = local::load_config(&ctx.paths, &facts)?;
+    let estimates = airspace_store::Estimates::load(&ctx.paths.state_dir).ok();
+    let repo_key = repo.to_string_lossy().into_owned();
+    let durations = |step: &str, unit: &str| {
+        estimates
+            .as_ref()
+            .and_then(|estimates| estimates.unit_duration(&repo_key, step, unit))
+            .map(std::time::Duration::from_millis)
+    };
+    let source = GateSource {
+        repo_root: &repo,
+        decl: Some(&decl),
+        fallback_argv: None,
+        go: &airspace_decl::GoList,
+    };
+    let mut gates = Vec::new();
+    for name in decl.gates.keys() {
+        let plan = GatePlan::build(
+            &source,
+            &serial,
+            name,
+            &GateOptions::default(),
+            &durations,
+            &config.gate,
+            facts.threads,
+        )
+        .map_err(|error| Failure::new(ExitCode::DeclInvalid, error.to_string()))?;
+        gates.push(CheckGate {
+            gate: name.clone(),
+            steps: plan
+                .steps
+                .iter()
+                .map(|step| CheckStep {
+                    step: step.id.clone(),
+                    needs: step.needs.clone(),
+                    shards: step
+                        .shards
+                        .iter()
+                        .map(|shard| CheckShard {
+                            shard: shard.shard,
+                            of: shard.of,
+                            serial: shard.kind == ShardKind::Serial,
+                            threads: if shard.threads.min == shard.threads.max {
+                                shard.threads.min.to_string()
+                            } else {
+                                format!("{}..{}", shard.threads.min, shard.threads.max)
+                            },
+                            units: shard.units.clone(),
+                        })
+                        .collect(),
+                })
+                .collect(),
+        });
+    }
+    let doc = CheckDoc {
+        kind: "check",
+        repo: repo_key,
+        serial_entries: serial.entries().len(),
+        gates,
+    };
+    if ctx.json {
+        ctx.print_json(&doc)?;
+    } else {
+        print!("{}", render_check(&doc, ctx.out_level));
+    }
+    Ok(ExitCode::Success)
+}
+
+fn render_check(doc: &CheckDoc, level: Level) -> String {
+    let mut text = format!(
+        "{} {} · {} gates · {} serial entries\n",
+        paint(Role::Passed.glyph(), Role::Passed, level),
+        doc.repo,
+        doc.gates.len(),
+        doc.serial_entries
+    );
+    for gate in &doc.gates {
+        let order: Vec<&str> = gate.steps.iter().map(|step| step.step.as_str()).collect();
+        let _ = writeln!(text, "gate {}: {}", gate.gate, order.join(" → "));
+        for step in &gate.steps {
+            let needs = if step.needs.is_empty() {
+                String::new()
+            } else {
+                format!(" · needs {}", step.needs.join(", "))
+            };
+            let _ = writeln!(
+                text,
+                "  step {} · {} shards{needs}",
+                step.step,
+                step.shards.len()
+            );
+            for shard in &step.shards {
+                let serial = if shard.serial { " serial" } else { "" };
+                let _ = write!(
+                    text,
+                    "    {}/{}{serial} · {} threads · {} units",
+                    shard.shard,
+                    shard.of,
+                    shard.threads,
+                    shard.units.len()
+                );
+                if !shard.units.is_empty() {
+                    let _ = write!(
+                        text,
+                        " {}",
+                        paint(&shard.units.join(" "), Role::Label, level)
+                    );
+                }
+                text.push('\n');
+            }
+        }
+    }
+    text
+}
+
+pub fn doctor(ctx: &Ctx) -> Done {
+    let check = |name: &str, ok: bool, detail: String| DoctorCheck {
+        name: name.into(),
+        ok,
+        detail,
+    };
+    let mut checks = Vec::new();
+    let (facts, daemon) = match ctx.connect()? {
+        Connect::Ready(mut conn) => {
+            let version = conn.server_version.clone();
+            let response = client::check(client::round_trip(&mut conn, Request::Doctor {})?)?;
+            let Response::Doctor(doc) = response else {
+                return Err(unexpected("doctor"));
+            };
+            (Ok(doc), Some(version))
+        }
+        Connect::Unreachable => {
+            let facts =
+                local::open_engine(&ctx.paths).and_then(|mut engine| {
+                    match local::control(&mut engine, Request::Doctor {})? {
+                        Response::Doctor(doc) => Ok(doc),
+                        _ => Err(unexpected("doctor")),
+                    }
+                });
+            (facts, None)
+        }
+    };
+    checks.push(check(
+        "socket",
+        daemon.is_some(),
+        ctx.socket.display().to_string(),
+    ));
+    checks.push(check(
+        "versions",
+        true,
+        match &daemon {
+            Some(version) => {
+                format!("client {CLIENT_VERSION} · daemon {version} · protocol {PROTOCOL}")
+            }
+            None => format!("client {CLIENT_VERSION} · protocol {PROTOCOL} · no daemon"),
+        },
+    ));
+    match facts {
+        Ok(doc) => checks.extend(
+            doc.checks
+                .into_iter()
+                .filter(|item| item.name != "versions"),
+        ),
+        Err(failure) => checks.push(check("state-dir", false, failure.message)),
+    }
+    checks.push(check("systemd-oomd", true, oomd_state()));
+    if let Some(repo) = ctx
+        .cwd
+        .ancestors()
+        .find(|dir| dir.join(airspace_decl::REPO_FILE).is_file())
+    {
+        let valid = load_repo(repo).and_then(|_| SerialFile::load(repo));
+        checks.push(match valid {
+            Ok(_) => check("repo-declaration", true, repo.display().to_string()),
+            Err(error) => check("repo-declaration", false, error.to_string()),
+        });
+    }
+    let failed = checks.iter().any(|item| !item.ok);
+    if ctx.json {
+        ctx.print_json(&Response::Doctor(DoctorDoc { checks }))?;
+    } else {
+        for item in &checks {
+            let mark = if item.ok {
+                paint(Role::Passed.glyph(), Role::Passed, ctx.out_level)
+            } else {
+                paint(Role::Failed.glyph(), Role::Failed, ctx.out_level)
+            };
+            println!(
+                "{mark} {} {}",
+                item.name,
+                paint(&item.detail, Role::Label, ctx.out_level)
+            );
+        }
+    }
+    Ok(if failed {
+        ExitCode::DoctorFailed
+    } else {
+        ExitCode::Success
+    })
+}
+
+fn oomd_state() -> String {
+    Command::new("systemctl")
+        .args(["is-active", "systemd-oomd"])
+        .output()
+        .ok()
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map_or_else(
+            || "state unknown; informational".into(),
+            |state| format!("{}; informational", state.trim()),
+        )
+}
+
+#[derive(Serialize)]
+struct VersionDoc {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    client_version: &'static str,
+    proto: u32,
+    server_version: Option<String>,
+    server_pid: Option<u32>,
+}
+
+pub fn version(ctx: &Ctx) -> Done {
+    let daemon = match client::connect(&ctx.socket)? {
+        Connect::Ready(conn) => Some((conn.server_version, conn.pid)),
+        Connect::Unreachable => None,
+    };
+    if ctx.json {
+        ctx.print_json(&VersionDoc {
+            kind: "version",
+            client_version: CLIENT_VERSION,
+            proto: PROTOCOL,
+            server_version: daemon.as_ref().map(|(version, _)| version.clone()),
+            server_pid: daemon.as_ref().map(|(_, pid)| *pid),
+        })?;
+    } else {
+        println!("aspc {CLIENT_VERSION} · protocol {PROTOCOL}");
+        match daemon {
+            Some((version, pid)) => println!("daemon {version} · pid {pid}"),
+            None => println!("daemon unreachable at {}", ctx.socket.display()),
+        }
+    }
+    Ok(ExitCode::Success)
+}
+
+#[cfg(test)]
+mod tests {
+    use airspace_proto::{
+        Enforcement, HoldsStatus, HostStatus, MemoryMode, PressureState, ProfileSource,
+        ProfileStatus, RunningEntry,
+    };
+
+    use super::*;
+
+    fn running(id: &str, argv: &[&str]) -> RunningEntry {
+        RunningEntry {
+            id: id.into(),
+            job: format!("j-{id}"),
+            kind: JobKind::Run,
+            repo: None,
+            gate: None,
+            step: None,
+            shard: None,
+            of: None,
+            threads: 2,
+            started_at: "2026-12-11T10:00:00Z".into(),
+            mem_current: 0,
+            label: None,
+            argv: argv.iter().map(|arg| (*arg).to_owned()).collect(),
+        }
+    }
+
+    fn doc() -> StatusDoc {
+        StatusDoc {
+            server_version: "0.1.0".into(),
+            proto: 1,
+            mode: "desk".into(),
+            enforcement: Enforcement {
+                state: EnforcementState::Advisory,
+                reason: "in-process engine".into(),
+            },
+            memory_model: MemoryMode::Shadow,
+            pressure: PressureState::Open,
+            host: HostStatus {
+                name: "box".into(),
+                threads: 8,
+                busy_threads: 1.5,
+                mem_total: 16 << 30,
+                mem_available: 8 << 30,
+                mem_used: 8 << 30,
+                psi_mem_some_avg10: None,
+                psi_mem_full_avg10: None,
+            },
+            running: vec![running("r-1", &["cargo", "test"]), running("r-2", &[])],
+            queued: Vec::new(),
+            conflicts: Vec::new(),
+            sampled_at: "2026-12-11T10:00:01Z".into(),
+            free_threads: 4,
+            kept_threads: 0,
+            margin_bytes: 2 << 30,
+            profile: ProfileStatus {
+                name: "desk".into(),
+                source: ProfileSource::Default,
+                until: None,
+            },
+            holds: HoldsStatus {
+                starts: None,
+                threads: Vec::new(),
+            },
+            gates: Vec::new(),
+            serial: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn status_json_keeps_each_running_argv_exactly() {
+        let text = status_json(&doc()).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["type"], "status");
+        let running = value["running"].as_array().unwrap();
+        assert_eq!(running.len(), 2);
+        assert_eq!(running[0]["argv"], serde_json::json!(["cargo", "test"]));
+        assert_eq!(running[1]["argv"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn status_json_is_one_line() {
+        let text = status_json(&doc()).unwrap();
+        assert!(!text.contains('\n'), "{text}");
+    }
+
+    #[test]
+    fn human_status_names_profile_counts_and_commands() {
+        let text = render_status(&doc(), Some("0.1.0"), None, Level::None);
+        insta::assert_snapshot!(text, @r"
+        airspace · box · 8 threads · 16.0G · desk · advisory (in-process engine)
+        cpu   1.5/8 busy · 4 idle · 0 kept
+        mem   8.0G used · 8.0G available · 2.0G margin · memory model shadow · pressure open
+        running 2
+          ▶ r-1 cargo test · 2 threads · 0.0G
+          ▶ r-2 j-r-2 · 2 threads · 0.0G
+        queued 0
+        versions  client 0.1.0 · daemon 0.1.0 · protocol 1
+        ");
+    }
+}

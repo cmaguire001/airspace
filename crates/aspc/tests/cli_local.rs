@@ -1,0 +1,772 @@
+use std::fs;
+use std::io::{BufRead as _, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use serde_json::Value;
+
+struct Env {
+    dir: tempfile::TempDir,
+    repo: PathBuf,
+}
+
+impl Env {
+    fn new(machine: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        fs::write(
+            dir.path().join("machine.toml"),
+            format!("[enforcement]\nconflicts = []\n{machine}"),
+        )
+        .unwrap();
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "user.email", "test@example.invalid"]);
+        git(&repo, &["config", "user.name", "test"]);
+        Self { dir, repo }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn declare(&self, text: &str) {
+        fs::write(self.repo.join("airspace.toml"), text).unwrap();
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_aspc"));
+        command
+            .args(args)
+            .current_dir(&self.repo)
+            .env("AIRSPACE_SOCKET", self.path("missing.sock"))
+            .env("AIRSPACE_STATE_DIR", self.path("state"))
+            .env("AIRSPACE_CONFIG", self.path("machine.toml"))
+            .env("NO_COLOR", "1")
+            .env_remove("AIRSPACE_JOB_ID")
+            .env_remove("AIRSPACE_NO_ROUTE");
+        command
+    }
+
+    fn aspc(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
+    }
+
+    fn report(&self, name: &str) -> Value {
+        serde_json::from_slice(&fs::read(self.path(name)).unwrap()).unwrap()
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?}");
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn error_codes(output: &Output) -> Vec<String> {
+    stderr(output)
+        .lines()
+        .filter_map(|line| line.strip_prefix("ERROR_CODE="))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn step_names(report: &Value) -> Vec<(String, String)> {
+    report["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|step| {
+            (
+                step["step"].as_str().unwrap().to_owned(),
+                step["outcome"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+const TWO_STEPS: &str = "version = 1\n\
+[steps.first]\nrun = \"printf first\"\n\
+[steps.second]\nrun = \"printf second\"\nneeds = [\"first\"]\n\
+[gates]\ndefault = [\"second\"]\n";
+
+#[test]
+fn in_process_gate_passes_and_writes_its_report() {
+    let env = Env::new("");
+    env.declare(TWO_STEPS);
+    let report = env.path("report.json");
+    let output = env.aspc(&["gate", "--report", report.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        error_codes(&output),
+        Vec::<String>::new(),
+        "{}",
+        stderr(&output)
+    );
+    let report = env.report("report.json");
+    assert_eq!(report["type"], "gate_result");
+    assert_eq!(report["proto"], 1);
+    assert_eq!(report["gate"], "default");
+    assert_eq!(report["outcome"], "passed");
+    assert_eq!(report["exit_code"], 0);
+    assert_eq!(
+        report["repo"],
+        env.repo.canonicalize().unwrap().to_str().unwrap()
+    );
+    assert_eq!(
+        step_names(&report),
+        [
+            ("first".to_owned(), "passed".to_owned()),
+            ("second".to_owned(), "passed".to_owned())
+        ]
+    );
+    let leftovers: Vec<_> = fs::read_dir(env.dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| {
+            Path::new(name)
+                .extension()
+                .is_some_and(|extension| extension == "tmp")
+        })
+        .collect();
+    assert_eq!(leftovers, Vec::<String>::new());
+}
+
+#[test]
+fn failing_step_exits_one_with_gate_failed_and_its_log() {
+    let env = Env::new("");
+    env.declare(
+        "version = 1\n\
+         [steps.ok]\nrun = \"printf fine\"\n\
+         [steps.broken]\nrun = \"printf boom-output; exit 3\"\n\
+         [gates]\nunit = [\"ok\", \"broken\"]\n",
+    );
+    let output = env.aspc(&[
+        "gate",
+        "unit",
+        "--report",
+        env.path("r.json").to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(error_codes(&output), ["gate_failed"]);
+    let text = stderr(&output);
+    assert!(
+        text.contains("=== airspace broken shard 1/1 (0 units) ===\nboom-output"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("fine\n"),
+        "passed logs are not printed: {text}"
+    );
+    let report = env.report("r.json");
+    assert_eq!(report["outcome"], "failed");
+    assert_eq!(report["exit_code"], 1);
+    let broken = report["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|step| step["step"] == "broken")
+        .unwrap();
+    assert_eq!(broken["outcome"], "failed");
+    assert_eq!(broken["shards"][0]["exit_code"], 3);
+}
+
+#[test]
+fn print_logs_none_and_all() {
+    let env = Env::new("");
+    env.declare(
+        "version = 1\n[steps.ok]\nrun = \"printf fine-output\"\n\
+         [steps.broken]\nrun = \"printf boom-output; exit 3\"\n[gates]\nunit = [\"ok\", \"broken\"]\n",
+    );
+    let none = env.aspc(&["gate", "--print-logs", "none"]);
+    assert_eq!(none.status.code(), Some(1));
+    assert!(!stderr(&none).contains("=== airspace"), "{}", stderr(&none));
+    let all = env.aspc(&["gate", "--print-logs", "all"]);
+    let text = stderr(&all);
+    assert!(
+        text.contains("=== airspace ok shard 1/1 (0 units) ===\nfine-output"),
+        "{text}"
+    );
+    assert!(
+        text.contains("=== airspace broken shard 1/1 (0 units) ===\nboom-output"),
+        "{text}"
+    );
+}
+
+#[test]
+fn no_local_without_a_daemon_exits_69() {
+    let env = Env::new("");
+    env.declare(TWO_STEPS);
+    let report = env.path("report.json");
+    let output = env.aspc(&["gate", "--no-local", "--report", report.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(69), "{}", stderr(&output));
+    assert_eq!(error_codes(&output), ["daemon_unreachable"]);
+    assert!(!report.exists());
+    assert!(!env.path("state").exists(), "no engine was opened");
+}
+
+#[test]
+fn fail_fast_gate_that_cannot_start_exits_75_with_its_id() {
+    let env =
+        Env::new("[profile]\ndefault = \"quiet\"\n[profiles.quiet]\nnew_work = \"hold-all\"\n");
+    env.declare(TWO_STEPS);
+    let output = env.aspc(&[
+        "gate",
+        "--fail-fast",
+        "--report",
+        env.path("r.json").to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(75), "{}", stderr(&output));
+    assert_eq!(error_codes(&output), ["queued"]);
+    let report = env.report("r.json");
+    assert_eq!(report["outcome"], "queued");
+    assert_eq!(report["exit_code"], 75);
+    let id = report["id"].as_str().unwrap();
+    assert_eq!(stdout(&output), format!("{id}\n"));
+}
+
+#[test]
+fn fail_fast_gate_that_starts_at_once_runs_in_process() {
+    let env = Env::new("");
+    env.declare(TWO_STEPS);
+    let output = env.aspc(&["gate", "--fail-fast"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "");
+}
+
+#[test]
+fn undeclared_repo_runs_the_fallback_command_as_one_step() {
+    let env = Env::new("");
+    let report = env.path("r.json");
+    let output = env.aspc(&[
+        "gate",
+        "unit",
+        "--report",
+        report.to_str().unwrap(),
+        "--",
+        "sh",
+        "-c",
+        "printf fallback-ran > marker",
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        fs::read_to_string(env.repo.join("marker")).unwrap(),
+        "fallback-ran"
+    );
+    let report = env.report("r.json");
+    assert_eq!(report["gate"], "unit");
+    assert_eq!(
+        step_names(&report),
+        [("unit".to_owned(), "passed".to_owned())]
+    );
+}
+
+#[test]
+fn undeclared_gate_falls_back_and_fails_with_the_command() {
+    let env = Env::new("");
+    env.declare(TWO_STEPS);
+    let output = env.aspc(&["gate", "smoke", "--", "sh", "-c", "exit 4"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(error_codes(&output), ["gate_failed"]);
+}
+
+#[test]
+fn unknown_gate_without_fallback_is_a_usage_error() {
+    let env = Env::new("");
+    env.declare("version = 1\n[steps.a]\nrun = \"true\"\n[gates]\none = [\"a\"]\ntwo = [\"a\"]\n");
+    let output = env.aspc(&["gate"]);
+    assert_eq!(output.status.code(), Some(64), "{}", stderr(&output));
+    assert_eq!(error_codes(&output), ["usage"]);
+}
+
+#[test]
+fn invalid_declaration_exits_65() {
+    let env = Env::new("");
+    env.declare("version = 1\n[steps.a]\nrun = \"true\"\nbogus = 1\n");
+    let output = env.aspc(&["gate"]);
+    assert_eq!(output.status.code(), Some(65), "{}", stderr(&output));
+    assert_eq!(error_codes(&output), ["decl_invalid"]);
+}
+
+const PARALLEL_ONLY: &str = "version = 1\n\
+[steps.unit]\n\
+run = \"sh check.sh {units}\"\n\
+units = [\"units/*.t\"]\nshards = 1\n\
+[gates]\ndefault = [\"unit\"]\n";
+
+fn parallel_only_repo(env: &Env) {
+    env.declare(PARALLEL_ONLY);
+    fs::create_dir(env.repo.join("units")).unwrap();
+    fs::write(env.repo.join("units/a.t"), "").unwrap();
+    fs::write(env.repo.join("units/b.t"), "").unwrap();
+    fs::write(
+        env.repo.join("check.sh"),
+        "if [ \"$#\" -gt 1 ]; then echo 'clash' ; exit 1; fi\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn guard_write_appends_parallel_only_failures_keeping_comments() {
+    let env = Env::new("");
+    parallel_only_repo(&env);
+    let original = "# lane kept by hand\nversion = 1 # schema\n";
+    fs::write(env.repo.join("airspace.serial.toml"), original).unwrap();
+    let output = env.aspc(&["gate", "--report", env.path("r.json").to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let text = fs::read_to_string(env.repo.join("airspace.serial.toml")).unwrap();
+    assert!(text.starts_with(original), "{text}");
+    let lane: toml_like::Lane = toml_like::parse(&text);
+    assert_eq!(
+        lane.entries,
+        [
+            ("unit".to_owned(), "units/a.t".to_owned()),
+            ("unit".to_owned(), "units/b.t".to_owned())
+        ]
+    );
+    let report = env.report("r.json");
+    assert_eq!(report["serial_written"], true);
+    let proposed: Vec<_> = report["serial_proposals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["unit"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(proposed, ["units/a.t", "units/b.t"]);
+}
+
+#[test]
+fn guard_report_lists_proposals_without_writing() {
+    let env = Env::new("");
+    parallel_only_repo(&env);
+    let output = env.aspc(&[
+        "gate",
+        "--guard",
+        "report",
+        "--report",
+        env.path("r.json").to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(!env.repo.join("airspace.serial.toml").exists());
+    let report = env.report("r.json");
+    assert_eq!(report["serial_written"], false);
+    assert_eq!(report["serial_proposals"].as_array().unwrap().len(), 2);
+}
+
+/// Reads `[[serial]]` step and unit pairs without a TOML dependency in this test crate.
+mod toml_like {
+    pub struct Lane {
+        pub entries: Vec<(String, String)>,
+    }
+
+    pub fn parse(text: &str) -> Lane {
+        let mut entries = Vec::new();
+        let mut step = None;
+        for line in text.lines() {
+            let value = |key: &str| {
+                line.strip_prefix(key).map(|rest| {
+                    rest.trim_start_matches([' ', '='])
+                        .trim_matches('"')
+                        .to_owned()
+                })
+            };
+            if let Some(found) = value("step") {
+                step = Some(found);
+            } else if let Some(unit) = value("unit") {
+                entries.push((step.take().unwrap(), unit));
+            }
+        }
+        Lane { entries }
+    }
+}
+
+#[test]
+fn lint_since_base_includes_untracked_test_files() {
+    let env = Env::new("");
+    env.declare(TWO_STEPS);
+    git(&env.repo, &["add", "."]);
+    git(&env.repo, &["commit", "-qm", "init"]);
+    fs::write(
+        env.repo.join("server_test.go"),
+        "package x\n\nfunc TestX() {\n\tnet.Listen(\"tcp\", \":8080\")\n}\n",
+    )
+    .unwrap();
+    let output = env.aspc(&[
+        "gate",
+        "--base",
+        "HEAD",
+        "--report",
+        env.path("r.json").to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let report = env.report("r.json");
+    let lint = report["lint"].as_array().unwrap();
+    assert_eq!(lint.len(), 1, "{lint:?}");
+    assert_eq!(lint[0]["path"], "server_test.go");
+    assert_eq!(lint[0]["rule"], "fixed-port");
+    assert_eq!(lint[0]["severity"], "error");
+    assert_eq!(lint[0]["line"], 4);
+}
+
+#[test]
+fn lint_gate_fail_fails_on_an_untracked_error() {
+    let env = Env::new("");
+    env.declare(&format!("{TWO_STEPS}[lint]\ngate = \"fail\"\n"));
+    git(&env.repo, &["add", "."]);
+    git(&env.repo, &["commit", "-qm", "init"]);
+    fs::write(
+        env.repo.join("tmp_test.go"),
+        "package x\nvar p = \"/tmp/shared\"\n",
+    )
+    .unwrap();
+    let output = env.aspc(&["gate", "--base", "HEAD"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(error_codes(&output), ["lint_failed"]);
+}
+
+#[test]
+fn gate_json_prints_events_then_the_result_last() {
+    let env = Env::new("");
+    env.declare(TWO_STEPS);
+    let output = env.aspc(&["--json", "gate"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let lines: Vec<Value> = stdout(&output)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let (last, events) = lines.split_last().unwrap();
+    assert_eq!(last["type"], "gate_result");
+    assert_eq!(last["outcome"], "passed");
+    assert!(events.iter().any(|event| event["type"] == "shard"));
+    for event in events {
+        assert!(
+            ["queued", "started", "shard", "preempted"].contains(&event["type"].as_str().unwrap()),
+            "{event}"
+        );
+    }
+}
+
+#[test]
+fn gate_waits_for_engine_busy_then_runs() {
+    let env = Env::new("");
+    env.declare(TWO_STEPS);
+    let lock = airspace_store::lock_state_dir(&env.path("state")).unwrap();
+    let mut child = env
+        .command(&["gate"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (lines, receive) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines() {
+            let _ = lines.send(line.unwrap());
+        }
+    });
+    let first = receive.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(first.contains("engine_busy"), "{first}");
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "still waiting while the lock is held"
+    );
+    drop(lock);
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(0));
+}
+
+#[test]
+fn repro_runs_one_stored_shard_alone_and_exits_like_gate() {
+    let env = Env::new("");
+    env.declare(
+        "version = 1\n[steps.unit]\nrun = \"test -f flag-{shard}\"\nunits = [\"units/*.t\"]\nshards = 2\n\
+         [gates]\ndefault = [\"unit\"]\n",
+    );
+    fs::create_dir(env.repo.join("units")).unwrap();
+    for unit in ["a.t", "b.t"] {
+        fs::write(env.repo.join("units").join(unit), "").unwrap();
+    }
+    let gate = env.aspc(&[
+        "gate",
+        "--guard",
+        "off",
+        "--report",
+        env.path("gate.json").to_str().unwrap(),
+    ]);
+    assert_eq!(gate.status.code(), Some(1), "{}", stderr(&gate));
+    let id = env.report("gate.json")["id"].as_str().unwrap().to_owned();
+
+    let failed = env.aspc(&[
+        "repro",
+        &id,
+        "--shard",
+        "2",
+        "--report",
+        env.path("r1.json").to_str().unwrap(),
+    ]);
+    assert_eq!(failed.status.code(), Some(1), "{}", stderr(&failed));
+    assert_eq!(error_codes(&failed), ["gate_failed"]);
+
+    fs::write(env.repo.join("flag-2"), "").unwrap();
+    let passed = env.aspc(&[
+        "repro",
+        &id,
+        "--shard",
+        "2",
+        "--report",
+        env.path("r2.json").to_str().unwrap(),
+    ]);
+    assert_eq!(passed.status.code(), Some(0), "{}", stderr(&passed));
+    let report = env.report("r2.json");
+    assert_eq!(report["type"], "gate_result");
+    assert_eq!(report["outcome"], "passed");
+    let shards: Vec<_> = report["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|step| step["shards"].as_array().unwrap().iter())
+        .map(|shard| shard["shard"].as_u64().unwrap())
+        .collect();
+    assert_eq!(shards, [2]);
+}
+
+#[test]
+fn repro_of_an_unknown_id_exits_64() {
+    let env = Env::new("");
+    let output = env.aspc(&["repro", "g-20990101T000000-0001", "--shard", "1"]);
+    assert_eq!(output.status.code(), Some(64), "{}", stderr(&output));
+    assert_eq!(error_codes(&output), ["unknown_id"]);
+}
+
+#[test]
+fn repro_of_a_shard_the_gate_never_had_exits_64() {
+    let env = Env::new("");
+    env.declare(TWO_STEPS);
+    let gate = env.aspc(&["gate", "--report", env.path("g.json").to_str().unwrap()]);
+    assert_eq!(gate.status.code(), Some(0), "{}", stderr(&gate));
+    let id = env.report("g.json")["id"].as_str().unwrap().to_owned();
+    let output = env.aspc(&["repro", &id, "--shard", "9"]);
+    assert_eq!(output.status.code(), Some(64), "{}", stderr(&output));
+    assert_eq!(error_codes(&output), ["unknown_id"]);
+}
+
+#[test]
+fn run_without_a_daemon_executes_directly_with_the_commands_status() {
+    let env = Env::new("");
+    let output = env.aspc(&["run", "--", "sh", "-c", "printf direct; exit 7"]);
+    assert_eq!(output.status.code(), Some(7));
+    assert_eq!(stdout(&output), "direct");
+    assert_eq!(
+        error_codes(&output),
+        Vec::<String>::new(),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(
+        stderr(&output)
+            .lines()
+            .filter(|line| line.contains("unmanaged"))
+            .count(),
+        1,
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn run_inside_a_job_executes_directly_without_a_note() {
+    let env = Env::new("");
+    let output = env
+        .command(&["run", "--", "sh", "-c", "exit 0"])
+        .env("AIRSPACE_JOB_ID", "j-1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stderr(&output), "");
+}
+
+#[test]
+fn run_fallback_with_report_records_the_status() {
+    let env = Env::new("");
+    let report = env.path("run.json");
+    let output = env.aspc(&[
+        "run",
+        "--report",
+        report.to_str().unwrap(),
+        "--",
+        "sh",
+        "-c",
+        "exit 3",
+    ]);
+    assert_eq!(output.status.code(), Some(3));
+    let report = env.report("run.json");
+    assert_eq!(report["type"], "run_result");
+    assert_eq!(report["proto"], 1);
+    assert_eq!(report["outcome"], "failed");
+    assert_eq!(report["exit_code"], 3);
+    assert!(report["id"].as_str().unwrap().starts_with("r-"));
+}
+
+#[test]
+fn run_no_fallback_exits_69() {
+    let env = Env::new("");
+    let output = env.aspc(&["run", "--no-fallback", "--", "sh", "-c", "printf ran"]);
+    assert_eq!(output.status.code(), Some(69));
+    assert_eq!(error_codes(&output), ["daemon_unreachable"]);
+    assert_eq!(stdout(&output), "");
+}
+
+#[test]
+fn run_of_a_missing_program_exits_127() {
+    let env = Env::new("");
+    let output = env.aspc(&["run", "--", "airspace-no-such-program"]);
+    assert_eq!(output.status.code(), Some(127));
+    assert_eq!(error_codes(&output), ["not_found"]);
+}
+
+#[test]
+fn run_rejects_a_bad_thread_range() {
+    let env = Env::new("");
+    let output = env.aspc(&["run", "--threads", "4..2", "--", "true"]);
+    assert_eq!(output.status.code(), Some(64));
+    assert_eq!(error_codes(&output), ["usage"]);
+}
+
+#[test]
+fn attach_and_cancel_need_a_daemon() {
+    let env = Env::new("");
+    for args in [["attach", "g-1"], ["cancel", "g-1"]] {
+        let output = env.aspc(&args);
+        assert_eq!(output.status.code(), Some(69), "{args:?}");
+        assert_eq!(error_codes(&output), ["daemon_unreachable"]);
+    }
+}
+
+#[test]
+fn check_prints_the_resolved_plan() {
+    let env = Env::new("");
+    env.declare(
+        "version = 1\n[steps.build]\nrun = \"true\"\n\
+         [steps.unit]\nrun = \"true {units}\"\nneeds = [\"build\"]\nunits = [\"units/*.t\"]\nshards = 2\n\
+         [gates]\nunit = [\"unit\"]\n",
+    );
+    fs::create_dir(env.repo.join("units")).unwrap();
+    for unit in ["a.t", "b.t"] {
+        fs::write(env.repo.join("units").join(unit), "").unwrap();
+    }
+    let output = env.aspc(&["--json", "check"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(doc["type"], "check");
+    assert_eq!(doc["gates"][0]["gate"], "unit");
+    let steps = doc["gates"][0]["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[0]["step"], "build");
+    assert_eq!(steps[1]["step"], "unit");
+    assert_eq!(steps[1]["needs"], serde_json::json!(["build"]));
+    let mut units: Vec<String> = steps[1]["shards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|shard| shard["units"].as_array().unwrap().clone())
+        .map(|unit| unit.as_str().unwrap().to_owned())
+        .collect();
+    units.sort();
+    assert_eq!(units, ["units/a.t", "units/b.t"]);
+    assert_eq!(steps[1]["shards"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn check_rejects_an_invalid_serial_lane() {
+    let env = Env::new("");
+    env.declare(TWO_STEPS);
+    fs::write(env.repo.join("airspace.serial.toml"), "version = 2\n").unwrap();
+    let output = env.aspc(&["check"]);
+    assert_eq!(output.status.code(), Some(65), "{}", stderr(&output));
+    assert_eq!(error_codes(&output), ["decl_invalid"]);
+}
+
+#[test]
+fn doctor_without_a_daemon_fails_the_socket_check() {
+    let env = Env::new("");
+    env.declare(TWO_STEPS);
+    let output = env.aspc(&["--json", "doctor"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(error_codes(&output), ["doctor_failed"]);
+    let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(doc["type"], "doctor");
+    let checks = doc["checks"].as_array().unwrap();
+    let check = |name: &str| checks.iter().find(|check| check["name"] == name).cloned();
+    assert_eq!(check("socket").unwrap()["ok"], false);
+    assert_eq!(check("repo-declaration").unwrap()["ok"], true);
+    for name in [
+        "versions",
+        "state-dir",
+        "psi",
+        "meminfo",
+        "enforcement",
+        "machine-config",
+    ] {
+        assert!(check(name).is_some(), "{name} missing from {checks:?}");
+    }
+    assert_eq!(
+        checks
+            .iter()
+            .filter(|check| check["name"] == "versions")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn version_without_a_daemon_reports_the_client_and_protocol() {
+    let env = Env::new("");
+    let output = env.aspc(&["--json", "version"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(doc["client_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(doc["proto"], 1);
+    assert_eq!(doc["server_version"], Value::Null);
+}
+
+#[test]
+fn queue_and_why_answer_from_the_in_process_engine() {
+    let env = Env::new("");
+    let queue = env.aspc(&["--json", "queue"]);
+    assert_eq!(queue.status.code(), Some(0), "{}", stderr(&queue));
+    let doc: Value = serde_json::from_slice(&queue.stdout).unwrap();
+    assert_eq!(doc, serde_json::json!({"type": "queue", "entries": []}));
+    let why = env.aspc(&["why", "g-20990101T000000-0001"]);
+    assert_eq!(why.status.code(), Some(64), "{}", stderr(&why));
+    assert_eq!(error_codes(&why), ["unknown_id"]);
+}
+
+#[test]
+fn status_human_lists_the_repos_serial_entries() {
+    let env = Env::new("");
+    env.declare(TWO_STEPS);
+    fs::write(
+        env.repo.join("airspace.serial.toml"),
+        "version = 1\n[[serial]]\nstep = \"second\"\nunit = \"pkg/x\"\nreason = \"r\"\nsince = 2026-12-10\n",
+    )
+    .unwrap();
+    let output = env.aspc(&["status"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("serial lane "), "{text}");
+    assert!(text.contains("· 1 entries"), "{text}");
+    assert!(text.contains("■ second pkg/x  since 2026-12-10"), "{text}");
+    assert!(text.contains("· desk"), "{text}");
+}

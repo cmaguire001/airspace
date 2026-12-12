@@ -1,0 +1,635 @@
+use std::path::Path;
+
+#[test]
+fn cli_cases() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("aspc-cli-cmd");
+    let path = |name: &str| root.join(name).to_string_lossy().into_owned();
+    trycmd::TestCases::new()
+        .register_bin("aspc", trycmd::cargo::cargo_bin!("aspc"))
+        .env("AIRSPACE_SOCKET", path("missing.sock"))
+        .env("AIRSPACE_STATE_DIR", path("state"))
+        .env("AIRSPACE_CONFIG", path("machine.toml"))
+        .env("NO_COLOR", "1")
+        .case("tests/cmd/*.toml");
+}
+
+mod fake_daemon {
+    use std::fs::File;
+    use std::io::{IoSliceMut, Write as _};
+    use std::mem::MaybeUninit;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output};
+    use std::thread::JoinHandle;
+
+    use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags};
+    use serde_json::{Value, json};
+
+    pub type Script = Box<dyn FnOnce(&mut Peer) + Send>;
+
+    pub struct Peer {
+        stream: UnixStream,
+        pub received: Vec<Value>,
+    }
+
+    impl Peer {
+        /// Reads one line, collecting any descriptors sent with it.
+        pub fn line(&mut self) -> (Value, Vec<OwnedFd>) {
+            let mut bytes = Vec::new();
+            let mut fds = Vec::new();
+            loop {
+                let mut byte = [0u8; 1];
+                let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(3))];
+                let mut control = RecvAncillaryBuffer::new(&mut space);
+                let received = rustix::net::recvmsg(
+                    &self.stream,
+                    &mut [IoSliceMut::new(&mut byte)],
+                    &mut control,
+                    RecvFlags::empty(),
+                )
+                .unwrap();
+                for message in control.drain() {
+                    if let RecvAncillaryMessage::ScmRights(rights) = message {
+                        fds.extend(rights);
+                    }
+                }
+                assert_eq!(received.bytes, 1, "client closed mid-line");
+                if byte[0] == b'\n' {
+                    break;
+                }
+                bytes.push(byte[0]);
+            }
+            let value: Value = serde_json::from_slice(&bytes).unwrap();
+            self.received.push(value.clone());
+            (value, fds)
+        }
+
+        pub fn send(&mut self, value: &Value) {
+            let mut line = serde_json::to_vec(value).unwrap();
+            line.push(b'\n');
+            self.stream.write_all(&line).unwrap();
+        }
+
+        pub fn hello(&mut self, server_version: &str) {
+            let (hello, _) = self.line();
+            assert_eq!(hello["type"], "hello");
+            assert_eq!(hello["proto"], 1);
+            assert_eq!(hello["client"], "aspc");
+            self.send(&json!({"type": "hello", "proto": 1, "min_proto": 1,
+                "server_version": server_version, "pid": 4242}));
+        }
+
+        /// Completes the hello exchange and returns the single request that follows it.
+        pub fn request(&mut self) -> (Value, Vec<OwnedFd>) {
+            self.hello(env!("CARGO_PKG_VERSION"));
+            self.line()
+        }
+    }
+
+    pub struct Daemon {
+        pub dir: tempfile::TempDir,
+        pub socket: PathBuf,
+        thread: Option<JoinHandle<Vec<Value>>>,
+    }
+
+    impl Daemon {
+        pub fn start(scripts: Vec<Script>) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("aspc.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            std::fs::write(
+                dir.path().join("machine.toml"),
+                "[enforcement]\nconflicts = []\n",
+            )
+            .unwrap();
+            let thread = std::thread::spawn(move || {
+                let mut received = Vec::new();
+                for script in scripts {
+                    let (stream, _) = listener.accept().unwrap();
+                    let mut peer = Peer {
+                        stream,
+                        received: Vec::new(),
+                    };
+                    script(&mut peer);
+                    received.append(&mut peer.received);
+                }
+                received
+            });
+            Self {
+                dir,
+                socket,
+                thread: Some(thread),
+            }
+        }
+
+        pub fn path(&self, name: &str) -> PathBuf {
+            self.dir.path().join(name)
+        }
+
+        pub fn command(&self, cwd: &Path, args: &[&str]) -> Command {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_aspc"));
+            command
+                .args(args)
+                .current_dir(cwd)
+                .env("AIRSPACE_SOCKET", &self.socket)
+                .env("AIRSPACE_STATE_DIR", self.path("state"))
+                .env("AIRSPACE_CONFIG", self.path("machine.toml"))
+                .env("NO_COLOR", "1")
+                .env_remove("AIRSPACE_JOB_ID");
+            command
+        }
+
+        pub fn aspc(&self, args: &[&str]) -> Output {
+            self.command(self.dir.path(), args).output().unwrap()
+        }
+
+        /// Every message the daemon received, once each scripted connection has finished.
+        pub fn received(mut self) -> Vec<Value> {
+            self.thread.take().unwrap().join().unwrap()
+        }
+    }
+
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            if let Some(thread) = self.thread.take()
+                && thread.join().is_err()
+                && !std::thread::panicking()
+            {
+                panic!("a scripted daemon connection failed its assertions");
+            }
+        }
+    }
+
+    pub fn write_fd(fd: OwnedFd, text: &str) {
+        File::from(fd).write_all(text.as_bytes()).unwrap();
+    }
+}
+
+use std::process::Output;
+
+use fake_daemon::{Daemon, Script, write_fd};
+use serde_json::{Value, json};
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn error_codes(output: &Output) -> Vec<String> {
+    stderr(output)
+        .lines()
+        .filter_map(|line| line.strip_prefix("ERROR_CODE="))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn script(body: impl FnOnce(&mut fake_daemon::Peer) + Send + 'static) -> Script {
+    Box::new(body)
+}
+
+fn status_doc(server_version: &str) -> Value {
+    let running = |id: &str, argv: Value| {
+        json!({"id": id, "job": format!("j-{id}"), "kind": "run", "repo": null, "gate": null,
+            "step": null, "shard": null, "of": null, "threads": 2,
+            "started_at": "2026-12-11T10:00:00Z", "mem_current": 0, "label": null, "argv": argv})
+    };
+    json!({
+        "type": "status", "server_version": server_version, "proto": 1, "mode": "desk",
+        "enforcement": {"state": "cgroup", "reason": ""}, "memory_model": "shadow",
+        "pressure": "open",
+        "host": {"name": "box", "threads": 8, "busy_threads": 1.0, "mem_total": 1024,
+            "mem_available": 512, "mem_used": 512, "psi_mem_some_avg10": null,
+            "psi_mem_full_avg10": null},
+        "running": [running("r-1", json!(["cargo", "test", "--", "it's"])), running("r-2", json!([]))],
+        "queued": [], "conflicts": [], "sampled_at": "2026-12-11T10:00:01Z",
+        "free_threads": 6, "kept_threads": 0, "margin_bytes": 0,
+        "profile": {"name": "desk", "source": "default", "until": null},
+        "holds": {"starts": null, "threads": []}, "gates": [], "serial": []
+    })
+}
+
+#[test]
+fn version_skew_error_exits_78() {
+    let daemon = Daemon::start(vec![script(|peer| {
+        peer.line();
+        peer.send(&json!({"type": "error", "code": "version_skew", "message": "too old"}));
+    })]);
+    let output = daemon.aspc(&["status"]);
+    assert_eq!(output.status.code(), Some(78), "{}", stderr(&output));
+    assert_eq!(error_codes(&output), ["version_skew"]);
+}
+
+#[test]
+fn hello_range_excluding_the_client_exits_78() {
+    let daemon = Daemon::start(vec![script(|peer| {
+        peer.line();
+        peer.send(&json!({"type": "hello", "proto": 3, "min_proto": 2,
+            "server_version": "3.0.0", "pid": 1}));
+    })]);
+    let output = daemon.aspc(&["--json", "status"]);
+    assert_eq!(output.status.code(), Some(78), "{}", stderr(&output));
+    assert_eq!(error_codes(&output), ["version_skew"]);
+    assert_eq!(stdout(&output), "");
+}
+
+#[test]
+fn status_json_prints_each_running_argv_as_the_daemon_sent_it() {
+    let daemon = Daemon::start(vec![script(|peer| {
+        peer.hello("0.0.9");
+        let (request, _) = peer.line();
+        assert_eq!(request, json!({"type": "status"}));
+        peer.send(&status_doc("0.0.9"));
+    })]);
+    let output = daemon.aspc(&["--json", "status"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("daemon version 0.0.9 differs"),
+        "{}",
+        stderr(&output)
+    );
+    let printed: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        printed["running"][0]["argv"],
+        json!(["cargo", "test", "--", "it's"])
+    );
+    assert_eq!(printed["running"][1]["argv"], json!([]));
+    assert_eq!(printed, status_doc("0.0.9"));
+}
+
+fn gate_result(id: &str, outcome: &str, exit_code: i32, proposals: &Value) -> Value {
+    json!({"type": "gate_result", "proto": 1, "id": id, "repo": "/placeholder", "gate": "default",
+        "outcome": outcome, "exit_code": exit_code, "submitted_at": "2026-12-11T10:00:00Z",
+        "finished_at": "2026-12-11T10:00:05Z", "wall_ms": 5000, "waited_ms": 0,
+        "steps": [], "serial_proposals": proposals, "serial_written": false, "lint": [],
+        "resource_interruptions": []})
+}
+
+fn repo_with(daemon: &Daemon, declaration: &str) -> std::path::PathBuf {
+    let repo = daemon.path("repo");
+    std::fs::create_dir(&repo).unwrap();
+    std::fs::write(repo.join("airspace.toml"), declaration).unwrap();
+    repo.canonicalize().unwrap()
+}
+
+const DECLARATION: &str =
+    "version = 1\n[steps.unit]\nrun = \"true\"\n[gates]\ndefault = [\"unit\"]\n";
+
+#[test]
+fn gate_through_the_daemon_streams_events_and_writes_proposals() {
+    let (tx, rx) = std::sync::mpsc::channel::<std::path::PathBuf>();
+    let daemon = Daemon::start(vec![script(move |peer| {
+        let repo = rx.recv().unwrap();
+        let (request, fds) = peer.request();
+        assert_eq!(fds.len(), 0);
+        assert_eq!(
+            request,
+            json!({"type": "submit_gate", "repo": repo.to_str().unwrap(), "gate": "default",
+                "steps": [], "base": null, "env": {"K": "V"}, "fallback_argv": null,
+                "fail_fast": false, "deadline_ms": 90000, "guard": "write", "label": "ci",
+                "client": "dp"})
+        );
+        peer.send(&json!({"type": "accepted", "id": "g-1", "state": "queued"}));
+        peer.send(
+            &json!({"type": "shard", "id": "g-1", "step": "unit", "shard": 1, "of": 1,
+            "state": "running", "units": [], "log": "/x"}),
+        );
+        let mut result = gate_result(
+            "g-1",
+            "passed",
+            0,
+            &json!([{"step": "unit",
+            "unit": "pkg/a", "reason": "fails beside other shards; passes alone",
+            "evidence": "gate g-1", "since": "2026-12-11", "note": null}]),
+        );
+        result["repo"] = json!(repo.to_str().unwrap());
+        peer.send(&json!({"type": "gate_finished", "id": "g-1", "result": result}));
+    })]);
+    let repo = repo_with(&daemon, DECLARATION);
+    std::fs::write(repo.join("airspace.serial.toml"), "# mine\nversion = 1\n").unwrap();
+    tx.send(repo.clone()).unwrap();
+    let report = daemon.path("report.json");
+    let output = daemon
+        .command(
+            &repo,
+            &[
+                "--json",
+                "gate",
+                "--env",
+                "K=V",
+                "--deadline",
+                "90s",
+                "--label",
+                "ci",
+                "--client",
+                "dp",
+                "--report",
+                report.to_str().unwrap(),
+            ],
+        )
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let lines: Vec<Value> = stdout(&output)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0]["type"], "shard");
+    assert_eq!(lines[1]["type"], "gate_result");
+    assert_eq!(lines[1]["serial_written"], true);
+    let written: Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+    assert_eq!(written, lines[1]);
+    let lane = std::fs::read_to_string(repo.join("airspace.serial.toml")).unwrap();
+    assert!(lane.starts_with("# mine\nversion = 1\n"), "{lane}");
+    assert!(lane.contains("unit = \"pkg/a\""), "{lane}");
+    assert!(lane.contains("since = 2026-12-11"), "{lane}");
+    assert_eq!(daemon.received().len(), 2);
+}
+
+#[test]
+fn gate_outcomes_map_to_their_exit_codes() {
+    for (outcome, code, slug) in [
+        ("failed", 1, Some("gate_failed")),
+        ("resource_interrupted", 71, Some("resource_interrupted")),
+        ("deadline", 124, Some("deadline")),
+        ("cancelled", 130, Some("cancelled")),
+        ("queued", 75, Some("queued")),
+        ("error", 70, Some("internal")),
+    ] {
+        let daemon = Daemon::start(vec![script(move |peer| {
+            peer.request();
+            peer.send(&json!({"type": "accepted", "id": "g-7", "state": "queued"}));
+            peer.send(&json!({"type": "gate_finished", "id": "g-7",
+                "result": gate_result("g-7", outcome, code, &json!([]))}));
+        })]);
+        let repo = repo_with(&daemon, DECLARATION);
+        let output = daemon.command(&repo, &["gate"]).output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{outcome}: {}",
+            stderr(&output)
+        );
+        assert_eq!(
+            error_codes(&output),
+            slug.into_iter().collect::<Vec<_>>(),
+            "{outcome}"
+        );
+        let expected_stdout = if outcome == "queued" { "g-7\n" } else { "" };
+        assert_eq!(stdout(&output), expected_stdout, "{outcome}");
+    }
+}
+
+#[test]
+fn gate_reattaches_when_the_daemon_drops_mid_request() {
+    let daemon = Daemon::start(vec![
+        script(|peer| {
+            peer.request();
+            peer.send(&json!({"type": "accepted", "id": "g-9", "state": "queued"}));
+        }),
+        script(|peer| {
+            let (request, _) = peer.request();
+            assert_eq!(request, json!({"type": "attach", "id": "g-9"}));
+            peer.send(&json!({"type": "accepted", "id": "g-9", "state": "running"}));
+            peer.send(&json!({"type": "gate_finished", "id": "g-9",
+                "result": gate_result("g-9", "passed", 0, &json!([]))}));
+        }),
+    ]);
+    let repo = repo_with(&daemon, DECLARATION);
+    let output = daemon.command(&repo, &["gate"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("g-9 lost the daemon; reattaching"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(daemon.received().len(), 4);
+}
+
+#[test]
+fn run_hands_its_stdio_to_the_daemon_and_exits_with_the_commands_status() {
+    let daemon = Daemon::start(vec![script(|peer| {
+        let (request, fds) = peer.request();
+        assert_eq!(request["type"], "submit_run");
+        assert_eq!(request["argv"], json!(["cargo", "test"]));
+        assert_eq!(request["threads"], json!({"min": 2, "max": 4}));
+        assert_eq!(request["mem_bytes"], 512 * 1024 * 1024);
+        assert_eq!(request["preemptible"], false);
+        assert_eq!(request["fail_fast"], false);
+        assert_eq!(request["label"], "tests");
+        assert_eq!(request["env"]["RUN_MARKER"], "present");
+        assert!(request["cwd"].as_str().unwrap().starts_with('/'));
+        assert_eq!(fds.len(), 3);
+        let mut fds = fds.into_iter();
+        let _stdin = fds.next().unwrap();
+        write_fd(fds.next().unwrap(), "from-daemon-stdout\n");
+        write_fd(fds.next().unwrap(), "from-daemon-stderr\n");
+        peer.send(&json!({"type": "accepted", "id": "r-1", "state": "queued"}));
+        peer.send(
+            &json!({"type": "run_finished", "id": "r-1", "outcome": "failed",
+            "exit_code": 3, "waited_ms": 5, "wall_ms": 10, "peak_bytes": 99}),
+        );
+    })]);
+    let report = daemon.path("run.json");
+    let output = daemon
+        .command(
+            daemon.dir.path(),
+            &[
+                "run",
+                "--threads",
+                "2..4",
+                "--mem",
+                "512MiB",
+                "--no-preempt",
+                "--label",
+                "tests",
+                "--report",
+                report.to_str().unwrap(),
+                "--",
+                "cargo",
+                "test",
+            ],
+        )
+        .env("RUN_MARKER", "present")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "from-daemon-stdout\n");
+    assert!(stderr(&output).contains("from-daemon-stderr\n"));
+    assert_eq!(error_codes(&output), Vec::<String>::new());
+    let written: Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+    assert_eq!(
+        written,
+        json!({"type": "run_result", "proto": 1, "id": "r-1", "outcome": "failed",
+            "exit_code": 3, "waited_ms": 5, "wall_ms": 10, "peak_bytes": 99})
+    );
+}
+
+#[test]
+fn run_outcomes_map_to_airspace_codes() {
+    for (outcome, exit_code, expected, slug, out) in [
+        ("passed", 0, 0, None, ""),
+        ("queued", 75, 75, Some("queued"), "r-2\n"),
+        ("preempted", 76, 76, Some("preempted"), ""),
+        ("cancelled", 130, 130, Some("cancelled"), ""),
+        ("error", 127, 127, Some("not_found"), ""),
+        ("failed", 137, 137, None, ""),
+    ] {
+        let daemon = Daemon::start(vec![script(move |peer| {
+            peer.request();
+            peer.send(
+                &json!({"type": "run_finished", "id": "r-2", "outcome": outcome,
+                "exit_code": exit_code, "waited_ms": 0, "wall_ms": 0, "peak_bytes": 0}),
+            );
+        })]);
+        let output = daemon.aspc(&["run", "--fail-fast", "--", "true"]);
+        assert_eq!(
+            output.status.code(),
+            Some(expected),
+            "{outcome}: {}",
+            stderr(&output)
+        );
+        assert_eq!(
+            error_codes(&output),
+            slug.into_iter().collect::<Vec<_>>(),
+            "{outcome}"
+        );
+        assert_eq!(stdout(&output), out, "{outcome}");
+    }
+}
+
+#[test]
+fn profile_use_sends_the_duration_and_reports_applied() {
+    let daemon = Daemon::start(vec![script(|peer| {
+        let (request, _) = peer.request();
+        assert_eq!(
+            request,
+            json!({"type": "profile_use", "name": "gaming", "for_ms": 3_600_000, "until": null})
+        );
+        peer.send(&json!({"type": "applied", "op": "profile_use", "detail": "using gaming"}));
+    })]);
+    let output = daemon.aspc(&["profile", "use", "gaming", "--for", "1h"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "using gaming\n");
+    assert!(!stderr(&output).contains("no daemon"));
+}
+
+#[test]
+fn profile_use_until_sends_an_rfc3339_timestamp() {
+    let daemon = Daemon::start(vec![script(|peer| {
+        let (request, _) = peer.request();
+        assert_eq!(request["for_ms"], Value::Null);
+        assert_eq!(request["until"], "2099-01-02T03:04:05Z");
+        peer.send(&json!({"type": "error", "code": "unknown_profile", "message": "unknown profile \"gaming\""}));
+    })]);
+    let output = daemon.aspc(&[
+        "profile",
+        "use",
+        "gaming",
+        "--until",
+        "2099-01-02T04:04:05+01:00",
+    ]);
+    assert_eq!(output.status.code(), Some(64), "{}", stderr(&output));
+    assert_eq!(error_codes(&output), ["unknown_profile"]);
+}
+
+#[test]
+fn daemon_errors_map_to_exit_codes() {
+    for (args, code, slug, expected) in [
+        (&["attach", "g-404"][..], "unknown_id", "unknown_id", 64),
+        (&["cancel", "g-1"][..], "too_late", "too_late", 1),
+        (&["why", "g-1"][..], "internal", "internal", 70),
+    ] {
+        let daemon = Daemon::start(vec![script(move |peer| {
+            peer.request();
+            peer.send(&json!({"type": "error", "code": code, "message": "no"}));
+        })]);
+        let output = daemon.aspc(args);
+        assert_eq!(
+            output.status.code(),
+            Some(expected),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert_eq!(error_codes(&output), [slug], "{args:?}");
+    }
+}
+
+#[test]
+fn attach_to_a_run_hands_over_stdio() {
+    let daemon = Daemon::start(vec![script(|peer| {
+        let (request, fds) = peer.request();
+        assert_eq!(request, json!({"type": "attach", "id": "r-5"}));
+        assert_eq!(fds.len(), 3);
+        write_fd(fds.into_iter().nth(1).unwrap(), "replayed\n");
+        peer.send(
+            &json!({"type": "run_finished", "id": "r-5", "outcome": "passed",
+            "exit_code": 0, "waited_ms": 0, "wall_ms": 0, "peak_bytes": 0}),
+        );
+    })]);
+    let output = daemon.aspc(&["attach", "r-5"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "replayed\n");
+}
+
+#[test]
+fn attach_writes_proposals_the_daemon_is_not_keeping_pending() {
+    let (tx, rx) = std::sync::mpsc::channel::<std::path::PathBuf>();
+    let proposals = json!([{"step": "unit", "unit": "pkg/b", "reason": "r", "evidence": "e",
+        "since": "2026-12-11", "note": null}]);
+    let finished = proposals.clone();
+    let daemon = Daemon::start(vec![
+        script(move |peer| {
+            let repo = rx.recv().unwrap();
+            peer.request();
+            let mut result = gate_result("g-3", "passed", 0, &finished);
+            result["repo"] = json!(repo.to_str().unwrap());
+            peer.send(&json!({"type": "gate_finished", "id": "g-3", "result": result}));
+        }),
+        script(|peer| {
+            let (request, _) = peer.request();
+            assert_eq!(request, json!({"type": "gate_detail", "id": "g-3"}));
+            peer.send(
+                &json!({"type": "gate_detail", "id": "g-3", "repo": "/r", "gate": "default",
+                "label": null, "client": null, "state": "finished", "outcome": "passed",
+                "submitted_at": "t", "started_at": null, "finished_at": null, "limit": null,
+                "seed": 1, "steps": [], "shards": [], "lint": [], "proposals": [], "result": null}),
+            );
+        }),
+    ]);
+    let repo = repo_with(&daemon, DECLARATION);
+    tx.send(repo.clone()).unwrap();
+    let output = daemon.command(&repo, &["attach", "g-3"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let lane = std::fs::read_to_string(repo.join("airspace.serial.toml")).unwrap();
+    assert!(lane.contains("unit = \"pkg/b\""), "{lane}");
+}
+
+#[test]
+fn run_json_never_prints_events_on_stdout() {
+    let daemon = Daemon::start(vec![script(|peer| {
+        peer.request();
+        peer.send(&json!({"type": "accepted", "id": "r-8", "state": "queued"}));
+        peer.send(
+            &json!({"type": "queued", "id": "r-8", "position": 1, "of": 2,
+            "reason": "cpu", "detail": "2 idle"}),
+        );
+        peer.send(&json!({"type": "started", "id": "r-8", "job": "j-1", "pid": 9}));
+        peer.send(
+            &json!({"type": "run_finished", "id": "r-8", "outcome": "passed",
+            "exit_code": 0, "waited_ms": 0, "wall_ms": 0, "peak_bytes": 0}),
+        );
+    })]);
+    let output = daemon.aspc(&["--json", "run", "--", "true"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "");
+    assert!(
+        stderr(&output).contains("aspc: r-8 queued — position 1 of 2, waiting for cpu"),
+        "{}",
+        stderr(&output)
+    );
+}

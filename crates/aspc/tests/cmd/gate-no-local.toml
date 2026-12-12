@@ -1,0 +1,8 @@
+bin.name = "aspc"
+args = ["gate", "--no-local"]
+status.code = 69
+stdout = ""
+stderr = """
+aspc: no daemon at [..]missing.sock; --no-local refuses the in-process engine
+ERROR_CODE=daemon_unreachable
+"""

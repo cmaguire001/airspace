@@ -1,0 +1,8 @@
+bin.name = "aspc"
+args = ["profile", "use", "nosuch"]
+status.code = 64
+stdout = ""
+stderr = """
+aspc: unknown profile "nosuch"
+ERROR_CODE=unknown_profile
+"""

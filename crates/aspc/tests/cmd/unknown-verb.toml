@@ -1,0 +1,9 @@
+bin.name = "aspc"
+args = ["frobnicate"]
+status.code = 64
+stdout = ""
+stderr = """
+error: unrecognized subcommand 'frobnicate'
+...
+ERROR_CODE=usage
+"""

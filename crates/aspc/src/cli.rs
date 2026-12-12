@@ -1,0 +1,245 @@
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "aspc",
+    version,
+    about = "Submit work to airspace, steer it and display its state"
+)]
+pub struct Cli {
+    /// Print machine-readable JSON instead of human text.
+    #[arg(long, global = true)]
+    pub json: bool,
+    /// Daemon socket path (default: `$AIRSPACE_SOCKET` or the runtime directory).
+    #[arg(long, global = true, value_name = "PATH")]
+    pub socket: Option<PathBuf>,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Queue CMD as one job and run it with this shell's cwd, environment and stdio.
+    Run(RunArgs),
+    /// Run a gate of the repository's airspace.toml.
+    Gate(GateArgs),
+    /// Re-attach to a queued, running or finished request.
+    Attach(AttachArgs),
+    /// Cancel a request; running jobs are stopped.
+    Cancel { id: String },
+    /// Host use, active profile, holds, running jobs and the queue.
+    Status,
+    /// The ordered queue.
+    Queue,
+    /// Every wait record of a request.
+    Why { id: String },
+    /// Validate airspace.toml and airspace.serial.toml and print the resolved plan.
+    Check(RepoArg),
+    /// Flag unsafe test patterns.
+    Lint(LintArgs),
+    /// Read or edit the serial lane.
+    #[command(subcommand)]
+    Serial(SerialCommand),
+    /// List, show or switch profiles.
+    Profile(ProfileArgs),
+    /// Re-run one shard of a gate alone.
+    Repro(ReproArgs),
+    /// Check the host, the daemon and the configuration.
+    Doctor,
+    /// Claude Code hook bodies.
+    #[command(subcommand)]
+    Hook(HookCommand),
+    /// Client, protocol and daemon versions.
+    Version,
+}
+
+#[derive(Debug, Args)]
+pub struct RunArgs {
+    /// Threads as N or A..B.
+    #[arg(long, value_name = "N|A..B")]
+    pub threads: Option<String>,
+    #[arg(long, value_name = "SIZE")]
+    pub mem: Option<String>,
+    #[arg(long, value_name = "TEXT")]
+    pub label: Option<String>,
+    /// Exit 75 with the id on stdout when the job cannot start at once.
+    #[arg(long)]
+    pub fail_fast: bool,
+    #[arg(long, value_name = "ID")]
+    pub id: Option<String>,
+    #[arg(long)]
+    pub no_preempt: bool,
+    /// Exit 69 instead of running CMD directly when no daemon answers.
+    #[arg(long)]
+    pub no_fallback: bool,
+    #[arg(long, value_name = "FILE")]
+    pub report: Option<PathBuf>,
+    #[arg(last = true, required = true, value_name = "CMD")]
+    pub command: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum GuardArg {
+    Write,
+    Report,
+    Off,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+pub enum PrintLogs {
+    #[default]
+    Failed,
+    All,
+    None,
+}
+
+#[derive(Debug, Args)]
+pub struct GateArgs {
+    pub name: Option<String>,
+    #[arg(long, value_name = "DIR")]
+    pub repo: Option<PathBuf>,
+    #[arg(long = "step", value_name = "ID")]
+    pub steps: Vec<String>,
+    #[arg(long, value_name = "REV")]
+    pub base: Option<String>,
+    #[arg(long = "env", value_name = "K=V")]
+    pub env: Vec<String>,
+    #[arg(long, value_name = "FILE")]
+    pub env_file: Option<PathBuf>,
+    #[arg(long)]
+    pub fail_fast: bool,
+    #[arg(long, value_name = "DUR")]
+    pub deadline: Option<String>,
+    #[arg(long, value_enum)]
+    pub guard: Option<GuardArg>,
+    #[arg(long, value_enum, default_value_t = PrintLogs::Failed)]
+    pub print_logs: PrintLogs,
+    #[arg(long, value_name = "TEXT")]
+    pub label: Option<String>,
+    #[arg(long, value_name = "NAME")]
+    pub client: Option<String>,
+    /// Exit 69 instead of running the gate in-process when no daemon answers.
+    #[arg(long)]
+    pub no_local: bool,
+    #[arg(long, value_name = "FILE")]
+    pub report: Option<PathBuf>,
+    /// Fallback single step when the repository does not declare the gate.
+    #[arg(last = true, value_name = "CMD")]
+    pub command: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct AttachArgs {
+    pub id: String,
+    #[arg(long, value_name = "FILE")]
+    pub report: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct RepoArg {
+    #[arg(long, value_name = "DIR")]
+    pub repo: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct LintArgs {
+    pub paths: Vec<PathBuf>,
+    #[arg(long, value_name = "DIR")]
+    pub repo: Option<PathBuf>,
+    #[arg(long, value_name = "REV")]
+    pub base: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SerialCommand {
+    /// Entries and pending proposals.
+    List(RepoArg),
+    Add {
+        #[arg(long)]
+        step: String,
+        #[arg(long)]
+        unit: String,
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        evidence: Option<String>,
+        #[arg(long)]
+        note: Option<String>,
+        #[command(flatten)]
+        repo: RepoArg,
+    },
+    Remove {
+        #[arg(long)]
+        step: String,
+        #[arg(long)]
+        unit: String,
+        #[command(flatten)]
+        repo: RepoArg,
+    },
+    /// Drop a pending proposal.
+    Dismiss {
+        #[arg(long)]
+        step: String,
+        #[arg(long)]
+        unit: String,
+        #[command(flatten)]
+        repo: RepoArg,
+    },
+    /// Run the unit among the parallel shards and remove it if every run passes.
+    Prove {
+        #[arg(long)]
+        step: String,
+        #[arg(long)]
+        unit: String,
+        #[arg(long)]
+        runs: Option<u32>,
+        #[arg(long)]
+        seed: Option<u64>,
+        #[command(flatten)]
+        repo: RepoArg,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct ProfileArgs {
+    #[command(subcommand)]
+    pub command: Option<ProfileCommand>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ProfileCommand {
+    List,
+    /// One profile; the active one by default.
+    Show {
+        name: Option<String>,
+    },
+    /// Switch profile, optionally until a time.
+    Use {
+        name: String,
+        #[arg(long = "for", value_name = "DUR", conflicts_with = "until")]
+        for_: Option<String>,
+        #[arg(long, value_name = "TIME")]
+        until: Option<String>,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct ReproArgs {
+    pub id: String,
+    #[arg(long)]
+    pub shard: u32,
+    #[arg(long)]
+    pub step: Option<String>,
+    #[arg(long, value_name = "FILE")]
+    pub report: Option<PathBuf>,
+    #[arg(long, value_enum, default_value_t = PrintLogs::Failed)]
+    pub print_logs: PrintLogs,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HookCommand {
+    /// Claude Code `PreToolUse` body: routes heavy Bash commands through `aspc run`.
+    PreToolUse,
+}

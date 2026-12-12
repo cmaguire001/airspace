@@ -1,3 +1,991 @@
 #![deny(unsafe_code)]
 
-fn main() {}
+mod cli;
+mod client;
+mod hook;
+mod lint_cmd;
+mod local;
+mod profile_cmd;
+mod render;
+mod repro_cmd;
+mod serial_cmd;
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::fs;
+use std::io::{self, IsTerminal as _, Write as _};
+use std::os::fd::{AsFd as _, BorrowedFd};
+use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use airspace_decl::{RepoDecl, SerialFile, load_repo};
+use airspace_model::{
+    IdSource as _, RequestKind, ThreadRange, WallIds, parse_duration, parse_size,
+};
+use airspace_proto::{
+    ExitCode, GateResult, Guard, LintFinding, Message, Outcome, PROTOCOL, Request, Response,
+    RunResult, Severity, Threads,
+};
+use airspace_term::{Level, render_guard, render_progress};
+use clap::Parser as _;
+use clap::error::ErrorKind;
+use serde::Serialize;
+
+use crate::cli::{Cli, Command as Verb, GateArgs, GuardArg, HookCommand, PrintLogs, RunArgs};
+use crate::client::{Conn, Connect};
+use crate::local::{LocalEvents, Paths};
+
+#[derive(Debug)]
+pub struct Failure {
+    pub code: ExitCode,
+    pub message: String,
+}
+
+impl Failure {
+    pub fn new(code: ExitCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn usage(message: impl Into<String>) -> Self {
+        Self::new(ExitCode::Usage, message)
+    }
+}
+
+pub type Done = Result<ExitCode, Failure>;
+
+pub struct Ctx {
+    pub json: bool,
+    pub socket: PathBuf,
+    pub paths: Paths,
+    pub cwd: PathBuf,
+    pub out_level: Level,
+    pub err_level: Level,
+}
+
+fn env_var(name: &str) -> Option<OsString> {
+    std::env::var_os(name)
+}
+
+impl Ctx {
+    pub fn connect(&self) -> Result<Connect, Failure> {
+        let connect = client::connect(&self.socket)?;
+        if let Connect::Ready(conn) = &connect {
+            conn.warn_version();
+        }
+        Ok(connect)
+    }
+
+    pub fn unreachable(&self, refusal: &str) -> Failure {
+        Failure::new(
+            ExitCode::DaemonUnreachable,
+            format!("no daemon at {}; {refusal}", self.socket.display()),
+        )
+    }
+
+    /// Answers a query or control request through the daemon, or through the in-process
+    /// engine when no daemon answers; a write made in-process says so on stderr.
+    pub fn request(&self, request: Request) -> Result<Response, Failure> {
+        self.request_from(request).map(|(response, _)| response)
+    }
+
+    /// As [`Ctx::request`], also returning the daemon's version, or `None` when the
+    /// in-process engine answered.
+    pub fn request_from(&self, request: Request) -> Result<(Response, Option<String>), Failure> {
+        let write = airspace_proto::is_write(&Message::Request(request.clone()));
+        match self.connect()? {
+            Connect::Ready(mut conn) => {
+                let response = client::check(client::round_trip(&mut conn, request)?)?;
+                Ok((response, Some(conn.server_version)))
+            }
+            Connect::Unreachable => {
+                let mut engine = local::open_engine(&self.paths)?;
+                let response = client::check(local::control(&mut engine, request)?)?;
+                if write {
+                    eprintln!(
+                        "aspc: no daemon; applied in-process to {}",
+                        self.paths.state_dir.display()
+                    );
+                }
+                Ok((response, None))
+            }
+        }
+    }
+
+    pub fn print_json(&self, value: &impl Serialize) -> Result<(), Failure> {
+        let text = serde_json::to_string(value)
+            .map_err(|error| Failure::new(ExitCode::Internal, error.to_string()))?;
+        println!("{text}");
+        Ok(())
+    }
+
+    /// The repository a verb acts on: `--repo`, else the nearest ancestor holding
+    /// `airspace.toml`, else the git top level, else the working directory.
+    pub fn repo(&self, explicit: Option<&Path>) -> Result<PathBuf, Failure> {
+        if let Some(path) = explicit {
+            return self.cwd.join(path).canonicalize().map_err(|error| {
+                Failure::usage(format!("repository {}: {error}", path.display()))
+            });
+        }
+        if let Some(found) = self
+            .cwd
+            .ancestors()
+            .find(|dir| dir.join(airspace_decl::REPO_FILE).is_file())
+        {
+            return Ok(found.to_path_buf());
+        }
+        let toplevel = Command::new("git")
+            .args(["rev-parse", "--show-toplevel"])
+            .current_dir(&self.cwd)
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| String::from_utf8(output.stdout).ok())
+            .map(|text| PathBuf::from(text.trim_end_matches('\n')));
+        Ok(toplevel.unwrap_or_else(|| self.cwd.clone()))
+    }
+
+    pub fn config(&self) -> Result<airspace_model::MachineConfig, Failure> {
+        local::load_config(&self.paths, &local::host_facts()?)
+    }
+}
+
+fn main() {
+    let args: Vec<OsString> = std::env::args_os().collect();
+    if args.get(1).is_some_and(|arg| arg == "__shim") {
+        std::process::exit(airspace_host::shim_main(args.into_iter().skip(2)));
+    }
+    let cli = match Cli::try_parse_from(&args) {
+        Ok(cli) => cli,
+        Err(error) => {
+            let _ = error.print();
+            if matches!(
+                error.kind(),
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+            ) {
+                std::process::exit(0);
+            }
+            exit(ExitCode::Usage);
+        }
+    };
+    if let Verb::Hook(HookCommand::PreToolUse) = cli.command {
+        hook::pre_tool_use();
+        std::process::exit(0);
+    }
+    let level = |terminal: bool| airspace_term::detect(env_var, terminal);
+    let cwd = match std::env::current_dir() {
+        Ok(cwd) => cwd,
+        Err(error) => fail(&Failure::new(
+            ExitCode::Internal,
+            format!("working directory: {error}"),
+        )),
+    };
+    let ctx = Ctx {
+        json: cli.json,
+        socket: client::socket_path(cli.socket.as_deref(), env_var),
+        paths: Paths::from_env(env_var),
+        cwd,
+        out_level: level(io::stdout().is_terminal()),
+        err_level: level(io::stderr().is_terminal()),
+    };
+    match dispatch(&ctx, cli.command) {
+        Ok(code) => exit(code),
+        Err(failure) => fail(&failure),
+    }
+}
+
+fn exit(code: ExitCode) -> ! {
+    if let Some(slug) = code.slug() {
+        eprintln!("ERROR_CODE={slug}");
+    }
+    let _ = io::stdout().flush();
+    std::process::exit(code.code());
+}
+
+fn fail(failure: &Failure) -> ! {
+    if !failure.message.is_empty() {
+        eprintln!("aspc: {}", failure.message);
+    }
+    exit(failure.code);
+}
+
+fn dispatch(ctx: &Ctx, command: Verb) -> Done {
+    match command {
+        Verb::Run(args) => run(ctx, args),
+        Verb::Gate(args) => gate(ctx, args),
+        Verb::Attach(args) => attach(ctx, &args.id, args.report),
+        Verb::Cancel { id } => cancel(ctx, id),
+        Verb::Status => render::status(ctx),
+        Verb::Queue => render::queue(ctx),
+        Verb::Why { id } => render::why(ctx, id),
+        Verb::Check(args) => render::check(ctx, args.repo.as_deref()),
+        Verb::Lint(args) => lint_cmd::lint(ctx, &args),
+        Verb::Serial(command) => serial_cmd::serial(ctx, command),
+        Verb::Profile(args) => profile_cmd::profile(ctx, args.command),
+        Verb::Repro(args) => repro_cmd::repro(ctx, args),
+        Verb::Doctor => render::doctor(ctx),
+        Verb::Version => render::version(ctx),
+        Verb::Hook(HookCommand::PreToolUse) => Ok(ExitCode::Success),
+    }
+}
+
+fn cancel(ctx: &Ctx, id: String) -> Done {
+    let Connect::Ready(mut conn) = ctx.connect()? else {
+        return Err(ctx.unreachable("cancel needs a running daemon"));
+    };
+    let response = client::check(client::round_trip(&mut conn, Request::Cancel { id })?)?;
+    if ctx.json {
+        ctx.print_json(&response)?;
+    } else if let Response::Applied { detail, .. } = &response {
+        println!("{detail}");
+    }
+    Ok(ExitCode::Success)
+}
+
+pub struct StdHandles {
+    stdin: io::Stdin,
+    stdout: io::Stdout,
+    stderr: io::Stderr,
+}
+
+impl StdHandles {
+    fn new() -> Self {
+        Self {
+            stdin: io::stdin(),
+            stdout: io::stdout(),
+            stderr: io::stderr(),
+        }
+    }
+
+    fn fds(&self) -> [BorrowedFd<'_>; 3] {
+        [self.stdin.as_fd(), self.stdout.as_fd(), self.stderr.as_fd()]
+    }
+}
+
+pub enum Stream<'a> {
+    Daemon {
+        conn: Conn,
+        socket: PathBuf,
+        grace: Duration,
+        stdio: Option<StdHandles>,
+    },
+    Local(LocalEvents<'a>),
+}
+
+impl Stream<'_> {
+    pub fn daemon(ctx: &Ctx, conn: Conn, stdio: Option<StdHandles>) -> Self {
+        let grace = ctx
+            .config()
+            .map_or(Duration::from_secs(30), |config| config.queue.client_grace);
+        Self::Daemon {
+            conn,
+            socket: ctx.socket.clone(),
+            grace,
+            stdio,
+        }
+    }
+
+    fn next(&mut self, id: Option<&str>) -> Result<Option<Message>, Failure> {
+        match self {
+            Self::Local(events) => events.next(),
+            Self::Daemon {
+                conn,
+                socket,
+                grace,
+                stdio,
+            } => loop {
+                match conn.recv() {
+                    Ok(Some(message)) => return Ok(Some(message)),
+                    Ok(None) => {}
+                    Err(error) if client::is_disconnect(&error) => {}
+                    Err(error) => {
+                        return Err(Failure::new(
+                            ExitCode::Internal,
+                            format!("daemon connection: {error}"),
+                        ));
+                    }
+                }
+                let Some(id) = id else {
+                    return Err(Failure::new(
+                        ExitCode::Internal,
+                        "daemon closed the connection before accepting the request",
+                    ));
+                };
+                eprintln!("aspc: {id} lost the daemon; reattaching");
+                *conn = client::reattach(socket, id, *grace, stdio.as_ref().map(StdHandles::fds))?;
+            },
+        }
+    }
+
+    fn query(&mut self, request: Request) -> Result<Response, Failure> {
+        match self {
+            Self::Local(events) => client::check(local::control(events.engine, request)?),
+            Self::Daemon { socket, .. } => match client::connect(socket)? {
+                Connect::Ready(mut conn) => client::check(client::round_trip(&mut conn, request)?),
+                Connect::Unreachable => Err(Failure::new(
+                    ExitCode::DaemonUnreachable,
+                    "daemon stopped answering",
+                )),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SerialWrite {
+    No,
+    Yes,
+    /// Re-attached: write only proposals the daemon is not keeping as pending for this gate.
+    Unclaimed,
+}
+
+pub struct Follow {
+    pub print_logs: PrintLogs,
+    pub report: Option<PathBuf>,
+    pub serial: SerialWrite,
+    pub extra_lint: Vec<LintFinding>,
+    pub lint_fails: bool,
+    pub prove: Option<(u32, Option<u64>)>,
+    /// `run` leaves stdout to the command, so its events are never printed as JSON.
+    pub json_events: bool,
+}
+
+impl Follow {
+    pub fn plain(print_logs: PrintLogs, report: Option<PathBuf>) -> Self {
+        Self {
+            print_logs,
+            report,
+            serial: SerialWrite::No,
+            extra_lint: Vec::new(),
+            lint_fails: false,
+            prove: None,
+            json_events: true,
+        }
+    }
+}
+
+/// Follows one request's event stream to its terminal event, printing progress, and maps
+/// the result to the exit code of the verb that submitted it.
+pub fn follow(ctx: &Ctx, stream: &mut Stream<'_>, options: &Follow) -> Done {
+    let mut id: Option<String> = None;
+    loop {
+        let Some(message) = stream.next(id.as_deref())? else {
+            return Err(Failure::new(
+                ExitCode::Internal,
+                "the request's event stream ended without a result",
+            ));
+        };
+        let Message::Response(response) = message else {
+            continue;
+        };
+        match response {
+            Response::Accepted { id: accepted, .. } => {
+                if id.is_none()
+                    && let Some((runs, seed)) = options.prove
+                {
+                    announce_seeds(stream, &accepted, runs, seed);
+                }
+                id = Some(accepted);
+            }
+            Response::Error { code, message } => {
+                return Err(client::error_failure(&code, &message));
+            }
+            Response::GateFinished { result, .. } => {
+                return finish_gate(ctx, stream, *result, options);
+            }
+            Response::RunFinished {
+                id,
+                outcome,
+                exit_code,
+                waited_ms,
+                wall_ms,
+                peak_bytes,
+            } => {
+                let result = RunResult {
+                    proto: PROTOCOL,
+                    id,
+                    outcome,
+                    exit_code,
+                    waited_ms,
+                    wall_ms,
+                    peak_bytes,
+                };
+                return finish_run(&result, options.report.as_deref());
+            }
+            event => {
+                if ctx.json && options.json_events && is_gate_event(&event) {
+                    ctx.print_json(&event)?;
+                }
+                if let Some(line) = render_progress(&event, ctx.err_level) {
+                    eprintln!("{line}");
+                }
+            }
+        }
+    }
+}
+
+fn is_gate_event(event: &Response) -> bool {
+    matches!(
+        event,
+        Response::Queued { .. }
+            | Response::Started { .. }
+            | Response::Shard { .. }
+            | Response::Preempted { .. }
+    )
+}
+
+fn announce_seeds(stream: &mut Stream<'_>, id: &str, runs: u32, seed: Option<u64>) {
+    let base = seed.or_else(
+        || match stream.query(Request::GateDetail { id: id.into() }) {
+            Ok(Response::GateDetail(detail)) => Some(detail.seed),
+            _ => None,
+        },
+    );
+    if let Some(base) = base {
+        let seeds: Vec<String> = (0..runs)
+            .map(|run| base.wrapping_add(u64::from(run)).to_string())
+            .collect();
+        eprintln!("aspc: prove {id} seeds {}", seeds.join(", "));
+    }
+}
+
+fn finish_run(result: &RunResult, report: Option<&Path>) -> Done {
+    if let Some(path) = report {
+        write_report(path, result)?;
+    }
+    if result.outcome == Outcome::Queued {
+        println!("{}", result.id);
+    }
+    Ok(run_exit(result.outcome, result.exit_code))
+}
+
+pub fn run_exit(outcome: Outcome, exit_code: i32) -> ExitCode {
+    match outcome {
+        Outcome::Passed => ExitCode::Success,
+        Outcome::Queued => ExitCode::Queued,
+        Outcome::Preempted => ExitCode::Preempted,
+        Outcome::Cancelled => ExitCode::Cancelled,
+        Outcome::Deadline => ExitCode::Deadline,
+        _ => match exit_code {
+            125 => ExitCode::SpawnFailed,
+            126 => ExitCode::NotExecutable,
+            127 => ExitCode::NotFound,
+            0 if outcome == Outcome::Error => ExitCode::Internal,
+            code => ExitCode::Command(code),
+        },
+    }
+}
+
+fn finish_gate(
+    ctx: &Ctx,
+    stream: &mut Stream<'_>,
+    mut result: GateResult,
+    options: &Follow,
+) -> Done {
+    let added_errors = merge_lint(&mut result.lint, &options.extra_lint);
+    if options.lint_fails && added_errors && result.outcome == Outcome::Passed {
+        result.outcome = Outcome::Failed;
+        result.exit_code = 1;
+    }
+    let write = match options.serial {
+        SerialWrite::No => false,
+        SerialWrite::Yes => true,
+        SerialWrite::Unclaimed => !pending_for_gate(stream, &result),
+    };
+    if write && !result.serial_written && !result.serial_proposals.is_empty() {
+        let added = append_proposals(&result)?;
+        result.serial_written = true;
+        eprintln!(
+            "aspc: gate {} {added} serial proposal(s) written to {}",
+            result.id,
+            Path::new(&result.repo)
+                .join(airspace_decl::SERIAL_FILE)
+                .display()
+        );
+    }
+    for step in &result.steps {
+        for guard in &step.guard {
+            eprintln!("{}", render_guard(&result.id, guard, ctx.err_level));
+        }
+    }
+    print_logs(&result, options.print_logs);
+    if let Some(line) = render_progress(
+        &Response::GateFinished {
+            id: result.id.clone(),
+            result: Box::new(result.clone()),
+        },
+        ctx.err_level,
+    ) {
+        eprintln!("{line}");
+    }
+    if ctx.json {
+        ctx.print_json(&result)?;
+    }
+    if let Some(path) = &options.report {
+        write_report(path, &result)?;
+    }
+    let code = gate_exit(&result, options.prove.is_some());
+    if code == ExitCode::Queued && !ctx.json {
+        println!("{}", result.id);
+    }
+    Ok(code)
+}
+
+fn merge_lint(lint: &mut Vec<LintFinding>, extra: &[LintFinding]) -> bool {
+    let mut added_errors = false;
+    for finding in extra {
+        if !lint.contains(finding) {
+            added_errors |= finding.severity == Severity::Error;
+            lint.push(finding.clone());
+        }
+    }
+    added_errors
+}
+
+fn pending_for_gate(stream: &mut Stream<'_>, result: &GateResult) -> bool {
+    match stream.query(Request::GateDetail {
+        id: result.id.clone(),
+    }) {
+        Ok(Response::GateDetail(detail)) => result.serial_proposals.iter().any(|proposal| {
+            detail
+                .proposals
+                .iter()
+                .any(|pending| pending.step == proposal.step && pending.unit == proposal.unit)
+        }),
+        _ => true,
+    }
+}
+
+/// Appends the result's serial proposals to `airspace.serial.toml`, keeping every comment
+/// and existing entry; returns how many were new.
+pub fn append_proposals(result: &GateResult) -> Result<usize, Failure> {
+    let repo = Path::new(&result.repo);
+    let mut serial = SerialFile::load(repo).map_err(|error| decl_failure(&error))?;
+    let mut text = String::from("version = 1\n");
+    for proposal in &result.serial_proposals {
+        let since = if is_local_date(&proposal.since) {
+            proposal.since.clone()
+        } else {
+            jiff::ZonedDateTime::now().date().to_string()
+        };
+        text.push_str("[[serial]]\n");
+        for (key, value) in [
+            ("step", Some(&proposal.step)),
+            ("unit", Some(&proposal.unit)),
+            ("reason", Some(&proposal.reason)),
+            ("evidence", Some(&proposal.evidence)),
+            ("note", proposal.note.as_ref()),
+        ] {
+            if let Some(value) = value {
+                let quoted = serde_json::to_string(value)
+                    .map_err(|error| Failure::new(ExitCode::Internal, error.to_string()))?;
+                let _ = writeln!(text, "{key} = {quoted}");
+            }
+        }
+        let _ = writeln!(text, "since = {since}");
+    }
+    let proposals = SerialFile::parse(&text, serial.path())
+        .map_err(|error| Failure::new(ExitCode::Internal, format!("serial proposal: {error}")))?;
+    let added = serial
+        .append(proposals.entries())
+        .map_err(|error| decl_failure(&error))?;
+    if added > 0 {
+        serial.save().map_err(|error| decl_failure(&error))?;
+    }
+    Ok(added)
+}
+
+fn is_local_date(text: &str) -> bool {
+    text.len() == 10 && text.parse::<jiff::civil::Date>().is_ok()
+}
+
+fn print_logs(result: &GateResult, mode: PrintLogs) {
+    if mode == PrintLogs::None {
+        return;
+    }
+    let mut stderr = io::stderr().lock();
+    for step in &result.steps {
+        for shard in &step.shards {
+            let failed = matches!(
+                shard.outcome,
+                Outcome::Failed | Outcome::ResourceInterrupted
+            );
+            if (mode == PrintLogs::Failed && !failed) || shard.log.is_empty() {
+                continue;
+            }
+            let _ = writeln!(
+                stderr,
+                "=== airspace {} shard {}/{} ({} units) ===",
+                step.step,
+                shard.shard,
+                shard.of,
+                shard.units.len()
+            );
+            match fs::read(&shard.log) {
+                Ok(bytes) => {
+                    let _ = stderr.write_all(&bytes);
+                    if bytes.last().is_some_and(|byte| *byte != b'\n') {
+                        let _ = writeln!(stderr);
+                    }
+                }
+                Err(error) => {
+                    let _ = writeln!(stderr, "aspc: {}: {error}", shard.log);
+                }
+            }
+        }
+    }
+}
+
+pub fn gate_exit(result: &GateResult, prove: bool) -> ExitCode {
+    match result.outcome {
+        Outcome::Passed => ExitCode::Success,
+        Outcome::Failed | Outcome::Skipped if prove => ExitCode::ProveFailed,
+        Outcome::Failed | Outcome::Skipped => {
+            let step_failed = result
+                .steps
+                .iter()
+                .any(|step| matches!(step.outcome, Outcome::Failed | Outcome::Skipped));
+            let lint_error = result
+                .lint
+                .iter()
+                .any(|finding| finding.severity == Severity::Error);
+            if !step_failed && lint_error {
+                ExitCode::LintFailed
+            } else {
+                ExitCode::GateFailed
+            }
+        }
+        Outcome::ResourceInterrupted => ExitCode::ResourceInterrupted,
+        Outcome::Cancelled => ExitCode::Cancelled,
+        Outcome::Deadline => ExitCode::Deadline,
+        Outcome::Queued => ExitCode::Queued,
+        Outcome::Preempted => ExitCode::Preempted,
+        Outcome::Error => ExitCode::Internal,
+    }
+}
+
+/// Writes through a temporary sibling and a rename, so a reader never sees half a report.
+pub fn write_report(path: &Path, value: &impl Serialize) -> Result<(), Failure> {
+    let failure = |error: &dyn std::fmt::Display| {
+        Failure::new(
+            ExitCode::Internal,
+            format!("report {}: {error}", path.display()),
+        )
+    };
+    let mut bytes = serde_json::to_vec(value).map_err(|error| failure(&error))?;
+    bytes.push(b'\n');
+    let name = path
+        .file_name()
+        .ok_or_else(|| failure(&"not a file path"))?
+        .to_string_lossy();
+    let temporary = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    let write = || -> io::Result<()> {
+        let mut file = fs::File::create(&temporary)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        fs::rename(&temporary, path)
+    };
+    write().map_err(|error| {
+        let _ = fs::remove_file(&temporary);
+        failure(&error)
+    })
+}
+
+pub fn decl_failure(error: &airspace_decl::DeclError) -> Failure {
+    Failure::new(ExitCode::DeclInvalid, error.to_string())
+}
+
+fn gate(ctx: &Ctx, args: GateArgs) -> Done {
+    let repo = ctx.repo(args.repo.as_deref())?;
+    let decl = load_repo(&repo).map_err(|error| decl_failure(&error))?;
+    let name = gate_name(args.name, decl.as_ref())?;
+    let env = gate_env(&args.env, args.env_file.as_deref())?;
+    let deadline_ms = args
+        .deadline
+        .as_deref()
+        .map(|text| {
+            parse_duration(text)
+                .map(millis)
+                .map_err(|error| Failure::usage(format!("--deadline {text}: {error}")))
+        })
+        .transpose()?;
+    let guard = match args.guard {
+        Some(GuardArg::Write) => Guard::Write,
+        Some(GuardArg::Report) => Guard::Report,
+        Some(GuardArg::Off) => Guard::Off,
+        None => match decl
+            .as_ref()
+            .and_then(|decl| decl.defaults.guard)
+            .map_or_else(|| ctx.config().map(|config| config.gate.guard), Ok)?
+        {
+            airspace_model::Guard::Write => Guard::Write,
+            airspace_model::Guard::Report => Guard::Report,
+            airspace_model::Guard::Off => Guard::Off,
+        },
+    };
+    let extra_lint = match &args.base {
+        Some(_) => lint_cmd::untracked_findings(&repo, decl.as_ref())?,
+        None => Vec::new(),
+    };
+    let request = Request::SubmitGate {
+        repo: repo.to_string_lossy().into_owned(),
+        gate: name,
+        steps: args.steps,
+        base: args.base,
+        env,
+        fallback_argv: (!args.command.is_empty()).then_some(args.command),
+        fail_fast: args.fail_fast,
+        deadline_ms,
+        guard,
+        label: args.label,
+        client: args.client,
+    };
+    let options = Follow {
+        print_logs: args.print_logs,
+        report: args.report,
+        serial: if guard == Guard::Write {
+            SerialWrite::Yes
+        } else {
+            SerialWrite::No
+        },
+        extra_lint,
+        lint_fails: decl
+            .as_ref()
+            .is_some_and(|decl| decl.lint.gate == airspace_decl::LintGate::Fail),
+        prove: None,
+        json_events: true,
+    };
+    submit_streaming(ctx, request, &options, args.no_local)
+}
+
+/// Sends a gate, repro or prove request to the daemon, or runs it on the in-process engine
+/// when no daemon answers and `no_local` is unset, and follows it to its result.
+pub fn submit_streaming(ctx: &Ctx, request: Request, options: &Follow, no_local: bool) -> Done {
+    match ctx.connect()? {
+        Connect::Ready(mut conn) => {
+            conn.send(&Message::Request(request)).map_err(|error| {
+                Failure::new(ExitCode::Internal, format!("daemon connection: {error}"))
+            })?;
+            let mut stream = Stream::daemon(ctx, conn, None);
+            follow(ctx, &mut stream, options)
+        }
+        Connect::Unreachable if no_local => {
+            Err(ctx.unreachable("--no-local refuses the in-process engine"))
+        }
+        Connect::Unreachable => {
+            let mut engine = local::open_engine(&ctx.paths)?;
+            let mut stream = Stream::Local(local::submit(&mut engine, request)?);
+            follow(ctx, &mut stream, options)
+        }
+    }
+}
+
+fn gate_name(name: Option<String>, decl: Option<&RepoDecl>) -> Result<String, Failure> {
+    if let Some(name) = name {
+        return Ok(name);
+    }
+    let Some(decl) = decl else {
+        return Ok("default".into());
+    };
+    if decl.gates.contains_key("default") {
+        return Ok("default".into());
+    }
+    let mut gates = decl.gates.keys();
+    match (gates.next(), gates.next()) {
+        (Some(only), None) => Ok(only.clone()),
+        (None, _) => Err(Failure::usage(format!(
+            "{} declares no gates",
+            decl.file.display()
+        ))),
+        _ => Err(Failure::usage(format!(
+            "{} declares several gates and none is named default; name one",
+            decl.file.display()
+        ))),
+    }
+}
+
+fn gate_env(pairs: &[String], file: Option<&Path>) -> Result<BTreeMap<String, String>, Failure> {
+    let mut env = BTreeMap::new();
+    if let Some(file) = file {
+        let text = fs::read_to_string(file)
+            .map_err(|error| Failure::usage(format!("--env-file {}: {error}", file.display())))?;
+        for (index, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let line = line.strip_prefix("export ").unwrap_or(line);
+            let (key, value) = split_pair(line).ok_or_else(|| {
+                Failure::usage(format!(
+                    "--env-file {}:{}: expected KEY=VALUE",
+                    file.display(),
+                    index + 1
+                ))
+            })?;
+            env.insert(key, value);
+        }
+    }
+    for pair in pairs {
+        let (key, value) = split_pair(pair)
+            .ok_or_else(|| Failure::usage(format!("--env {pair}: expected KEY=VALUE")))?;
+        env.insert(key, value);
+    }
+    Ok(env)
+}
+
+fn split_pair(text: &str) -> Option<(String, String)> {
+    let (key, value) = text.split_once('=')?;
+    let key = key.trim();
+    (!key.is_empty() && !key.contains(char::is_whitespace))
+        .then(|| (key.to_owned(), value.to_owned()))
+}
+
+pub fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn run(ctx: &Ctx, args: RunArgs) -> Done {
+    let threads = match &args.threads {
+        Some(text) => text
+            .parse::<ThreadRange>()
+            .map_err(|error| Failure::usage(format!("--threads {text}: {error}")))?,
+        None => ThreadRange {
+            min: 1,
+            max: std::thread::available_parallelism()
+                .map_or(1, |count| u32::try_from(count.get()).unwrap_or(u32::MAX)),
+        },
+    };
+    let mem_bytes = args
+        .mem
+        .as_deref()
+        .map(|text| {
+            parse_size(text).map_err(|error| Failure::usage(format!("--mem {text}: {error}")))
+        })
+        .transpose()?;
+    if env_var("AIRSPACE_JOB_ID").is_some_and(|value| !value.is_empty()) {
+        return run_direct(&args.command, args.report.as_deref());
+    }
+    let conn = match ctx.connect()? {
+        Connect::Ready(conn) => conn,
+        Connect::Unreachable if args.no_fallback => {
+            return Err(ctx.unreachable("--no-fallback refuses to run the command unmanaged"));
+        }
+        Connect::Unreachable => {
+            eprintln!(
+                "aspc: no daemon at {}; running the command directly, unmanaged",
+                ctx.socket.display()
+            );
+            return run_direct(&args.command, args.report.as_deref());
+        }
+    };
+    let cwd = ctx
+        .cwd
+        .to_str()
+        .ok_or_else(|| Failure::usage("the working directory is not UTF-8"))?
+        .to_owned();
+    let request = Request::SubmitRun {
+        argv: args.command,
+        cwd,
+        env: std::env::vars_os()
+            .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+            .collect(),
+        threads: Threads {
+            min: threads.min,
+            max: threads.max,
+        },
+        mem_bytes,
+        label: args.label,
+        fail_fast: args.fail_fast,
+        preemptible: !args.no_preempt,
+        id: args.id,
+    };
+    follow_with_stdio(ctx, conn, &Message::Request(request), args.report)
+}
+
+fn follow_with_stdio(
+    ctx: &Ctx,
+    mut conn: Conn,
+    message: &Message,
+    report: Option<PathBuf>,
+) -> Done {
+    let stdio = StdHandles::new();
+    conn.send_with_stdio(message, stdio.fds())
+        .map_err(|error| Failure::new(ExitCode::Internal, format!("daemon connection: {error}")))?;
+    let mut stream = Stream::daemon(ctx, conn, Some(stdio));
+    let options = Follow {
+        json_events: false,
+        ..Follow::plain(PrintLogs::Failed, report)
+    };
+    follow(ctx, &mut stream, &options)
+}
+
+fn run_direct(command: &[String], report: Option<&Path>) -> Done {
+    let (program, args) = command
+        .split_first()
+        .ok_or_else(|| Failure::usage("run needs a command after --"))?;
+    let mut child = Command::new(program);
+    child.args(args);
+    let Some(report) = report else {
+        let error = child.exec();
+        return Err(spawn_failure(program, &error));
+    };
+    let started = Instant::now();
+    let status = child
+        .status()
+        .map_err(|error| spawn_failure(program, &error))?;
+    let exit_code = status
+        .code()
+        .or_else(|| status.signal().map(|signal| 128 + signal))
+        .unwrap_or(1);
+    let result = RunResult {
+        proto: PROTOCOL,
+        id: WallIds.request_id(RequestKind::Run).to_string(),
+        outcome: if exit_code == 0 {
+            Outcome::Passed
+        } else {
+            Outcome::Failed
+        },
+        exit_code,
+        waited_ms: 0,
+        wall_ms: millis(started.elapsed()),
+        peak_bytes: 0,
+    };
+    write_report(report, &result)?;
+    Ok(if exit_code == 0 {
+        ExitCode::Success
+    } else {
+        ExitCode::Command(exit_code)
+    })
+}
+
+fn spawn_failure(program: &str, error: &io::Error) -> Failure {
+    let code = match error.kind() {
+        io::ErrorKind::NotFound => ExitCode::NotFound,
+        io::ErrorKind::PermissionDenied => ExitCode::NotExecutable,
+        _ => ExitCode::SpawnFailed,
+    };
+    Failure::new(code, format!("{program}: {error}"))
+}
+
+fn attach(ctx: &Ctx, id: &str, report: Option<PathBuf>) -> Done {
+    let Connect::Ready(mut conn) = ctx.connect()? else {
+        return Err(ctx.unreachable("attach needs a running daemon"));
+    };
+    let message = Message::Request(Request::Attach { id: id.to_owned() });
+    if id.starts_with("r-") {
+        return follow_with_stdio(ctx, conn, &message, report);
+    }
+    conn.send(&message)
+        .map_err(|error| Failure::new(ExitCode::Internal, format!("daemon connection: {error}")))?;
+    let mut stream = Stream::daemon(ctx, conn, None);
+    let options = Follow {
+        serial: SerialWrite::Unclaimed,
+        ..Follow::plain(PrintLogs::Failed, report)
+    };
+    follow(ctx, &mut stream, &options)
+}

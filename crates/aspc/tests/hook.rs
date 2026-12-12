@@ -1,0 +1,189 @@
+use std::io::Write as _;
+use std::process::{Command, Output, Stdio};
+
+use proptest::prelude::*;
+use serde_json::{Value, json};
+
+fn hook_with(input: &str, configure: impl FnOnce(&mut Command)) -> Output {
+    let dir = tempfile::tempdir().unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_aspc"));
+    command
+        .args(["hook", "pre-tool-use"])
+        .env("AIRSPACE_CONFIG", dir.path().join("machine.toml"))
+        .env("AIRSPACE_STATE_DIR", dir.path().join("state"))
+        .env("AIRSPACE_SOCKET", dir.path().join("missing.sock"))
+        .env_remove("AIRSPACE_NO_ROUTE")
+        .env_remove("AIRSPACE_JOB_ID")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure(&mut command);
+    let mut child = command.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let _ = stdin.write_all(input.as_bytes());
+    drop(stdin);
+    child.wait_with_output().unwrap()
+}
+
+fn hook(input: &str) -> Output {
+    hook_with(input, |_| {})
+}
+
+fn bash(tool_input: &Value) -> String {
+    json!({
+        "session_id": "s",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": tool_input,
+    })
+    .to_string()
+}
+
+fn rewritten(output: &Output) -> Value {
+    assert_eq!(output.status.code(), Some(0));
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn assert_silent(output: &Output) {
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+}
+
+#[test]
+fn rewrites_cargo_test_inside_a_cd_chain() {
+    let output = hook(&bash(&json!({"command": "cd crates/x && cargo test -p x"})));
+    assert_eq!(
+        rewritten(&output),
+        json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "updatedInput": {"command": "cd crates/x && aspc run -- cargo test -p x"}
+            }
+        })
+    );
+}
+
+#[test]
+fn keeps_pipes_and_routes_only_the_heavy_side() {
+    let output = hook(&bash(
+        &json!({"command": "go test ./... 2>&1 | grep -v ok | head"}),
+    ));
+    assert_eq!(
+        rewritten(&output)["hookSpecificOutput"]["updatedInput"]["command"],
+        "aspc run -- go test ./... 2>&1 | grep -v ok | head"
+    );
+}
+
+#[test]
+fn preserves_every_other_tool_input_field() {
+    let output = hook(&bash(&json!({
+        "command": "make -j8",
+        "description": "Build everything",
+        "timeout": 600_000,
+        "run_in_background": false
+    })));
+    let value = rewritten(&output);
+    assert_eq!(
+        value["hookSpecificOutput"]["updatedInput"],
+        json!({
+            "command": "aspc run -- make -j8",
+            "description": "Build everything",
+            "timeout": 600_000,
+            "run_in_background": false
+        })
+    );
+    assert_eq!(value.as_object().unwrap().len(), 1);
+    assert!(
+        value["hookSpecificOutput"]
+            .get("permissionDecision")
+            .is_none()
+    );
+}
+
+#[test]
+fn passes_through_background_heredoc_substitution_and_routed_commands() {
+    for command in [
+        "cargo test &",
+        "nohup make all",
+        "cat <<'EOF' | cargo test\nx\nEOF",
+        "cargo test $(git diff --name-only)",
+        "cargo test `cat args`",
+        "aspc run -- cargo test",
+        "AIRSPACE_NO_ROUTE=1 cargo test",
+        "cargo build --help",
+        "cargo test 'unbalanced",
+        "ls -la",
+    ] {
+        let output = hook(&bash(&json!({"command": command})));
+        assert_silent(&output);
+    }
+}
+
+#[test]
+fn environment_switches_turn_routing_off() {
+    let input = bash(&json!({"command": "cargo test"}));
+    assert_silent(&hook_with(&input, |command| {
+        command.env("AIRSPACE_NO_ROUTE", "1");
+    }));
+    assert_silent(&hook_with(&input, |command| {
+        command.env("AIRSPACE_JOB_ID", "j-0001");
+    }));
+    let routed = hook_with(&input, |command| {
+        command.env("AIRSPACE_NO_ROUTE", "0");
+    });
+    assert_eq!(
+        rewritten(&routed)["hookSpecificOutput"]["updatedInput"]["command"],
+        "aspc run -- cargo test"
+    );
+}
+
+fn with_config(text: &str, input: &str) -> Output {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("machine.toml");
+    std::fs::write(&config, text).unwrap();
+    hook_with(input, |command| {
+        command.env("AIRSPACE_CONFIG", &config);
+    })
+}
+
+#[test]
+fn route_config_disables_or_replaces_the_heavy_list() {
+    let input = bash(&json!({"command": "cargo test && just ci"}));
+    assert_silent(&with_config("[route]\nenabled = false\n", &input));
+    let output = with_config("[route]\nheavy = [\"just ci\"]\n", &input);
+    assert_eq!(
+        rewritten(&output)["hookSpecificOutput"]["updatedInput"]["command"],
+        "cargo test && aspc run -- just ci"
+    );
+}
+
+#[test]
+fn malformed_or_foreign_input_prints_nothing() {
+    for input in [
+        String::new(),
+        "not json".to_owned(),
+        "[1,2]".to_owned(),
+        json!({"tool_name": "Bash"}).to_string(),
+        json!({"tool_name": "Bash", "tool_input": {"command": 3}}).to_string(),
+        json!({"tool_name": "Edit", "tool_input": {"command": "cargo test"}}).to_string(),
+    ] {
+        assert_silent(&hook(&input));
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 48, ..ProptestConfig::default() })]
+
+    #[test]
+    fn arbitrary_commands_never_fail_the_hook(command in "\\PC{0,120}") {
+        let output = hook(&bash(&json!({"command": command, "description": "d"})));
+        prop_assert_eq!(output.status.code(), Some(0));
+        let text = String::from_utf8_lossy(&output.stdout);
+        prop_assert!(!text.contains("permissionDecision"));
+        if !text.is_empty() {
+            let value: Value = serde_json::from_str(&text).unwrap();
+            prop_assert_eq!(&value["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+            prop_assert_eq!(&value["hookSpecificOutput"]["updatedInput"]["description"], "d");
+        }
+    }
+}
