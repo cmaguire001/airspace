@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::io::{BufRead as _, BufReader, ErrorKind, Read as _, Write as _};
 use std::ops::Index;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -919,6 +919,7 @@ fn attach_reports_the_real_exit_status_of_a_shard_that_outlived_a_killed_daemon(
 fn a_hello_with_protocol_2_is_refused_and_aspc_exits_78() {
     let fixture = Fixture::new();
     let _daemon = fixture.daemon();
+    let timeout = Duration::from_secs(5);
     let hello = |proto: u32| {
         format!(
             "{{\"type\":\"hello\",\"proto\":{proto},\"client\":\"aspc\",\"client_version\":\"0.1.0\"}}\n"
@@ -926,36 +927,59 @@ fn a_hello_with_protocol_2_is_refused_and_aspc_exits_78() {
     };
 
     let mut raw = UnixStream::connect(fixture.socket()).unwrap();
+    raw.set_read_timeout(Some(timeout)).unwrap();
     raw.write_all(hello(2).as_bytes()).unwrap();
     let mut reader = BufReader::new(raw);
     let mut line = String::new();
-    reader.read_line(&mut line).unwrap();
+    reader
+        .read_line(&mut line)
+        .expect("reading the daemon's protocol 2 refusal");
     let reply = json(&line);
     assert_eq!(reply["type"].text(), "error");
     assert_eq!(reply["code"].text(), "version_skew");
     assert_ne!(reply["message"].text(), "");
-    let mut rest = Vec::new();
-    reader.read_to_end(&mut rest).unwrap();
-    assert!(
-        rest.is_empty(),
-        "the server kept talking after refusing: {rest:?}"
+    let mut trailing = [0];
+    assert_eq!(
+        reader
+            .read(&mut trailing)
+            .expect("waiting for the daemon to close the refused connection"),
+        0,
+        "the server kept talking after refusing"
     );
 
     let proxy_path = fixture.path("proxy.sock");
     let listener = UnixListener::bind(&proxy_path).unwrap();
+    listener.set_nonblocking(true).unwrap();
     let daemon_socket = fixture.socket();
     let proxy = thread::spawn(move || {
-        let (client, _) = listener.accept().unwrap();
+        let started = Instant::now();
+        let client = loop {
+            match listener.accept() {
+                Ok((client, _)) => break client,
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    assert!(
+                        started.elapsed() < timeout,
+                        "timed out waiting for aspc to connect to the protocol proxy"
+                    );
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => panic!("accepting the aspc protocol proxy connection: {err}"),
+            }
+        };
+        client.set_read_timeout(Some(timeout)).unwrap();
         let mut from_client = String::new();
         BufReader::new(client.try_clone().unwrap())
             .read_line(&mut from_client)
-            .unwrap();
+            .expect("reading the aspc hello on the protocol proxy");
         let mut upstream = UnixStream::connect(daemon_socket).unwrap();
+        upstream.set_read_timeout(Some(timeout)).unwrap();
         upstream
             .write_all(from_client.replace("\"proto\":1", "\"proto\":2").as_bytes())
             .unwrap();
         let mut reply = String::new();
-        BufReader::new(upstream).read_line(&mut reply).unwrap();
+        BufReader::new(upstream)
+            .read_line(&mut reply)
+            .expect("reading the daemon's refusal on the protocol proxy");
         (&client).write_all(reply.as_bytes()).unwrap();
         from_client
     });
