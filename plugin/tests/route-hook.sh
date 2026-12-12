@@ -4,6 +4,7 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 route="$here/../hooks/route.sh"
 work=$(mktemp -d)
+trap 'rm -r -- "$work"' EXIT
 fail=0
 
 check() {
