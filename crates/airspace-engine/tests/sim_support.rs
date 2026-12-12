@@ -96,6 +96,13 @@ impl Sim {
         &self,
         spawner: Arc<dyn airspace_host::Spawner>,
     ) -> Result<Engine, airspace_engine::EngineError> {
+        Engine::open(EngineDeps {
+            spawner,
+            ..self.deps()
+        })
+    }
+
+    pub fn deps(&self) -> EngineDeps {
         let text = fs::read_to_string(&self.config).ok();
         let facts = Self::facts();
         let mut config =
@@ -106,7 +113,7 @@ impl Sim {
         if config.enforcement.conflicts == default_config.enforcement.conflicts {
             config.enforcement.conflicts.clear();
         }
-        Engine::open(EngineDeps {
+        EngineDeps {
             state_dir: self.state.clone(),
             config_path: self.config.clone(),
             config,
@@ -116,13 +123,13 @@ impl Sim {
                 .groups
                 .clone()
                 .map(|groups| groups as Arc<dyn airspace_host::Cgroups>),
-            spawner,
+            spawner: self.spawner.clone(),
             ports: self.ports.clone(),
             ids: self.ids.clone(),
             go: Arc::new(NoGo),
             in_process: false,
             zone: TimeZone::UTC,
-        })
+        }
     }
 
     pub fn tick(&self, engine: &mut Engine, ms: u64) {
