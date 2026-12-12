@@ -8,7 +8,7 @@ fail() {
 
 is_session() {
     [[ -O $1 && -S $1/aspc.sock && -f $1/aspc.path && -f $1/machine.toml ]] &&
-        python3 - "$1/aspc.sock" <<'PY'
+        python3 -I - "$1/aspc.sock" <<'PY'
 import socket
 import sys
 
