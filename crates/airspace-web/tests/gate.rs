@@ -914,6 +914,83 @@ fn a_growing_tail_is_capped_at_262144_bytes_on_a_line_boundary() {
     assert!(!body.contains("first"));
 }
 
+fn lossy_window(bytes_read: u32) -> String {
+    format!("\u{FFFD}{}", "x".repeat(bytes_read as usize - 1))
+}
+
+#[test]
+fn a_continued_read_advances_by_the_bytes_asked_for_not_the_decoded_length() {
+    let id = "g-t26";
+    let detail = fixture(id, |_| {});
+    let query = [("step", "go"), ("shard", "5")];
+    let backend = ScriptedBackend::script([
+        detail_read(id, &detail),
+        probe(id, 5, 6),
+        tail_read(id, 5, 0, "first\n", 6),
+        detail_read(id, &detail),
+        (
+            log_request(id, "go", 5, 6, WINDOW),
+            chunk(id, 5, 6, &lossy_window(WINDOW), false, 2_000_000),
+        ),
+        detail_read(id, &detail),
+        (
+            log_request(id, "go", 5, 6 + u64::from(WINDOW), WINDOW),
+            chunk(
+                id,
+                5,
+                6 + u64::from(WINDOW),
+                "tail\n",
+                true,
+                6 + u64::from(WINDOW) + 5,
+            ),
+        ),
+    ]);
+    let ctx = ctx_at(NOW);
+    for _ in 0..3 {
+        try_render(&backend, &ctx, id, &query).unwrap();
+    }
+    backend.assert_calls(&[
+        Request::GateDetail { id: id.into() },
+        log_request(id, "go", 5, 0, 1),
+        log_request(id, "go", 5, 0, TAIL),
+        Request::GateDetail { id: id.into() },
+        log_request(id, "go", 5, 6, WINDOW),
+        Request::GateDetail { id: id.into() },
+        log_request(id, "go", 5, 6 + u64::from(WINDOW), WINDOW),
+    ]);
+}
+
+#[test]
+fn a_fresh_read_that_stops_short_of_eof_continues_after_the_bytes_asked_for() {
+    let id = "g-t27";
+    let detail = fixture(id, |_| {});
+    let query = [("step", "go"), ("shard", "5")];
+    let backend = ScriptedBackend::script([
+        detail_read(id, &detail),
+        probe(id, 5, 100),
+        (
+            log_request(id, "go", 5, 0, TAIL),
+            chunk(id, 5, 0, &lossy_window(TAIL), false, 1_000_000),
+        ),
+        detail_read(id, &detail),
+        (
+            log_request(id, "go", 5, u64::from(TAIL), WINDOW),
+            chunk(id, 5, u64::from(TAIL), "tail\n", true, u64::from(TAIL) + 5),
+        ),
+    ]);
+    let ctx = ctx_at(NOW);
+    for _ in 0..2 {
+        try_render(&backend, &ctx, id, &query).unwrap();
+    }
+    backend.assert_calls(&[
+        Request::GateDetail { id: id.into() },
+        log_request(id, "go", 5, 0, 1),
+        log_request(id, "go", 5, 0, TAIL),
+        Request::GateDetail { id: id.into() },
+        log_request(id, "go", 5, u64::from(TAIL), WINDOW),
+    ]);
+}
+
 fn list_page(status: airspace_proto::StatusDoc) -> Page {
     let backend: Arc<dyn Backend> = Arc::new(ScriptedBackend::default());
     let snapshot = Snapshot {
