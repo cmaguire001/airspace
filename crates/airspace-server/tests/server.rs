@@ -801,15 +801,17 @@ fn start_leaves_a_file_that_is_not_a_socket_and_fails() {
 
 #[test]
 fn start_refuses_a_socket_directory_owned_by_another_uid() {
-    if rustix::process::getuid().is_root() {
+    let dir = Path::new("/");
+    let expected_owner = fs::metadata(dir).unwrap().uid();
+    if rustix::process::getuid().as_raw() == expected_owner {
         return;
     }
     let fixture = Fixture::new();
     let mut config = fixture.server_config();
-    config.socket = PathBuf::from("/airspace-server-test.sock");
+    config.socket = dir.join("airspace-server-test.sock");
     let error = start(config, fixture.engine()).err().unwrap();
     assert!(
-        matches!(error, ServeError::ForeignDirectory { ref path, owner: 0 } if path == Path::new("/")),
+        matches!(error, ServeError::ForeignDirectory { ref path, owner } if path == dir && owner == expected_owner),
         "{error}"
     );
 }
