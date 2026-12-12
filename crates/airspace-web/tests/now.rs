@@ -227,6 +227,75 @@ fn a_gate_row_carries_a_limit_stepper_and_cancel_with_their_commands() {
     assert_eq!(only_control(all[1], "cancel").command, "aspc cancel g-7f3a");
 }
 
+fn element_with<'a>(html: &'a str, needle: &str) -> &'a str {
+    let position = html.find(needle).unwrap_or_else(|| panic!("{needle}"));
+    let start = html[..position].rfind('<').unwrap();
+    let name: String = html[start + 1..]
+        .chars()
+        .take_while(char::is_ascii_alphanumeric)
+        .collect();
+    let open = format!("<{name}");
+    let close = format!("</{name}>");
+    let mut depth = 0;
+    let mut at = start;
+    loop {
+        let next_open = html[at..].find(&open).map(|i| at + i);
+        let next_close = at + html[at..].find(&close).unwrap();
+        match next_open {
+            Some(i) if i < next_close => {
+                depth += 1;
+                at = i + open.len();
+            }
+            _ => {
+                depth -= 1;
+                at = next_close + close.len();
+                if depth == 0 {
+                    return &html[start..at];
+                }
+            }
+        }
+    }
+}
+
+fn text_outside_buttons(element: &str) -> String {
+    let mut rest = element;
+    let mut outside = String::new();
+    while let Some(start) = rest.find("<button") {
+        outside.push_str(&rest[..start]);
+        rest = &rest[start + rest[start..].find("</button>").unwrap() + "</button>".len()..];
+    }
+    outside.push_str(rest);
+    let mut text = String::new();
+    let mut in_tag = false;
+    for c in outside.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            c if !in_tag => text.push(c),
+            _ => {}
+        }
+    }
+    text.trim().to_owned()
+}
+
+#[test]
+fn clicking_the_stepper_label_cannot_post_a_limit_write() {
+    let mut status = status_fixture();
+    status.gates[0].limit = None;
+    let page = page(status);
+    let running = region(&page, "running");
+    for row in rows(&running).into_iter().take(2) {
+        let stepper = element_with(row, r#"data-op="limit""#);
+        assert_eq!(
+            text_outside_buttons(stepper),
+            "",
+            "the label sits outside the element that carries the limit write: {stepper}"
+        );
+        assert_eq!(count(stepper, "<button"), 2, "{stepper}");
+        assert!(row.contains(" threads</span>") || row.contains(" thread</span>"));
+    }
+}
+
 #[test]
 fn a_run_row_shows_the_command_on_one_line_with_cancel_only() {
     let page = page(status_fixture());
