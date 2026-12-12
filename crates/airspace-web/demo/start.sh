@@ -14,8 +14,9 @@ check_body() {
 check_http() {
     local path=$1 expected=$2 received
     shift 2
-    if ! received=$(curl --silent --show-error --noproxy '*' --max-time 12 \
-        --location --max-redirs 1 --output "$demo_dir/http.body" --write-out '%{http_code}' \
+    # A user's curl config can add credentials to the tokenless request.
+    if ! received=$(curl --disable --silent --show-error --noproxy '*' --max-time 12 \
+        --output "$demo_dir/http.body" --write-out '%{http_code}' \
         "$@" "$url$path"); then
         fail "$path: request failed"
     fi
@@ -24,7 +25,8 @@ check_http() {
 
 check_page() {
     local path=$1 fragment=$2
-    check_http "$path" 200
+    shift 2
+    check_http "$path" 200 "$@"
     check_body "$path" "$fragment"
 }
 
@@ -34,21 +36,29 @@ smoke_test() {
     check_body / '8 held for build'
     check_body / '<span class="res">database</span>'
     check_page /gates 'Gates <span class="n">2</span>'
-    check_page /gates/latest 'data-region="timeline"'
+    check_http /gates/latest 302
+    check_page /gates/latest 'data-region="timeline"' --location --max-redirs 1
     check_body /gates/latest 'integration'
-    check_page /profiles 'gaming'
-    check_body /profiles 'away'
+    check_page /profiles 'href="/profiles/gaming" data-profile="gaming"'
+    check_body /profiles 'href="/profiles/away" data-profile="away"'
     check_page /history '22<span>gates this week</span>'
+    check_body /history 'data-cmd="aspc config set memory.mode enforce"'
+    check_body /history '<code>units/slow.sh</code>'
     check_page /assets/app.css '.as.view-only [data-write]'
     check_page /assets/app.js 'const tokenKey = "airspace.token"'
     check_http /api/hold_starts 401 --header 'Content-Type: application/json' --data '{}'
-    jq -e '.code == "token_required"' "$demo_dir/http.body" >/dev/null ||
+    jq -e '. == {code: "token_required", message: "remote writes require the dashboard token"}' \
+        "$demo_dir/http.body" >/dev/null ||
         fail '/api/hold_starts: expected token_required'
+    status_has '.holds.starts == null' || fail '/api/hold_starts: starts were held'
 
     "$demo/seed.sh" idle
     check_page / '<b>Nothing running</b>'
+    status_has '.gates == [] and .running == [] and .queued == []' ||
+        fail 'idle: demo requests still active'
     "$demo/seed.sh" idle "$demo_dir"
-    check_page /gates/latest '<b>No gates running</b>'
+    check_http /gates/latest 302
+    check_page /gates/latest '<b>No gates running</b>' --location --max-redirs 1
 }
 
 cleanup() {
@@ -76,6 +86,11 @@ cleanup() {
     if [[ -n $daemon_pid ]]; then
         kill "$daemon_pid" 2>/dev/null || true
         wait "$daemon_pid" 2>/dev/null || true
+    fi
+    if [[ -S $AIRSPACE_SOCKET ]]; then
+        unlink "$AIRSPACE_SOCKET" || {
+            (( result != 0 )) || result=1
+        }
     fi
     exit "$result"
 }
