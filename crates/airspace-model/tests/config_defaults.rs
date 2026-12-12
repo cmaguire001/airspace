@@ -628,7 +628,7 @@ mod workspace {
         ("airspace-proto", "serde serde_json", ""),
         (
             "airspace-provision",
-            "airspace-decl airspace-host airspace-model",
+            "airspace-decl airspace-model",
             "tempfile",
         ),
         ("airspace-sched", "airspace-model", "proptest"),
