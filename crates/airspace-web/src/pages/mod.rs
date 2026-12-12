@@ -73,14 +73,3 @@ impl From<QueryError> for PageError {
         Self::Backend(error)
     }
 }
-
-fn section(id: &str, text: &str) -> Region {
-    Region {
-        id: id.into(),
-        html: Html::raw(format!(
-            "<section data-region=\"{}\">{}</section>",
-            crate::html::attr(id),
-            Html::text(text),
-        )),
-    }
-}
