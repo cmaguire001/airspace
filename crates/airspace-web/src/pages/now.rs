@@ -114,7 +114,7 @@ pub(crate) fn running_row(gate: &GateSummary, ctx: &Ctx) -> Html {
     let command = attr(&format!("aspc limit {id_word} --threads {limit}"));
     let noun = if limit == 1 { "thread" } else { "threads" };
     let stepper = format!(
-        r#"<span class="stepper" data-op="limit" data-args="{args}" data-cmd="{command}" data-write><button type="button" data-step="-1" data-min="1" aria-label="Fewer threads">{MINUS_ICON}</button><span>{limit} {noun}</span><button type="button" data-step="1" aria-label="More threads">{PLUS_ICON}</button></span>"#
+        r#"<span class="stepper"><span class="ctl" data-op="limit" data-args="{args}" data-cmd="{command}" data-write><button type="button" data-step="-1" data-min="1" aria-label="Fewer threads">{MINUS_ICON}</button><button type="button" data-step="1" aria-label="More threads">{PLUS_ICON}</button></span><span>{limit} {noun}</span></span>"#
     );
     Html::raw(format!(
         r#"<li>{RUN_ICON}<div><div class="head"><b>{}</b><span class="what">{}</span><code class="id"><a href="/gates/{}">{}</a></code>{}</div>{steps}<div class="foot run">{stepper}{}</div></div></li>"#,
