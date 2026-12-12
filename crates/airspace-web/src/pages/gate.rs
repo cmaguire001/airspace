@@ -896,6 +896,17 @@ fn read_chunk(
     }
 }
 
+/// The daemon decodes lossily, so `data.len()` can exceed the bytes read.
+fn next_offset(chunk: &LogChunk, offset: u64, max_bytes: u32) -> u64 {
+    if chunk.eof {
+        offset
+            .saturating_add(chunk.data.len() as u64)
+            .min(chunk.size_bytes)
+    } else {
+        offset.saturating_add(u64::from(max_bytes))
+    }
+}
+
 fn fresh_tail(
     request: &PageRequest<'_>,
     shard: &ShardTimeline,
@@ -910,9 +921,7 @@ fn fresh_tail(
     }
     let offset = size.saturating_sub(u64::from(TAIL_BYTES));
     let chunk = read_chunk(request, shard, id, offset, TAIL_BYTES)?;
-    let end = offset
-        .saturating_add(chunk.data.len() as u64)
-        .min(chunk.size_bytes.max(size));
+    let end = next_offset(&chunk, offset, TAIL_BYTES);
     let mut text = chunk.data;
     if offset > 0 {
         drop_first_line(&mut text);
@@ -935,10 +944,7 @@ fn tail_text(
     if let Some(tail) = slot.as_mut() {
         let chunk = read_chunk(request, shard, &detail.id, tail.end, MAX_LOG_BYTES)?;
         if chunk.size_bytes >= tail.end {
-            tail.end = tail
-                .end
-                .saturating_add(chunk.data.len() as u64)
-                .min(chunk.size_bytes);
+            tail.end = next_offset(&chunk, tail.end, MAX_LOG_BYTES);
             tail.text.push_str(&chunk.data);
             cap_text(&mut tail.text);
             return Ok(tail.text.clone());
