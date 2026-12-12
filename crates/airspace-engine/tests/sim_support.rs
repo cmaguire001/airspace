@@ -97,15 +97,19 @@ impl Sim {
         spawner: Arc<dyn airspace_host::Spawner>,
     ) -> Result<Engine, airspace_engine::EngineError> {
         let text = fs::read_to_string(&self.config).ok();
+        let facts = Self::facts();
+        let mut config =
+            MachineConfig::resolve_with_state_dir(text.as_deref(), &facts, &self.state).unwrap();
+        let default_config =
+            MachineConfig::resolve_with_state_dir(None, &facts, &self.state).unwrap();
+        // The built-in conflict points to a host socket, and config edit tests assert fixture bytes.
+        if config.enforcement.conflicts == default_config.enforcement.conflicts {
+            config.enforcement.conflicts.clear();
+        }
         Engine::open(EngineDeps {
             state_dir: self.state.clone(),
             config_path: self.config.clone(),
-            config: MachineConfig::resolve_with_state_dir(
-                text.as_deref(),
-                &Self::facts(),
-                &self.state,
-            )
-            .unwrap(),
+            config,
             clock: self.clock.clone(),
             host: self.host.clone(),
             cgroups: self
