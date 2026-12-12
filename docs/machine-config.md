@@ -1,0 +1,204 @@
+# Machine config
+
+The machine config is `${AIRSPACE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/airspace/machine.toml}`.
+Every key is optional. A missing file means every default below. `aspc config set KEY VALUE` edits one
+key and keeps the file's comments.
+
+The table below is what `airspaced --print-config` prints for the example host: 32 hardware threads
+and about 60 GiB of memory. Values that are `auto` in the file resolve to the numbers shown here.
+Sizes print as byte counts and durations print in seconds. The printed `token_file` path depends on
+the state directory, so it is shown as `$AIRSPACE_STATE_DIR/dashboard.token`.
+
+Generated with:
+
+```sh
+airspaced --config /path/to/none.toml --state-dir "$AIRSPACE_STATE_DIR" --print-config
+```
+
+```toml
+[cpu]
+headroom_threads = 2
+window = "10s"
+start_charge = "10s"
+
+[memory]
+mode = "shadow"
+desktop_cushion = "4543669903"
+growth_horizon = "5s"
+sample_interval = "0.25s"
+idle_sample_interval = "1s"
+startup_settle = "2s"
+large_cutoff = "8438244106"
+unknown_estimate = "4543669903"
+estimate_percentile = 95
+estimate_margin = "15%"
+estimate_margin_min = "256MiB"
+history_runs = 100
+min_runs_for_tail = 40
+cap_margin = "25%"
+cap_margin_min = "512MiB"
+retry_factor = 1.25
+cap_retries = 1
+
+[pressure]
+window = "2s"
+pause_some = "5%"
+urgent_full = "2%"
+stop_some = "10%"
+stop_windows = 2
+resume_some = "2%"
+resume_windows = 2
+
+[queue]
+backfill_age_limit = "600s"
+client_grace = "30s"
+ready_hold = "120s"
+result_retention = "86400s"
+max_requeues = 3
+
+[profile]
+default = "desk"
+
+[profiles.desk]
+keep_cpus = ""
+max_threads = 30
+margin = "4543669903"
+new_work = "start"
+
+[profiles.desk.priority]
+
+[dashboard]
+enabled = true
+listen = "127.0.0.1:7461"
+lan = ""
+token_file = "$AIRSPACE_STATE_DIR/dashboard.token"
+
+[ports]
+range = "20000-29999"
+
+[resources]
+setup_timeout = "300s"
+teardown_timeout = "120s"
+idle_teardown = "600s"
+
+[gate]
+shard_target = "60s"
+max_shards = 64
+unknown_unit_duration = "5s"
+default_timeout = "1800s"
+guard = "write"
+guard_max_units = 16
+prove_runs = 3
+
+[stop]
+grace = "10s"
+
+[sampler]
+history_interval = "60s"
+rotate_bytes = "64MiB"
+
+[enforcement]
+mode = "auto"
+recheck = "30s"
+
+[[enforcement.conflicts]]
+name = "dp-referee"
+socket = "$XDG_RUNTIME_DIR/dp-referee/dp-referee.sock"
+
+[route]
+enabled = true
+heavy = []
+```
+
+## Keys
+
+Each line gives the meaning of one key. Defaults are in the table above, not repeated here.
+
+### `[cpu]`
+- `headroom_threads`: threads left unused for the desktop; `auto` is `max(1, threads / 16)`.
+- `window`: averaging window for measured busy threads at admission.
+- `start_charge`: how long a started job's threads count against idle before its usage is measured.
+
+### `[memory]`
+- `mode`: `shadow` records memory decisions only; `enforce` makes them and adds per-shard `memory.max` caps.
+- `desktop_cushion`: memory kept free for the desktop; `auto` is `max(2 GiB, 7% of RAM)`.
+- `growth_horizon`: how far ahead memory growth is forecast when deciding a start.
+- `sample_interval`: memory sampling period while jobs start or run.
+- `idle_sample_interval`: memory sampling period when nothing runs.
+- `startup_settle`: time after a start before its memory debit is released, plus two fresh samples.
+- `large_cutoff`: an estimate at or above this counts as a large start; `auto` is `max(4 GiB, 13% of RAM)`.
+- `unknown_estimate`: estimate for a unit with no history; `auto` is `max(1 GiB, 7% of RAM)`.
+- `estimate_percentile`: which percentile of past peaks becomes the estimate once enough runs exist.
+- `estimate_margin`: percentage added on top of the estimate.
+- `estimate_margin_min`: smallest margin added on top of the estimate.
+- `history_runs`: how many past runs of a unit the estimate looks at.
+- `min_runs_for_tail`: runs needed before the percentile is used instead of the largest observed peak.
+- `cap_margin`: percentage added to a memory cap above the estimate.
+- `cap_margin_min`: smallest margin added to a memory cap.
+- `retry_factor`: multiplier applied to a cap when a shard is retried after hitting it.
+- `cap_retries`: how many times a shard may be retried after hitting its memory cap.
+
+### `[pressure]`
+- `window`: length of one pressure reading window.
+- `pause_some`: memory "some" pressure above this pauses new starts.
+- `urgent_full`: memory "full" pressure above this moves to stopping.
+- `stop_some`: memory "some" pressure above this, held for `stop_windows`, stops a job.
+- `stop_windows`: consecutive windows of high pressure needed before a stop.
+- `resume_some`: pressure below this counts as calm.
+- `resume_windows`: consecutive calm windows needed before starts resume.
+
+### `[queue]`
+- `backfill_age_limit`: how long a blocked large entry waits before smaller entries stop jumping ahead of it.
+- `client_grace`: how long a waiting request survives after its caller disconnects.
+- `ready_hold`: how long an admitted `run` request waits for its caller to attach stdio.
+- `result_retention`: how long a finished gate's result is kept for `aspc attach`.
+- `max_requeues`: how many times a shard stopped for pressure or lost may be queued again.
+
+### `[profile]`
+- `default`: the profile used at start and after a timed switch ends.
+
+### `[profiles.desk]`
+- `keep_cpus`: CPU list kept free of airspace work by affinity; empty keeps none.
+- `max_threads`: most threads airspace work may hold together; `auto` is threads minus headroom.
+- `margin`: memory kept free for the desktop; `auto` is the desktop cushion.
+- `new_work`: `start` admits everything that fits; `hold-heavy` and `hold-all` hold new starts.
+- `priority`: a map from a client name or repo base name to `low`, `normal` or `high`; empty here.
+
+### `[dashboard]`
+- `enabled`: whether the dashboard HTTP front end starts.
+- `listen`: the localhost address the dashboard listens on.
+- `lan`: a second address for LAN access; empty means off.
+- `token_file`: where the dashboard write token is stored; defaults to the state directory.
+
+### `[ports]`
+- `range`: TCP port range that port blocks are leased from.
+
+### `[resources]`
+- `setup_timeout`: longest a resource setup hook may run.
+- `teardown_timeout`: longest a resource teardown hook may run.
+- `idle_teardown`: how long an unused pooled instance is kept before teardown.
+
+### `[gate]`
+- `shard_target`: wall time each shard should take when a gate is split.
+- `max_shards`: most shards one step may split into; `auto` is twice the thread count.
+- `unknown_unit_duration`: duration assumed for a unit with no history.
+- `default_timeout`: per-shard-attempt timeout when a step sets none.
+- `guard`: default runtime guard mode (`write`, `report` or `off`).
+- `guard_max_units`: most units re-run alone per step after a parallel failure.
+- `prove_runs`: default number of parallel runs in `aspc serial prove`.
+
+### `[stop]`
+- `grace`: time between SIGTERM and SIGKILL when stopping a job in advisory mode.
+
+### `[sampler]`
+- `history_interval`: period of the `utilisation.jsonl` samples.
+- `rotate_bytes`: size at which an append-only log is rotated.
+
+### `[enforcement]`
+- `mode`: `auto` picks cgroup enforcement when available and no conflict is active; `advisory` and `cgroup` force one.
+- `recheck`: how often the daemon re-evaluates whether it can upgrade to cgroup enforcement.
+- `conflicts`: other schedulers that make airspace stay advisory while their socket accepts connections.
+
+### `[route]`
+- `enabled`: whether the Claude Code hook rewrites heavy commands through `aspc run`.
+- `heavy`: an empty list uses the built-in heavy-command list; a non-empty list replaces it.

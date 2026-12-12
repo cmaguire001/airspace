@@ -1,0 +1,533 @@
+# Contract
+
+This is the published reference for airspace. Consumers (the cc-plugins, reviewdesk and rucode parts)
+build against it. Anything not stated here is not part of the contract. Human-readable output is for
+people and may change; scripts use `--json` or `--report`.
+
+Where this document and the code disagree, the difference is noted in place. The code is the
+authority until the note is resolved.
+
+## Names, paths and environment
+- Binaries: `aspc` (CLI) and `airspaced` (daemon). Both accept the hidden `__shim` subcommand,
+  which is internal.
+- Repo declaration: `airspace.toml` at the repository root (hand-written) and
+  `airspace.serial.toml` beside it (tool-written, committed).
+- Machine config: `${AIRSPACE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/airspace/machine.toml}`.
+  Every key is optional; a missing file means all defaults.
+- State directory: `${AIRSPACE_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/airspace}`, mode
+  0700, holding `engine.lock`, `ledger.jsonl`, `waits.jsonl`, `decisions.jsonl`,
+  `utilisation.jsonl`, `estimates.json`, `dashboard.token` (0600, only once minted) and
+  `runs/<request-id>/` (shard logs, exit files, and `manifest.json`: every shard's units, rendered
+  environment, port blocks and seed, which `aspc repro` reads).
+- Socket: `${AIRSPACE_SOCKET:-$XDG_RUNTIME_DIR/airspace/aspc.sock}`; when `XDG_RUNTIME_DIR` is unset,
+  `/run/user/<uid>/airspace/aspc.sock`. The directory is 0700 and owned by the user; the socket is
+  0600; the server rejects a peer whose SO_PEERCRED (the kernel-reported user ID of the connecting
+  process) differs from the daemon's own.
+- systemd user unit: `airspace.service` (from `packaging/airspace.service`): `Type=simple`,
+  `ExecStart=%h/.local/bin/airspaced`, `Delegate=yes`, `KillMode=process` (shims and their jobs
+  outlive a daemon restart and are re-adopted), `Restart=on-failure`, `RuntimeDirectory=airspace`,
+  `RuntimeDirectoryPreserve=yes`, `WantedBy=default.target`. No `ManagedOOM*` settings in this part.
+- Installer: `packaging/install.sh [--enable]` builds release binaries, copies them to
+  `~/.local/bin/`, installs the unit to `~/.config/systemd/user/`, writes no machine config, runs
+  `systemctl --user daemon-reload`, and enables and starts the unit only with `--enable`.
+  `packaging/uninstall.sh` stops, disables and removes them.
+- Environment read by `aspc`: `AIRSPACE_SOCKET`, `AIRSPACE_STATE_DIR`, `AIRSPACE_CONFIG`,
+  `AIRSPACE_NO_ROUTE=1` (the hook rewrites nothing), `AIRSPACE_JOB_ID` (set inside every job; the
+  hook rewrites nothing and `aspc run` executes directly, so nested work is never queued twice).
+
+## Cutover handshake (conflicting scheduler)
+- `[enforcement] mode = "auto"` (default) chooses `cgroup` only when the daemon's own cgroup has
+  `cpu memory pids` in `cgroup.controllers`, it can create child groups, and no entry of
+  `[[enforcement.conflicts]]` is active; otherwise `advisory`, with the reason shown in `status` and
+  `doctor`.
+- A conflict is active when its `socket` accepts a connection. Default entry: `name = "dp-referee"`,
+  `socket = "$XDG_RUNTIME_DIR/dp-referee/dp-referee.sock"`.
+- The daemon rechecks every `[enforcement] recheck` (30 s) and upgrades advisory to cgroup for new
+  jobs when the conflict clears; it never downgrades running jobs. airspace never reads or writes
+  any cgroup outside its own service subtree (`agents.slice` and its children are never touched).
+- Cutover order for the cc-plugins part: run `packaging/install.sh --enable` (daemon starts
+  advisory because the referee answers); switch dp to `aspc`; stop and disable `dp-referee.service`;
+  `aspc doctor` then reports `enforcement: cgroup` within one recheck interval.
+
+## aspc verbs
+Global flags on every verb: `--json`, `--socket <path>`. Durations use jiff's friendly format with
+units up to hours (`90s`, `10m`, `1h30m`, `250ms`); sizes accept `512MiB`, `4GiB`, `1.5GiB` or a
+byte count. A TIME for `--until` is `HH:MM` (local time today, or tomorrow when already past) or an
+RFC 3339 timestamp.
+
+| Verb | Synopsis | Does |
+|---|---|---|
+| run | `aspc run [--threads N or A..B] [--mem SIZE] [--label TEXT] [--fail-fast] [--id ID] [--no-preempt] [--no-fallback] [--report FILE] -- CMD ARGS...` | Queues CMD as one job, runs it with the caller's cwd, environment and stdio when admitted, exits with its status. |
+| gate | `aspc gate [NAME] [--repo DIR] [--step ID]... [--base REV] [--env K=V]... [--env-file FILE] [--fail-fast] [--deadline DUR] [--guard write or report or off] [--print-logs failed or all or none] [--label TEXT] [--client NAME] [--no-local] [--report FILE] [-- CMD ARGS...]` | Runs gate NAME of the repo's `airspace.toml`. CMD is the fallback single step used when the repo has no `airspace.toml` or does not declare NAME. |
+| attach | `aspc attach ID [--report FILE]` | Re-attaches to a queued, running or finished request; same output and exit codes as the original verb. A `run` request re-attaches with the new caller's stdio. |
+| cancel | `aspc cancel ID` | Cancels a request; running jobs are stopped. |
+| status | `aspc status [--line]` | Host use, active profile, holds, enforcement, memory-model mode, running jobs, queue summary, serial-lane entries of the repo at cwd, daemon and client versions. `--line` prints the one-line segment (see Terminal output). |
+| queue | `aspc queue` | Ordered queue: position, id, kind, repo, step, shard, waiting since, reason. |
+| why | `aspc why ID` | Every wait record of a request with reason, queue depth and utilisation. |
+| check | `aspc check [--repo DIR]` | Validates `airspace.toml` and `airspace.serial.toml`; prints resolved gates, steps, units and shard plan. |
+| lint | `aspc lint [PATH]... [--repo DIR] [--base REV]` | Flags unsafe test patterns (see Lint rules) in the given files, or in test files changed since REV. |
+| serial | `aspc serial list` / `add --step S --unit U --reason TEXT [--evidence TEXT] [--note TEXT]` / `remove --step S --unit U` / `dismiss --step S --unit U` / `prove --step S --unit U [--runs N] [--seed N]` | Reads or edits `airspace.serial.toml` keeping comments; `list` also shows pending proposals; `dismiss` drops a pending proposal; `prove` runs the unit in parallel N times, each in a shuffled order, and removes the entry only if every run passes. Every subcommand takes `--repo DIR`. |
+| profile | `aspc profile [list or show [NAME] or use NAME [--for DUR or --until TIME]]` | Lists profiles, shows one (default: the active one), or switches; a timed switch returns to `[profile] default` when it ends. The setting survives restarts. |
+| hold | `aspc hold starts [--for DUR or --until TIME]` / `aspc hold threads N --purpose NAME (--for DUR or --until TIME)` | Holds every new start, or keeps N threads out of airspace's use for a named purpose. Running work is never stopped. |
+| release | `aspc release starts` / `aspc release threads NAME` | Ends a hold early. |
+| limit | `aspc limit ID --threads N or none` | Caps the threads a gate's running shards may hold together; `none` clears it. Running shards are never stopped. |
+| config | `aspc config set KEY VALUE` | Sets one dotted machine.toml key (for example `profiles.gaming.max_threads 12`), keeping comments; refuses a value that fails validation. |
+| dashboard | `aspc dashboard token [--rotate]` | Prints the dashboard write token, minting it when absent; `--rotate` replaces it. |
+| top | `aspc top [--interval DUR] [--once]` | Live board of host use, running and queued work, redrawn every `--interval` (1 s); `--once`, or stdout not a terminal, prints one frame. `q` or Ctrl-C quits. |
+| repro | `aspc repro ID --shard N [--step S] [--report FILE]` | Re-runs one shard of gate ID alone with the same units, environment, port blocks and seed; output and exit codes as `gate`. |
+| report | `aspc report [--days N]` | Summary of the last N days (7): gates, hourly thread use, held windows, waiting added per day, slowest units, memory-model decisions. Reads the state directory directly, so it works with no daemon. |
+| doctor | `aspc doctor` | Runs the checks listed under Doctor and exits 1 if any check fails. |
+| hook | `aspc hook pre-tool-use` | Claude Code PreToolUse hook body (see Plugin). |
+| version | `aspc version` | Client version, protocol version, and the daemon's when reachable. |
+
+`aspc gate` with no NAME uses the gate named `default`, else the only declared gate, else exits 64.
+A gate runs its listed steps plus every step they transitively `need`; `--step` narrows to those
+steps and their needs. When the daemon is unreachable, `aspc gate` runs the engine in-process
+(advisory enforcement, same state directory); if another in-process engine holds the lock it waits
+and reports the wait reason `engine_busy`. `--no-local` exits 69 instead. When the daemon is
+unreachable, `aspc run` runs CMD directly and unmanaged with a one-line stderr note; `--no-fallback`
+exits 69 instead.
+
+`--fail-fast`: if the request cannot start at once, print its id and exit 75. The request stays
+queued and durable: a gate keeps running in the daemon when admitted and its result is kept for
+`result_retention` (24 h) for `aspc attach ID`; a `run` request becomes ready when admitted and
+waits `ready_hold` (2 min) for `aspc attach ID` to supply stdio before it expires with reason
+`not_attached`. Without `--fail-fast` the caller waits. A waiting caller whose connection drops
+(for example killed by its own timeout) leaves its request detached; a detached waiting request not
+re-attached within `client_grace` (30 s) is cancelled.
+
+With no daemon reachable: `profile`, `config set`, `dashboard token` and the `serial` edits act on
+the files directly (machine.toml, the state directory, `airspace.serial.toml`) and say so in one
+stderr line; `serial prove` and `repro` run in-process like `gate`; `hold`, `release` and `limit`
+exit 69, because they only mean something to a running daemon. `aspc status --line` never fails:
+with no daemon it prints `airspace off` and exits 0.
+
+## Exit codes
+| Code | Slug (stderr `ERROR_CODE=<slug>`) | Meaning |
+|---|---|---|
+| 0 | — | Success: the command exited 0, every gate step passed, no lint error, prove passed. |
+| 1 | `gate_failed`, `lint_failed`, `prove_failed`, `doctor_failed`, `too_late` | A test or build failure, lint errors, a failed prove, a failed doctor check, or a cancel or limit that arrived after the request finished. |
+| 64 | `usage`, `bad_request`, `unknown_id`, `unknown_profile` | Bad arguments, unknown gate or step, a request the daemon refuses as malformed (`bad_request`), an id the daemon does not know, or a profile machine.toml does not define. |
+| 65 | `decl_invalid` | `airspace.toml`, `airspace.serial.toml` or `machine.toml` failed validation. |
+| 69 | `daemon_unreachable` | No daemon and the fallback was refused. |
+| 70 | `internal` | An airspace bug or an unreadable state directory. Also any slug with no row in this table, including `forbidden` and `token_required` (see the note below). |
+| 71 | `resource_interrupted` | The gate failed only through resource interruptions (a memory cap hit twice, a setup hook failure), never through a test failure. |
+| 75 | `queued` | `--fail-fast` and the request could not start; the id is on stdout. |
+| 76 | `preempted` | A `run` job was stopped for host pressure; it is not re-run. |
+| 78 | `version_skew` | The daemon speaks a protocol range that excludes the client's. |
+| 124 | `deadline` | `--deadline` passed; the gate was cancelled. |
+| 125, 126, 127 | `spawn_failed`, `not_executable`, `not_found` | `run` could not start CMD. |
+| 128+N | — | `run`: CMD died from signal N. |
+| 130 | `cancelled` | Cancelled by SIGINT or `aspc cancel`. |
+
+For `aspc run`, any other code is CMD's own status; a caller that must tell CMD's 75 from airspace's
+75 passes `--report FILE` and reads `outcome`.
+
+Note: the socket errors `forbidden` (a remote caller refused, or a wrong token) and `token_required`
+(a remote write with no token) have no row above. The code exits 70 for both today, which reports a
+client refusal as an airspace bug. Whether they get their own exit code is an open decision.
+
+## Outcomes, reports and events
+`outcome` is one of `passed`, `failed`, `queued`, `preempted`, `resource_interrupted`, `cancelled`,
+`deadline`, `skipped` (a step whose need failed), `error`.
+
+`--report FILE` writes one JSON object atomically when the request ends (or when `--fail-fast`
+exits 75). For `run`: `{"type":"run_result","proto":1,"id":"r-…","outcome":"passed","exit_code":0,
+"waited_ms":0,"wall_ms":1234,"peak_bytes":123456789}`. For `gate`:
+
+```json
+{"type":"gate_result","proto":1,"id":"g-20261210T175305-0001","repo":"/abs/repo","gate":"unit",
+ "outcome":"failed","exit_code":1,"submitted_at":"2026-12-10T17:53:05Z","finished_at":"…",
+ "wall_ms":412000,"waited_ms":3100,
+ "steps":[{"step":"unit","outcome":"failed","needs":["install"],"wall_ms":380000,
+   "shards":[{"shard":1,"of":6,"serial":false,"units":["./a/pkg"],"threads":4,"attempts":1,
+     "outcome":"failed","exit_code":1,"duration_ms":61000,"log":"/abs/state/runs/g-…/unit-1.log",
+     "peak_bytes":812000000,"waits":[{"reason":"resource:mysql","ms":1200}]}],
+   "guard":[{"unit":"./a/pkg","failed_in_parallel":true,"passed_alone":true}]}],
+ "serial_proposals":[{"step":"unit","unit":"./a/pkg","reason":"…","evidence":"…","since":"2026-12-10","note":"…"}],
+ "serial_written":true,
+ "lint":[{"path":"a/x_test.go","line":12,"col":9,"rule":"fixed-port","severity":"error","message":"…"}],
+ "resource_interruptions":[{"step":"e2e","shard":2,"kind":"memory_cap","detail":"…"}]}
+```
+
+`aspc gate --json` prints JSON lines on stdout: every event below in arrival order, then the
+`gate_result` object as the last line. `aspc run` never prints JSON on stdout (CMD owns stdout).
+Human progress goes to stderr as `aspc: <id> queued — position N of M, waiting for <reason>`,
+`aspc: <id> started`, `aspc: gate <id> <step> i/n <state> [duration]`, and a final
+`aspc: gate <id> <outcome> — P/T steps passed in <wall>`. With `--print-logs failed` (default) the
+full log of each failed shard follows on stderr under a line
+`=== airspace <step> shard i/n (<k> units) ===`.
+
+## Socket protocol (JSON lines, protocol 1)
+- Framing: UTF-8, one JSON object per line ending in `\n`, at most 1 MiB per line. Every message has
+  `"type"`. A connection carries one hello exchange and then exactly one request; the server
+  answers, streams events for streaming requests until a terminal event, then closes.
+- Hello: client sends `{"type":"hello","proto":1,"client":"aspc","client_version":"0.1.0"}`; server
+  answers `{"type":"hello","proto":1,"min_proto":1,"server_version":"0.1.0","pid":1234}`. If the
+  client's `proto` is outside `[min_proto, proto]` the server sends
+  `{"type":"error","code":"version_skew","message":"…"}` and closes; `aspc` exits 78. Equal protocols
+  with different versions are allowed; `status` and `doctor` report the difference.
+- Requests:
+  - `{"type":"submit_run","argv":["cargo","test"],"cwd":"/abs","env":{"K":"V"},"threads":{"min":1,"max":8},"mem_bytes":null,"label":null,"fail_fast":false,"preemptible":true,"id":null}`
+    sent with exactly three file descriptors (stdin, stdout, stderr) as SCM_RIGHTS ancillary data on
+    the same `sendmsg` (SCM_RIGHTS is the Unix mechanism for passing open file descriptors over a socket).
+  - `{"type":"submit_gate","repo":"/abs","gate":"unit","steps":[],"base":null,"env":{},"fallback_argv":null,"fail_fast":false,"deadline_ms":null,"guard":"write","label":null,"client":"dp"}`
+  - `{"type":"attach","id":"…"}` (with three descriptors when the id is a `run` request),
+    `{"type":"cancel","id":"…"}`, `{"type":"status"}`, `{"type":"queue"}`, `{"type":"why","id":"…"}`,
+    `{"type":"doctor"}`.
+  - Profiles: `{"type":"profile_list"}`; `{"type":"profile_use","name":"gaming","for_ms":null,"until":null}`
+    (`until` is an RFC 3339 timestamp; at most one of `for_ms` and `until`).
+  - Holds and limits: `{"type":"hold_starts","for_ms":null,"until":null}`, `{"type":"release_starts"}`,
+    `{"type":"hold_threads","purpose":"build","threads":8,"for_ms":null,"until":"2026-12-11T15:40:00-06:00"}`
+    (one of `for_ms` and `until` required), `{"type":"release_threads","purpose":"build"}`,
+    `{"type":"limit","id":"g-…","threads":4}` (`threads` null clears; gates only).
+  - Serial lane: `{"type":"serial_list","repo":"/abs"}`,
+    `{"type":"serial_add","repo":"/abs","step":"unit","unit":"…","reason":"…","evidence":null,"note":null}`,
+    `{"type":"serial_remove","repo":"/abs","step":"unit","unit":"…"}`,
+    `{"type":"serial_dismiss","repo":"/abs","step":"unit","unit":"…"}`,
+    `{"type":"serial_prove","repo":"/abs","step":"unit","unit":"…","runs":3,"seed":null,"label":null,"client":null}`
+    (streams like `submit_gate`).
+  - `{"type":"submit_repro","id":"g-…","step":null,"shard":6,"label":null}` (streams like `submit_gate`).
+  - `{"type":"config_set","key":"profiles.gaming.max_threads","value":"12"}` (`value` is TOML value
+    text; a bare word is read as a string).
+  - `{"type":"dashboard_token","rotate":false}`.
+  - Dashboard reads: `{"type":"gate_detail","id":"g-…"}`,
+    `{"type":"log","id":"g-…","step":"unit","shard":6,"offset":0,"max_bytes":262144}` (`max_bytes`
+    at most 524288), `{"type":"history","days":7}`.
+- Responses: `{"type":"accepted","id":"…","state":"queued|running|ready|finished"}`, then for
+  streaming requests the events below; for queries one object of type `status`, `queue`, `why`,
+  `doctor`, `profiles`, `serial`, `token`, `gate_detail`, `log`, `history`; for control writes
+  `{"type":"applied","op":"<request type>","detail":"<short text>"}`; errors
+  `{"type":"error","code":"<slug>","message":"…"}` with codes `version_skew`, `bad_request`,
+  `unknown_id`, `decl_invalid`, `forbidden`, `internal`, `token_required`, `too_late`,
+  `unknown_profile`.
+- `profiles`: `{"type":"profiles","active":{"name","source":"default|set","until":null|"<ts>","set_at"},
+  "default":"desk","profiles":[{"name","builtin","keep_cpus":"0-7,16-23","max_threads","margin_bytes",
+  "new_work":"start|hold-heavy|hold-all","priority":{"<client>":"low|normal|high"}}]}` with every dial
+  resolved for this host.
+- `serial`: `{"type":"serial","repo","entries":[{"step","unit","reason","evidence","since","note"}],
+  "proposals":[{"step","unit","gate","observed_at","failed_in_parallel":true,"passed_alone":true}]}`.
+  A proposal is pending when a gate's guard proposed it and nobody wrote it (guard `report`, or the
+  writing client never re-attached); it stays until added or dismissed, at most 50 per repo, oldest
+  dropped first.
+- `token`: `{"type":"token","token":"<64 hex>"}`.
+- Events (each carries `"id"`): `queued {position, of, reason, detail}`, `started {job, pid}`,
+  `shard {step, shard, of, state, units, log, duration_ms?, exit_code?, reason?}` with state one of
+  `queued|provisioning|running|passed|failed|interrupted|retrying|guard`, `preempted {reason}`,
+  and the terminal events `run_finished {outcome, exit_code, waited_ms, wall_ms, peak_bytes}` and
+  `gate_finished {result}` where `result` is the `gate_result` object above.
+- `status` object: `{"type":"status","server_version","proto","mode","enforcement":{"state":"advisory|cgroup","reason"},
+  "memory_model":"shadow|enforce","pressure":"open|paused|stopping",
+  "host":{"threads","busy_threads","mem_total","mem_available","psi_mem_some_avg10","psi_mem_full_avg10"},
+  "running":[{"id","job","kind":"run|shard","repo","gate","step","shard","of","threads","started_at","mem_current","label","argv"}],
+  "queued":[{"position","id","job","kind","repo","gate","step","shard","since","reason","detail"}],
+  "conflicts":[{"name","active"}]}`. `queue` returns `{"type":"queue","entries":[…same as queued…]}`;
+  `why` returns `{"type":"why","id","waits":[wait records]}`.
+- `status` additions, beside every key above: `"mode"` carries the active profile's name;
+  `"sampled_at"` (the host reading's time); `"host"` gains `"name"` (host name) and `"mem_used"`;
+  `"free_threads"` (measured idle threads after headroom, the profile's kept CPUs and thread cap, and
+  held threads), `"kept_threads"`, `"margin_bytes"`;
+  `"profile":{"name","source":"default|set","until"}`;
+  `"holds":{"starts":null|{"until"},"threads":[{"purpose","threads","until"}]}`;
+  `"gates":[{"id","repo","gate","label","client","state":"queued|running","submitted_at","started_at",
+  "threads","limit","mem_current","steps":[{"step","state":"waiting|running|passed|failed|skipped",
+  "threads_max","shards":[{"shard","state":"queued|provisioning|running|passed|failed|interrupted|retrying|guard","progress"}]}]}]`
+  where `progress` is elapsed over the shard's duration estimate, 0 to 1, null when not running;
+  each `queued` entry gains `"need":{"kind":"threads|resource|profile|hold|gate_limit|memory","name","need","free","total","holder","eta_ms"}`
+  (`holder` is the request holding the resource, `eta_ms` the estimate until it frees, both nullable);
+  `"serial":[{"repo","entries":<count>,"proposals":[…as in serial…]}]` for every repo with a gate in
+  the last 7 days.
+- `gate_detail`: `{"type":"gate_detail","id","repo","gate","label","client","state":"queued|running|finished",
+  "outcome","submitted_at","started_at","finished_at","limit","seed",
+  "steps":[{"step","state","needs","threads_max","shards_total","shards_done","wall_ms"}],
+  "shards":[{"step","shard","of","serial","guard","units","state","threads","attempts","queued_at",
+  "started_at","finished_at","estimate_ms","exit_code","log","waits":[{"reason","ms"}]}],
+  "lint":[…as in gate_result…],"proposals":[…as in serial…],"result":null|<gate_result>}`. Kept
+  for `result_retention` after the gate ends.
+- `log`: `{"type":"log","id","step","shard","path","offset","data","eof","size_bytes"}`; `data` is
+  UTF-8 with invalid bytes replaced, starting at byte `offset` of the shard's log; `size_bytes` (an
+  integer) is the log file's total size in bytes at the moment of the read, so a reader can compute
+  a tail offset.
+- `history` (also what `aspc report --json` prints):
+  `{"type":"history","from","to","days","gates":{"count","wall_ms","one_at_a_time_ms"},
+  "hourly":[{"hour","threads","busy_avg","held_avg"}],
+  "held_windows":[{"purpose","threads","from","to"}],
+  "waiting_per_day":[{"day","waited_ms","by_reason":{"<reason>":ms}}],
+  "slowest_units":[{"repo","step","unit","median_ms","runs"}],
+  "memory":{"mode","days_recorded","days_required":7,"paused_starts","waited_starts",
+  "stops":[{"ts","repo","step","job","bytes"}]}}`. `one_at_a_time_ms` is the sum of every shard's
+  duration; `slowest_units` holds the ten units with the highest median; `days_recorded` counts
+  distinct days present in `decisions.jsonl`. Hours and days are UTC; a reader localises them.
+  `held_windows[].to` is `null` while the hold is still open.
+
+## Wait reasons
+`cpu` (measured idle threads below the job's minimum), `memory` (model D in enforce mode only),
+`resource:<name>` (pool, capacity or port block full), `profile` (the active profile's kept CPUs,
+thread cap or `new_work` policy holds it), `hold` (new starts are held), `held` (it would fit
+without the threads held for a named purpose), `gate_limit` (its gate's thread limit is reached),
+`pressure` (memory pressure pause, enforce mode only), `start_burst` (a large or unknown start is
+still unobserved), `age_limit` (held so an older entry past `backfill_age_limit` gets first claim),
+`reconciling` (daemon restart reconcile), `engine_busy` (in-process engine lock held),
+`not_attached`. A step waiting for its `needs` is not a queue wait and is not recorded.
+
+## Durable logs read by other parts
+- `waits.jsonl`, one object per change of a request's wait state:
+  `{"ts":"…","event":"wait|admit|leave","id","job","kind","repo","gate","step","shard","reason","detail","position","queue_depth","busy_threads","threads","mem_available","mode","waited_ms"}`.
+  `waited_ms` is set on `admit` and `leave`. Appended and flushed per line, never rewritten.
+- `utilisation.jsonl`, one object per `history_interval` (60 s):
+  `{"ts","threads","busy_avg","busy_max","mem_total","mem_available_min","psi_mem_some_avg60","running","queued","mode","enforcement"}`.
+- `decisions.jsonl` (memory model D trace):
+  `{"ts","kind":"admit|pause|resume|stop|cap","job","would":"admit|wait|pause|resume|stop","enforced":false,"mem_available","cushion","growth_sum","estimate","psi_some","psi_full","detail"}`.
+- In `waits.jsonl` and `utilisation.jsonl` the `mode` value is the active profile's name.
+
+## airspace.toml (schema version 1)
+```toml
+version = 1                       # required
+
+[defaults]                        # optional, repo-specific values only
+timeout = "30m"                   # per shard attempt
+threads = 1                       # number or "A..B"
+shard_target = "60s"
+guard = "write"                   # write | report | off
+
+[resources.mysql]                 # name: [a-z0-9][a-z0-9-]{0,31}
+setup    = "scripts/airspace/mysql-create.sh {name}"   # prints KEY=VALUE lines
+teardown = "scripts/airspace/mysql-drop.sh {name}"
+pool     = 4                      # most instances alive at once; default 1
+
+[resources.e2e-ports]
+ports = 20                        # a block of N free TCP ports per lease
+
+[resources.shared-db]
+capacity = 2                      # fallback: at most N concurrent users, no isolation; 1 = exclusive
+
+[steps.unit]                      # id: [a-z0-9][a-z0-9_-]{0,63}
+run     = "bun test --timeout 30000 {units}"   # required; run by /bin/sh -c in dir
+needs   = ["install"]
+units   = ["scripts/**/*.test.ts", "go:./plugins/dispatch/dp/..."]
+uses    = ["mysql", "e2e-ports"]
+threads = "2..6"                  # per shard; the scheduler picks from measured idle
+mem     = "2GiB"                  # optional prior for the memory estimate
+env     = { REVIEWDESK_E2E_PORT_BASE = "{port_base}" }
+dir     = "."                     # relative to the repo root
+timeout = "20m"
+shards  = "auto"                  # "auto", N, or "A..B"
+rerunnable = true                 # may be stopped and re-run under pressure
+
+[gates]
+unit  = ["vet", "unit"]
+final = ["typecheck", "unit", "integration", "e2e"]
+
+[lint]
+gate  = "report"                  # report | fail
+allow = ["fixed-tmp-path"]        # rules switched off for this repo
+```
+- A resource is exactly one of: hooked (`setup`, optional `teardown`, optional `pool`), `ports`, or
+  `capacity`. Any other combination, an unknown key, an unknown resource in `uses`, an unknown step
+  in `needs` or `[gates]`, a cycle in `needs`, or an unknown placeholder is a validation error
+  (exit 65) naming the file, line and key.
+- `units`: entries are globs relative to `dir` (globset syntax, `**` crosses directories, `*` does
+  not cross `/`, `{a,b}` alternation); an entry starting with `go:` is a Go package pattern expanded
+  with `go list` in `dir` into `./relative/package` paths. A unit is one file or one Go package.
+  A step without `units` runs as one shard.
+- Placeholders in `run`, `env` values, `setup` and `teardown`: `{units}` (shell-quoted, space
+  separated), `{shard}` (1-based), `{shards}`, `{threads}`, `{port_base}` (the first ports resource
+  the step uses; `{port_base:<resource>}` for a named one), `{name}` (unique instance or job name,
+  `[a-z0-9_]`, at most 48 characters, safe as a database name), `{tmpdir}`, `{repo}`, `{seed}` (the
+  gate's seed, decimal). `{{` and `}}` are literal braces. `{units}` in `run` on a step without
+  `units` is an error.
+- Gates with no `airspace.toml`, or a gate name it does not declare: the fallback CMD runs as one
+  step whose id is the gate name, with `threads = "1..<host threads>"`, no resources.
+
+## What a shard receives
+- Environment: the step's `env`, then `AIRSPACE_JOB_ID`, `AIRSPACE_GATE_ID`, `AIRSPACE_STEP`,
+  `AIRSPACE_SHARD`, `AIRSPACE_SHARDS`, `AIRSPACE_THREADS` (threads granted at start),
+  `AIRSPACE_TMPDIR` and `TMPDIR` (a fresh empty directory per attempt, removed after it ends),
+  `AIRSPACE_NAME`, `AIRSPACE_PORT_BASE` and `AIRSPACE_PORT_COUNT` (first ports resource),
+  `AIRSPACE_PORT_BASE_<RESOURCE>` (resource name upper-cased, `-` to `_`), `AIRSPACE_SEED` (the
+  gate's seed: random per gate, the prove seed under `serial prove`, the original under `repro`;
+  a runner may use it to order or randomise tests), and every `KEY=VALUE`
+  line printed by each used resource's `setup` hook. A hook key starting with `AIRSPACE_` is a
+  setup failure.
+- Process: its own session and process group; in cgroup enforcement its own leaf group with
+  `cpu.weight = 100 × granted threads` (capped at 10000); when the active profile keeps CPUs, a CPU
+  affinity excluding them; stdout and stderr to the shard log; stdin `/dev/null`. Under cgroup
+  enforcement with `memory.mode = "enforce"`, the leaf also gets a `memory.max` cap; in shadow mode
+  no memory limit is written.
+- Setup hooks run once per instance, before the first shard leasing it, with `{name}` set to the
+  instance name; a pooled instance is reused by later shards of any gate of the same repo and torn
+  down after `idle_teardown` (10 min) unused or when its setup output fails. A non-zero setup exit
+  or a timeout (`setup_timeout`, 5 min) is a resource interruption for that shard. Instances left by
+  a crash are torn down at daemon start.
+
+## Serial lane: airspace.serial.toml
+```toml
+version = 1
+
+[[serial]]
+step     = "unit"
+unit     = "scripts/foo.test.ts"          # a unit exactly as the step expands it
+reason   = "fails when run beside other shards; passes alone"
+evidence = "gate g-20261210T175305-0001: failed in parallel, passed alone"
+since    = 2026-12-10                     # TOML local date
+note     = "A parallel-only failure may be a real race in product code, not only test interference."
+```
+- Serial units of a step run after the step's parallel shards, as one shard, with no other shard of
+  the same gate running beside it; they must pass.
+- Runtime guard (`guard = "write"` default): when a parallel shard fails, each of its units runs
+  again alone (at most `guard_max_units`, 16, per step); a unit that passes alone becomes a serial
+  proposal and its failure no longer fails the step; a unit that fails alone fails the step. With
+  `write`, `aspc` appends the proposals to `airspace.serial.toml` with `toml_edit`, keeping
+  comments; `report` only lists them; `off` skips the re-runs.
+- `aspc serial prove` re-runs the step with the unit back among the parallel shards `prove_runs`
+  times (3), each run with the step's units in a different order shuffled from a seed (run i uses
+  seed + i; `--seed` replays a run), and removes the entry only if every run passes; otherwise it
+  appends ` | prove <date>: failed k/N (seeds a, b, c)` to `evidence`, naming the seeds that failed.
+
+## Lint rules
+| Rule | Severity | Flags |
+|---|---|---|
+| `fixed-port` | error | A literal TCP port (1024-65535) in a listen, bind, connect or URL context. |
+| `fixed-tmp-path` | error | A string literal starting with `/tmp/` or `/var/tmp/`. |
+| `shared-db-name` | warning | A literal database name in a DSN or `CREATE DATABASE`/`USE` statement. |
+| `global-env-mutation` | warning | `os.Setenv` in Go tests (use `t.Setenv`), assignment to `process.env.X` in JS or TS tests. |
+| `global-chdir` | warning | `os.Chdir` or `process.chdir` in tests. |
+| `sleep-sync` | warning | A sleep of one second or more used for synchronisation (`time.Sleep`, `setTimeout`, `Bun.sleep`). |
+- Test files by default: `**/*_test.go`, `**/*.{test,spec}.{ts,tsx,js,jsx,mjs,cjs}`,
+  `**/test_*.py`, `**/*_test.py`, `**/tests/**/*.rs`, `**/tests/**/*.sh`.
+- A line is exempt when it, or the line above it, carries `airspace-lint: allow <rule> <reason>`.
+- Output: human `path:line:col: <severity> <rule>: <message>`; `--json` is an array of
+  `{path,line,col,rule,severity,message}`. Exit 1 when any error-severity finding remains.
+- During `aspc gate --base REV`, lint runs over test files changed since REV and lands in the
+  report's `lint` field; with `[lint] gate = "fail"` an error finding fails the gate.
+
+## Profiles
+- A profile is a named bundle of dials under `[profiles.<name>]` in machine.toml. `desk` is built in
+  and is the default (`[profile] default`); `[profiles.desk]` keys override its built-in values; any
+  other name is defined by writing its table (or `aspc config set profiles.<name>.<dial> …`). There
+  is no built-in gaming profile and no automatic switching.
+- Dials, each optional (an unset dial takes desk's built-in value):
+  `keep_cpus` (CPU list kept free of airspace work by affinity and left out of the idle count;
+  default `""`), `max_threads` (most threads airspace work may hold together; `auto` = host threads
+  minus `headroom_threads`, 30 on 32), `margin` (memory kept free for the desktop; `auto` =
+  `memory.desktop_cushion`, 4.2 GiB on 60 GiB; it is the cushion memory model D uses),
+  `new_work` (`start`; `hold-heavy` holds new jobs whose memory estimate is at least `large_cutoff`
+  or whose maximum threads is at least a quarter of the host; `hold-all` holds every new start),
+  `priority` (a map from a client name or a repo directory's base name to `low`, `normal` or `high`;
+  higher classes are ordered first within the round-robin; nothing is stopped for priority).
+- Example a user writes (from the design): `[profiles.gaming] keep_cpus = "0-7,16-23"`,
+  `max_threads = 12`, `margin = "8GiB"`, `new_work = "hold-heavy"`, `priority = { rucode = "low" }`.
+- `aspc profile use NAME --for DUR` or `--until TIME` returns to `[profile] default` when the time
+  passes; the active profile, its source and its end time are durable across daemon restarts.
+- Holds: `hold starts` stops new starts (running work continues) until released or until its time;
+  `hold threads N --purpose NAME` subtracts N from the free threads until its time, and holding the
+  same purpose again replaces it. Both are durable across restarts and show in `status`.
+- Gate thread limit: `limit ID --threads N` caps the sum of threads granted to the gate's running
+  shards; a shard that would pass it waits with `gate_limit`; lowering it never stops a running
+  shard. A limit on a finished gate answers `too_late`.
+
+## Control verbs and the token rule
+- Every control is the socket request named in the protocol, and `aspc` sends exactly those; the
+  dashboard has no other write path. A control write answers `applied` and appends a ledger record
+  naming the caller (`local` or `remote`).
+- Callers: a Unix-socket peer with the daemon's uid is `local`. The dashboard's HTTP front end
+  forwards each request through `airspace_server::dispatch` as `remote`, with the token it received
+  (if any).
+- Remote reads (`status`, `queue`, `why`, `doctor`, `profile_list`, `serial_list`, `gate_detail`,
+  `log`, `history`) need no token.
+- Remote writes (`cancel`, `limit`, `hold_starts`, `release_starts`, `hold_threads`,
+  `release_threads`, `profile_use`, `serial_add`, `serial_remove`, `serial_dismiss`, `serial_prove`,
+  `config_set`) need a token equal to the token file's current content, compared in constant time;
+  no token answers `token_required`, a wrong one `forbidden`. The file is read on every check, so
+  `--rotate` takes effect at once.
+- Never allowed remotely, token or not (`forbidden`): `submit_run`, `submit_gate`, `submit_repro`,
+  `attach`, `dashboard_token`, and `config_set` of any `dashboard.*` key, so a remote caller can
+  neither run commands nor widen the dashboard's own reach.
+- The token is 32 bytes from the kernel's random source, written as 64 lowercase hex characters to
+  `[dashboard] token_file` (default `$AIRSPACE_STATE_DIR/dashboard.token`), mode 0600, created only
+  by `aspc dashboard token`.
+
+## Rust surface for the dashboard part
+The dashboard part adds `crates/airspace-web/` and mounts it in `airspaced`; it relies on:
+- `airspace_server::start(ServerConfig, Engine) -> Result<Running, ServeError>`, where `Running`
+  has `handle: EngineHandle` and `fn wait(self)`; `airspaced` calls `start`, hands the handle to
+  the front end, then waits.
+- `EngineHandle: Clone + Send + Sync` with `fn dispatch(&self, caller: Caller, request: Message)
+  -> Result<std::sync::mpsc::Receiver<Message>, ServeError>`; the receiver yields the same messages
+  a socket client would read, ending after the terminal or single reply.
+- `enum Caller { Local, Remote { token: Option<String> } }`; the token rule above is applied inside
+  `dispatch`.
+- `airspace_model::MachineConfig::dashboard` (`DashboardConfig { enabled, listen, lan, token_file }`)
+  and `airspace_proto::Message` with every document above as a serde type.
+
+## Terminal output
+- Colour is on text only; a background is never painted. Levels: none when `NO_COLOR` is set and
+  non-empty, `TERM=dumb`, or the stream is not a terminal; 256 when `TERM` or `COLORTERM` names
+  256 colours or truecolor; otherwise 16.
+- State mapping (256 / 16 / glyph): passed 151 / green / `✓`; running and busy 114 / bright green /
+  `▶` for a row, `■` for a CPU cell; waiting 222 / yellow / `…`; preempted 216 / magenta / `↺`;
+  failed 174 / red / `✗`; idle 65 / bright black / `·`; memory cushion 109 / cyan / `┃`; labels 245 /
+  bright black / plain. Used memory is `█` (114), free memory `░` (65). Glyphs are printed at every
+  colour level, so state reads from glyphs alone under NO_COLOR.
+- `aspc status --line`: `<free> idle · <n> running · <m> queued (<reason of the first queued>)`,
+  dropping a zero `running` or `queued` part, then ` · <profile>` when it is not the default and
+  ` · hold` while starts are held; `airspace off` with no daemon, `airspace skew` on a protocol
+  mismatch. One line, at most 60 columns, exit 0 always, answering within 500 ms.
+- `aspc top` follows the identity sheet's board: a header (`airspace · <host> · <threads> threads ·
+  <mem> · <profile> · <enforcement>`), a `cpu` row of one cell per thread with `<busy>/<threads>
+  busy · <free> idle after <headroom> headroom`, a `mem` row with used, available and PSI, then
+  `running` rows (`▶ id repo gate step shard i/n threads mem elapsed`), `queued` rows (`… id repo
+  gate step shard wait <reason>: <need>`) and a `serial lane` count line. With no daemon it shows
+  `Offline · <seconds> s` and retries every interval.
+- Human output shows counts (`4 passed · 1 failed`), never a sentence where a count or mark says it.
+
+## Identity assets
+`packaging/icons/airspace-{16,32,128}.svg` and `.png` (dark mark: rim `#A8D5A2`, highlight
+`#DDF5D6`) and `airspace-{16,32,128}-light.svg` and `.png` (rim `#3E6B50`, highlight `#24432F`),
+drawn per size as the identity sheet specifies (128: rim, inner ring, sweep, two blips, centre; 32:
+rim, sweep, one blip, centre; 16: rim and a solid sweep), transparent background, PNG at exactly its
+size. The dashboard part embeds these as its favicon and mark. See `docs/identity.md`.
+
+## Doctor checks
+`socket` (reachable), `versions` (client, daemon, protocol), `state-dir` (writable, 0700),
+`cgroup-v2`, `delegation` (cpu, memory, pids in the daemon's subtree), `psi` (memory and cpu
+pressure files readable), `meminfo`, `conflicts` (each conflict entry and whether it is active),
+`enforcement` (state and reason), `systemd-oomd` (active; informational in shadow mode),
+`port-range` (free ports in the range), `machine-config` (valid), `repo-declaration` (valid when cwd
+is inside a repo with `airspace.toml`). `--json` prints
+`{"type":"doctor","checks":[{"name","ok","detail"}]}`.
+
+## machine.toml defaults
+The full default table, with the values an example host resolves to, is in `docs/machine-config.md`.
+Every key is optional; `airspaced --print-config` prints the resolved table for the current host.
+
+## Claude Code plugin
+- Location: `plugin/` in this repository, manifest `plugin/.claude-plugin/plugin.json` with name
+  `airspace`. The cc-plugins marketplace lists it by git source (`git-subdir`, path `plugin`).
+- Hook: `plugin/hooks/hooks.json` registers one `PreToolUse` hook, matcher `Bash`, command
+  `${CLAUDE_PLUGIN_ROOT}/hooks/route.sh`, timeout 5 s. `route.sh` exits 0 silently when `aspc` is not
+  on PATH, else execs `aspc hook pre-tool-use`.
+- `aspc hook pre-tool-use` reads the hook JSON on stdin. When it rewrites, it prints exactly
+  `{"hookSpecificOutput":{"hookEventName":"PreToolUse","updatedInput":{...}}}` where `updatedInput`
+  is the original `tool_input` with only `command` changed; it never sets `permissionDecision`
+  (normal permission checks still apply to the rewritten command). When it does not rewrite, it
+  prints nothing and exits 0. It never exits non-zero.
+- Rewrite: insert `aspc run -- ` before each heavy executable in the command, keeping pipes,
+  chains, redirections and leading `cd`; leading `VAR=value`, `env`, `time`, `nice` and `timeout`
+  (with their options) are skipped when locating the executable.
+- Heavy executables (built-in list, carried from the referee hook): `go test|build|vet|install`;
+  `cargo build|test|check|clippy|nextest|bench`; `npm|pnpm|bun test` and
+  `npm|pnpm|bun|yarn run test|build|lint|typecheck|type-check|check|e2e|compile` (with `:` suffixes);
+  `yarn test`; `npx|pnpx|bunx jest|vitest|tsc|playwright|eslint|webpack`; `jest`, `vitest`, `tsc`,
+  `pytest`, `tox`, `nox`, `make`, `gmake`, `ninja`, `ctest`, `mvn`, `gradle`, `gradlew`;
+  `bazel|bazelisk build|test|run`; `cmake --build`; `meson compile|test`;
+  `python|python3 -m pytest|unittest`; `uv|poetry run pytest`; `docker build`, `docker buildx build`;
+  `bash|sh` running a script under a `test/` or `tests/` directory or named `*test*.sh`.
+- Pass-through (no rewrite): the command already contains `aspc `; a background `&`, `nohup`,
+  `setsid` or `disown`; `--help`, `-h` or `--version`; a heredoc, command substitution or unbalanced
+  quotes; `AIRSPACE_NO_ROUTE=1` or `AIRSPACE_JOB_ID` set; `[route] enabled = false`.
+- Skills: `airspace-convert` (audit a repo for fixed ports, fixed temp paths, shared databases and
+  global state; write `airspace.toml` and setup/teardown hooks; prove the gate at high parallelism
+  several times, one proof at a time; move what still fails to `airspace.serial.toml` with the race
+  note) and `airspace-status` (read `aspc status`, `aspc queue` and `aspc why` and explain waits;
+  name the active profile, holds and gate limits; point at `aspc report` for the week).

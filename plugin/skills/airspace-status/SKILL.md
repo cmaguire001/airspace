@@ -1,0 +1,79 @@
+---
+name: airspace-status
+description: Explains what the airspace scheduler is doing and why work is waiting — reads aspc status, queue and why output, explains each wait reason, and names the active profile, holds and gate limits. Use when asked why a build or test is queued or slow, what airspace is running, or how busy the machine is.
+---
+
+# Read airspace status and explain waits
+
+airspace runs agent builds and tests on the host's measured idle capacity and records every wait
+with its reason. This skill is for reading and explaining. It does not steer the scheduler.
+
+## Read
+
+| Command | Shows |
+|---|---|
+| `aspc status` | Host use, active profile, holds, enforcement, running jobs, queue summary, the serial lane of the repo at cwd, versions |
+| `aspc status --json` | The same as one object, for exact values |
+| `aspc queue` | Ordered queue: position, id, kind, repo, step, shard, waiting since, reason |
+| `aspc why ID` | Every wait record of one request, with reason, queue depth and utilisation |
+| `aspc status --line` | One short line, safe to call anywhere; `airspace off` means no daemon |
+| `aspc top` | Live board; `aspc top --once` prints one frame |
+| `aspc report` | The last week: gates, hourly use, held windows, waiting added per day, slowest units |
+
+`aspc report` reads the state directory directly and works with no daemon. For a request id you
+do not have, take it from `aspc queue`, or from the `aspc: <id> queued` line the caller printed.
+Use `--json` when you need to quote a number.
+
+## Wait reasons
+
+| Reason | Meaning |
+|---|---|
+| `cpu` | Measured idle threads are below the job's minimum |
+| `memory` | The memory model, in enforce mode only, would not admit the job |
+| `resource:<name>` | A pool, a capacity or a port block is full |
+| `profile` | The active profile's kept CPUs, thread cap or `new_work` policy holds it |
+| `hold` | New starts are held |
+| `held` | It would fit without the threads held for a named purpose |
+| `gate_limit` | Its gate's thread limit is reached |
+| `pressure` | A memory pressure pause, enforce mode only |
+| `start_burst` | A large or unknown start is still unobserved, so the next start waits for its measured use |
+| `age_limit` | Held so an older entry past the backfill age limit gets first claim |
+| `reconciling` | The daemon is restarting and re-adopting work |
+| `engine_busy` | Another in-process engine holds the state directory lock |
+| `not_attached` | A `run` job was admitted and no caller supplied its stdio in time |
+
+A step waiting for the steps it `needs` is not queued and has no wait record.
+
+In `aspc status --json`, each queued entry has a `need` object: `kind`, `name`, `need`, `free`,
+`total`, and when known `holder` (the request holding the resource) and `eta_ms`. Quote it to say
+what is short, by how much, and who holds it.
+
+## Profile, holds and gate limits
+
+Name these whenever you explain a wait; they are the usual cause of a wait with idle CPU.
+
+- Profile: `profile.name` in `aspc status --json` (`mode` carries the same name), or the
+  `· <profile>` segment of `status --line`. `aspc profile show` lists its dials: `keep_cpus`,
+  `max_threads`, `margin`, `new_work` and `priority`. `source` is `default` or `set`; a set profile
+  with an `until` returns to the default at that time. `desk` is built in and is the default.
+- Holds: `holds.starts` (every new start waits until released or its `until`) and `holds.threads`
+  (each has a `purpose`, a thread count and an `until`; those threads are kept out of use). Running
+  work is never stopped by a hold.
+- Gate limits: each entry of `gates` carries `limit`, the most threads its running shards may hold
+  together, null when none. Shards over the limit wait with `gate_limit`.
+
+Say who set it when you know it, and when it ends.
+
+## Explain
+
+1. Get the request's wait reason from `aspc why ID` or `aspc queue`.
+2. Name the cause using the table and, for `cpu`, `resource` and `memory`, the `need` figures.
+3. Say when it should clear: `eta_ms`, a hold's or profile's `until`, or the holder finishing.
+4. Offer the commands that would change it, and stop there.
+
+## Do not steer unless asked
+
+Never run `aspc profile use`, `aspc hold`, `aspc release`, `aspc limit`, `aspc config set` or
+`aspc cancel` on your own to make work go faster. Each changes what the person's machine does for
+everyone. Run one only when the person asked for that change; name the exact command, then run it.
+A wait is information to report, not a fault to clear.

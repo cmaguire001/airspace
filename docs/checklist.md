@@ -1,0 +1,234 @@
+# Checklist
+
+This maps each design rule and each carried feature to the module that implements it and the named
+test that checks it. Paths are relative to the repository root. Test names are the function names
+in the file shown.
+
+Status values:
+- **met**: a named test checks the behaviour.
+- **partial**: the behaviour exists but a part of it has no named test.
+- **by design**: nothing in the code can violate it, so no test checks it.
+- **deferred**: not built yet, with the reason. Listed for a waive-or-defer decision below.
+
+## Design rules
+
+### 1. Measure, never sum reservations
+CPU capacity comes from measured idle threads, never from a sum of reservations or pinned lists.
+Module: `crates/airspace-sched/src/cpu.rs`, with admission in `crates/airspace-engine`.
+
+| Test | File |
+|---|---|
+| `waits_with_cpu_when_idle_is_half_a_thread_short_of_the_minimum` | `crates/airspace-sched/tests/cpu.rs` |
+| `a_cpu_reported_over_fully_busy_counts_as_no_idle_rather_than_negative` | `crates/airspace-sched/tests/cpu.rs` |
+| `a_started_job_is_charged_against_idle_until_start_charge_passes` | `crates/airspace-sched/tests/cpu.rs` |
+| `measured_idle_starts_exact_fit_and_refuses_one_past` | `crates/airspace-engine/tests/sim_admission.rs` |
+| `seeded_idle_invariant_after_profile_holds_and_limits` | `crates/airspace-engine/tests/sim_admission.rs` |
+
+Status: **met**. `keep_cpus` is an affinity set from the active profile, not a reservation. It is
+tested by `kept_cpus_leave_idle_and_come_back_as_the_affinity` in `crates/airspace-sched/tests/profiles.rs`.
+
+### 2. No global gate lock; admit by resource fit
+Two gates whose resources do not overlap both start, and a gate does not wait for another gate's
+lock.
+Module: `crates/airspace-sched/src/queue.rs`, `crates/airspace-sched/src/resources.rs`.
+
+| Test | File |
+|---|---|
+| `two_gates_with_disjoint_resources_both_start` | `crates/airspace-sched/tests/resources.rs` |
+| `round_robin_interleaves_two_gates_by_shard` | `crates/airspace-sched/tests/queue.rs` |
+| `a_capacity_one_resource_serializes_its_holders_and_names_the_holder` | `crates/airspace-sched/tests/resources.rs` |
+
+Status: **met**. The only lock in the code is `engine.lock` in `crates/airspace-store/src/ledger.rs`,
+which keeps a second daemon off one state directory. It is a process lock, not a gate lock.
+
+### 3. Stop only on real pressure; only re-runnable shards; cheapest first; agents never
+Module: `crates/airspace-memory/src/pressure.rs`, `crates/airspace-engine/src/enforce.rs`.
+
+| Test | File |
+|---|---|
+| `full_meeting_urgent_full_moves_to_stopping` | `crates/airspace-memory/tests/pressure.rs` |
+| `some_at_stop_some_for_stop_windows_with_scarce_memory_stops` | `crates/airspace-memory/tests/pressure.rs` |
+| `victim_is_the_cheapest_rerunnable_preemptible_job_holding_memory` | `crates/airspace-memory/tests/pressure.rs` |
+| `never_picks_a_job_that_is_not_preemptible_or_not_rerunnable` | `crates/airspace-memory/tests/pressure.rs` |
+| `enforce_stops_cheapest_owned_job_then_kills_after_grace` | `crates/airspace-engine/tests/sim_pressure.rs` |
+| `reused_session_is_never_signalled` | `crates/airspace-engine/tests/sim_pressure.rs` |
+| `cgroup_pressure_kills_one_rerunnable_shard_and_requeues_it` | `crates/airspace-engine/tests/sim_pressure.rs` |
+| `a_shard_stopped_for_pressure_is_requeued_up_to_max_requeues` | `crates/airspace-gate/tests/run.rs` |
+
+Status: **partial**. "Agents never" holds by construction: an agent session is not an airspace job,
+so the scheduler has no handle to it. No test asserts that directly; the filter above is what is
+tested. Pressure stops act only in `enforce` mode. In `shadow` mode the engine records the decision
+and signals nothing, tested by `shadow_records_memory_wait_pause_and_stop_but_starts_and_never_signals`
+in `crates/airspace-engine/tests/sim_pressure.rs`. See the deferred list below.
+
+### 4. One lifecycle owner; "preempted" for other clients
+The engine owns each request's state. A `run` job stopped for pressure reports `preempted`, exit 76,
+and its caller is told so. Module: `crates/airspace-engine/src/engine.rs`, with the exit mapping in
+`crates/aspc/src/main.rs` and `crates/airspace-proto/src/exit.rs`.
+
+| Test | File |
+|---|---|
+| `enforce_stops_cheapest_owned_job_then_kills_after_grace` (asserts `Preempted`, 76) | `crates/airspace-engine/tests/sim_pressure.rs` |
+| `run_outcomes_map_to_airspace_codes` (includes `preempted` → 76) | `crates/aspc/tests/cli_cmd.rs` |
+| `exit_codes_match_the_contract` | `crates/airspace-proto/tests/protocol.rs` |
+| `live_job_is_adopted_and_real_exit_is_delivered_once` | `crates/airspace-engine/tests/sim_restart.rs` |
+
+Status: **partial**. The single-owner property is by design (the engine holds the only job table).
+The tests above check outcomes and exit codes, not the absence of a second owner.
+
+### 5. Learn memory per workload class; measure at exit; backfill with an age limit
+Module: `crates/airspace-store/src/estimates.rs`, `crates/airspace-memory/src/estimate.rs`,
+`crates/airspace-sched/src/queue.rs`.
+
+| Test | File |
+|---|---|
+| `newest_peaks_are_bounded_independently_by_class_and_fingerprint` | `crates/airspace-store/tests/estimates.rs` |
+| `tail_is_the_ninety_fifth_percentile_with_percent_margin` | `crates/airspace-memory/tests/estimate.rs` |
+| `forty_runs_use_the_tail_with_the_minimum_margin` | `crates/airspace-memory/tests/estimate.rs` |
+| `exit_learns_short_job_memory_and_gate_unit_duration` | `crates/airspace-engine/tests/sim_gate.rs` |
+| `small_jobs_backfill_past_a_blocked_large_one_until_its_age_limit` | `crates/airspace-sched/tests/queue.rs` |
+| `age_limit_reserves_idle_threads_for_the_oldest_fittable_request` | `crates/airspace-engine/tests/sim_gate.rs` |
+
+Status: **met**.
+
+### 6. Record every wait; append-only; survives restarts
+Module: `crates/airspace-store/src/ledger.rs`, `crates/airspace-store/src/history.rs`.
+
+| Test | File |
+|---|---|
+| `reopen_preserves_order_and_duplicates` | `crates/airspace-store/tests/ledger.rs` |
+| `rotation_preserves_each_archive_and_reopens_with_only_live_records` | `crates/airspace-store/tests/ledger.rs` |
+| `torn_only_file_is_cut_but_committed_corruption_is_preserved` | `crates/airspace-store/tests/ledger.rs` |
+| `wait_leave_admit_and_measurements_survive_reopen` | `crates/airspace-engine/tests/sim_admission.rs` |
+| `seven_days_roll_up_waits_gate_results_and_memory_decisions` | `crates/airspace-store/tests/history.rs` |
+
+Status: **met**.
+
+### 7. Restart-safe; re-adopt running work; version skew
+Module: `crates/airspace-engine/src/reconcile.rs` (or the reconcile path in `engine.rs`),
+`crates/airspace-host/src/procfs.rs`, `crates/airspace-provision/src/pool.rs`,
+`crates/airspace-server/src/server.rs`.
+
+| Test | File |
+|---|---|
+| `live_job_is_adopted_and_real_exit_is_delivered_once` | `crates/airspace-engine/tests/sim_restart.rs` |
+| `foreign_boot_or_recycled_token_reports_lost_and_never_signals` | `crates/airspace-engine/tests/sim_restart.rs` |
+| `reconcile_releases_admission_after_thirty_seconds` | `crates/airspace-engine/tests/sim_restart.rs` |
+| `lost_rerunnable_gate_shard_is_queued_again_and_non_rerunnable_finishes` | `crates/airspace-engine/tests/sim_restart.rs` |
+| `reconcile_keeps_instances_of_readopted_jobs` (follow-up, see below) | `crates/airspace-engine/tests/sim_adopt.rs` |
+| `a_lease_adopted_after_restart_survives_orphan_cleanup_and_is_torn_down_on_release` | `crates/airspace-provision/tests/pool.rs` |
+| `start_token_is_field_22_with_the_trimmed_boot_id` | `crates/airspace-host/tests/procfs_parse.rs` |
+| `hello_outside_the_protocol_range_gets_version_skew_and_a_close` | `crates/airspace-server/tests/server.rs` |
+| `version_skew_error_exits_78` | `crates/aspc/tests/cli_cmd.rs` |
+| `hello_range_excluding_the_client_exits_78` | `crates/aspc/tests/cli_cmd.rs` |
+| `competing_process_gets_engine_busy_and_release_allows_reacquisition` | `crates/airspace-store/tests/ledger.rs` |
+
+Status: **met**.
+
+### 8. Waiting lives in the scheduler; re-attachable by id; fail fast with 75 and 76
+Module: `crates/airspace-server/src/dispatch.rs`, `crates/aspc/src/client.rs`,
+`crates/airspace-engine/src/requests.rs`.
+
+| Test | File |
+|---|---|
+| `a_client_that_disconnects_and_attaches_within_client_grace_resumes_the_stream` | `crates/airspace-server/tests/server.rs` |
+| `a_disconnected_request_not_attached_within_client_grace_is_cancelled` | `crates/airspace-server/tests/server.rs` |
+| `fail_fast_run_that_cannot_start_answers_queued_and_closes` | `crates/airspace-server/tests/server.rs` |
+| `fail_fast_ready_attach_and_expiry` | `crates/airspace-engine/tests/sim_admission.rs` |
+| `waiting_disconnect_expires_at_grace_boundary` | `crates/airspace-engine/tests/sim_admission.rs` |
+| `fail_fast_gate_that_cannot_start_exits_75_with_its_id` | `crates/aspc/tests/cli_local.rs` |
+| `gate_reattaches_when_the_daemon_drops_mid_request` | `crates/aspc/tests/cli_cmd.rs` |
+| `attach_to_a_run_hands_over_stdio` | `crates/aspc/tests/cli_cmd.rs` |
+
+Status: **met**.
+
+### 9. Unprivileged by default; cgroup enforcement is an upgrade
+Module: `crates/airspace-host/src/cgroup.rs`, `crates/airspace-engine/src/enforce.rs`,
+`crates/airspace-server/src/listen.rs`.
+
+| Test | File |
+|---|---|
+| `absent_controller_and_disabled_child_creation_each_prevent_prepare` | `crates/airspace-engine/tests/sim_restart.rs` |
+| `delegated_controllers_create_leaf_without_memory_limits_in_shadow` | `crates/airspace-engine/tests/sim_restart.rs` |
+| `support_without_memory_and_pids_is_not_enforceable` | `crates/airspace-host/tests/cgroupfs.rs` |
+| `a_leaf_symlinked_outside_the_root_is_refused_by_every_operation` | `crates/airspace-host/tests/cgroupfs.rs` |
+| `names_that_are_not_one_plain_component_are_refused_by_every_operation` | `crates/airspace-host/tests/cgroupfs.rs` |
+| `enforcement_upgrade_waits_for_readopted_advisory_setup` | `crates/airspace-engine/tests/sim_adopt.rs` |
+| `conflicting_socket_delays_upgrade_until_last_advisory_job_exits` | `crates/airspace-engine/tests/real_advisory.rs` |
+| `start_makes_the_directory_private_and_the_socket_owner_only` | `crates/airspace-server/tests/server.rs` |
+| `a_peer_with_another_uid_gets_forbidden_and_a_close` | `crates/airspace-server/tests/server.rs` |
+| `signalling_a_session_with_no_job_group_signals_nothing` | `crates/airspace-host/tests/spawn_real.rs` |
+
+Status: **met**.
+
+### 10. Host behind interfaces; deterministic simulation
+Module: `crates/airspace-host/src/lib.rs` (host interfaces), `crates/airspace-host/src/fake.rs`
+(fake host), the simulation harness `crates/airspace-engine/tests/sim_support.rs`.
+
+| Test | File |
+|---|---|
+| `profile_duration_expires_exactly_and_replays` | `crates/airspace-engine/tests/sim_controls.rs` |
+| `seeded_idle_invariant_after_profile_holds_and_limits` | `crates/airspace-engine/tests/sim_admission.rs` |
+| `shadow_records_memory_wait_pause_and_stop_but_starts_and_never_signals` | `crates/airspace-engine/tests/sim_pressure.rs` |
+| `real_advisory_runs_two_steps_and_preserves_both_logs` | `crates/airspace-engine/tests/real_advisory.rs` (real processes, for contrast) |
+
+Status: **met**.
+
+### 11. Single host first; no fleet, automatic modes, game detection, agreements or boosts
+Checked by searching `crates/` for `fleet`, `offload`, `boost`, `agreement`, `game`, and idle-detection
+terms outside test directories. The search returned no matches.
+
+Status: **by design**, which is the status the plan assigns it. No test asserts the absence. The waive
+decision for this rule is listed below.
+
+## Carried features
+
+| Feature | Module | Named test | Status |
+|---|---|---|---|
+| Ordered queue | `crates/airspace-sched/src/queue.rs` | `threads_granted_earlier_in_a_plan_leave_later_entries_waiting_at_their_position` (`crates/airspace-sched/tests/cpu.rs`); `a_removed_job_leaves_the_queue_and_later_entries_move_up` (`crates/airspace-sched/tests/queue.rs`) | met |
+| Learned peaks | `crates/airspace-memory/src/estimate.rs` | `tail_is_the_ninety_fifth_percentile_with_percent_margin` | met |
+| Durable ledger and reconcile | `crates/airspace-store/src/ledger.rs`, `crates/airspace-engine/src/reconcile.rs` | `reopen_preserves_order_and_duplicates`; `reconcile_releases_admission_after_thirty_seconds` | met |
+| Process identity by start token | `crates/airspace-host/src/procfs.rs` | `foreign_boot_or_recycled_token_reports_lost_and_never_signals` | met |
+| Hard memory ceiling with systemd-oomd, for jobs | `crates/airspace-host/src/cgroup.rs` (writes `memory.max` only in enforce mode, from `crates/airspace-engine/src/exec.rs`) | `a_leaf_with_memory_limits_also_gets_max_swap_max_and_oom_group` (`crates/airspace-host/tests/cgroupfs.rs`); `model_cap_decision_is_enforced_in_enforce_mode` (`crates/airspace-memory/tests/caps.rs`) | **deferred**: see below |
+| Agents never stopped | by construction (see rule 3) | none | by design |
+| CPU-history sampler | `crates/airspace-engine/src/sampler.rs` (`record_utilisation` writes `utilisation.jsonl`, log opened in `engine.rs`); `crates/airspace-store/src/history.rs` (reads it) | `seven_days_roll_up_utc_thread_use_and_hold_windows` covers the read side | **partial**: no test checks the write cadence |
+| Status and queue commands | `crates/airspace-engine/src/views.rs`, `crates/aspc/src/render.rs` | `status_json_prints_each_running_argv_as_the_daemon_sent_it`; `queue_and_why_answer_from_the_in_process_engine`; `status_and_queue_answer_their_documents_with_the_queued_request` (`crates/airspace-server/tests/server.rs`) | met |
+| Auto-routing hook | `crates/aspc/src/hook.rs` | `rewrites_cargo_test_inside_a_cd_chain`; `keeps_pipes_and_routes_only_the_heavy_side`; `arbitrary_commands_never_fail_the_hook` (`crates/aspc/tests/hook.rs`); nine unit tests in `crates/aspc/src/hook.rs` | met |
+| Doctor checks | `crates/aspc/src/render.rs`, `crates/airspace-engine/src/views.rs` | `doctor_without_a_daemon_fails_the_socket_check` (`crates/aspc/tests/cli_local.rs`) | **partial**: only the socket check is named; the others are not tested |
+| Private socket, JSON lines | `crates/airspace-proto/src/framing.rs`, `crates/airspace-server/src/listen.rs` | `framing_bounds_each_line_and_preserves_the_next_message`; `framing_rejects_truncation_bad_utf8_and_non_objects`; `start_makes_the_directory_private_and_the_socket_owner_only` | met |
+| Profiles | `crates/airspace-sched/src/profiles.rs`, `crates/airspace-model/src/config.rs` | `hold_all_holds_every_new_start`; `a_profile_without_kept_cpus_pins_nothing` (`crates/airspace-sched/tests/profiles.rs`); `use_until_an_rfc3339_time_ends_at_that_instant` (`crates/aspc/tests/profile_cmd.rs`) | met |
+
+## Follow-up tests
+
+The plan's orchestrator follow-up steps name these two tests. Both exist and are named here.
+
+1. `reconcile_keeps_instances_of_readopted_jobs`, in `crates/airspace-engine/tests/sim_adopt.rs`
+   (line 10). It covers the phase 10 follow-up: reconcile registers the instances of re-adopted jobs.
+2. `gate_result_converts_to_the_wire_type`, in `crates/airspace-engine/tests/gate_wire.rs` (line 14).
+   It covers the phase 8 follow-up: the engine builds the wire `GateResult` through one conversion,
+   so `airspace-gate`'s own result types do not leak onto the wire.
+
+The phase 9 follow-up (a pool adopts a recorded instance together with its setup environment) is
+covered by `a_lease_adopted_after_restart_survives_orphan_cleanup_and_is_torn_down_on_release` and
+`adopting_an_already_known_instance_keeps_its_original_lease` in `crates/airspace-provision/tests/pool.rs`.
+
+## Waive or defer (Biruk to decide)
+
+Unmet: items the code does not meet, or meets only in part, for a decision.
+
+1. **Deferred: hard per-job memory ceiling with systemd-oomd.** The cgroup `memory.max` cap is
+   written only when `memory.mode = "enforce"` (`crates/airspace-engine/src/exec.rs`). The unit file
+   sets no `ManagedOOM*` option, which `packaging/tests/install-dry-run.sh` asserts. `aspc doctor`
+   has a `systemd-oomd` row (`crates/aspc/src/render.rs:680`). Proposed: waive until memory
+   enforcement is switched on.
+2. **Deferred: pressure stops act only in enforce mode.** In shadow mode the engine records would-be
+   pauses and stops in `decisions.jsonl` and starts shards anyway. Proposed: defer with item 1.
+3. **Waive: rule 11 met by absence.** The search found nothing, but no test asserts the absence.
+   Proposed: waive.
+4. **Decision: exit codes for `forbidden` and `token_required`.** The code exits 70 (`internal`) for
+   both because neither has a row in the contract's exit table. `bad_request` is mapped to 64 in code
+   and is now in the contract's 64 row. Options: give the two their own codes, or keep 70 and say so
+   in the contract. No code is changed here.
+5. **Partial coverage, no code change proposed:** the doctor checks other than `socket` have no named
+   test; the utilisation sampler's write cadence has no test; "agents never stopped" and "one
+   lifecycle owner" hold by construction, with no test that asserts them.

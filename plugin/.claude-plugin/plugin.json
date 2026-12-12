@@ -1,0 +1,5 @@
+{
+  "name": "airspace",
+  "version": "0.1.0",
+  "description": "Routes heavy builds and tests through the airspace scheduler, and teaches agents to convert a repository to airspace and to read its queue."
+}
