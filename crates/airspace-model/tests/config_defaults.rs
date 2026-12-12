@@ -205,6 +205,161 @@ heavy = []
 "#;
 
 #[test]
+fn default_config_round_trips_through_toml() {
+    let defaults = MachineConfig::resolve_with_state_dir(
+        None,
+        &host(32, 60 << 30),
+        Path::new("/state/original"),
+    )
+    .unwrap();
+    let rendered = defaults.to_toml();
+    let reparsed = MachineConfig::resolve_with_state_dir(
+        Some(&rendered),
+        &host(8, 20 << 30),
+        Path::new("/state/other"),
+    )
+    .unwrap();
+    assert_eq!(reparsed, defaults);
+}
+
+#[test]
+fn rendered_default_config_contains_every_documented_key() {
+    let facts = host(32, 60 << 30);
+    let config = MachineConfig::resolve_with_state_dir(None, &facts, Path::new("/state")).unwrap();
+    let rendered = toml::from_str(&config.to_toml()).unwrap();
+    let documented = toml::from_str(PUBLISHED_DEFAULTS).unwrap();
+    assert_documented_keys(&documented, &rendered, "machine");
+}
+
+fn assert_documented_keys(documented: &toml::Value, rendered: &toml::Value, path: &str) {
+    if let Some(table) = documented.as_table() {
+        for (key, value) in table {
+            let path = format!("{path}.{key}");
+            let child = rendered
+                .get(key)
+                .unwrap_or_else(|| panic!("missing documented key {path}"));
+            assert_documented_keys(value, child, &path);
+        }
+    } else if let Some(array) = documented.as_array() {
+        for (index, value) in array.iter().enumerate() {
+            let path = format!("{path}[{index}]");
+            let child = rendered
+                .get(index)
+                .unwrap_or_else(|| panic!("missing documented entry {path}"));
+            assert_documented_keys(value, child, &path);
+        }
+    }
+}
+
+#[test]
+fn fully_overridden_config_round_trips_through_toml() {
+    let input = r#"
+[cpu]
+headroom_threads = 4
+window = "7s"
+start_charge = "1500ms"
+
+[memory]
+mode = "enforce"
+desktop_cushion = "3GiB"
+growth_horizon = "8s"
+sample_interval = "125ms"
+idle_sample_interval = "750ms"
+startup_settle = "4s"
+large_cutoff = "6GiB"
+unknown_estimate = "1536MiB"
+estimate_percentile = 90
+estimate_margin = "12.5%"
+estimate_margin_min = "192MiB"
+history_runs = 80
+min_runs_for_tail = 24
+cap_margin = "37.5%"
+cap_margin_min = "768MiB"
+retry_factor = 1.5
+cap_retries = 2
+
+[pressure]
+window = "3s"
+pause_some = "6.25%"
+urgent_full = "3.125%"
+stop_some = "18.75%"
+stop_windows = 4
+resume_some = "1.5625%"
+resume_windows = 3
+
+[queue]
+backfill_age_limit = "8m"
+client_grace = "20s"
+ready_hold = "90s"
+result_retention = "12h"
+max_requeues = 5
+
+[profile]
+default = "gaming"
+
+[profiles.desk]
+keep_cpus = "0-1"
+max_threads = 24
+margin = "5GiB"
+new_work = "hold-heavy"
+priority = { "team.tools" = "low" }
+
+[profiles.gaming]
+keep_cpus = "0-7,16-23"
+max_threads = 12
+margin = "8GiB"
+new_work = "hold-all"
+priority = { "team.tools" = "high" }
+
+[dashboard]
+enabled = false
+listen = "[::1]:8541"
+lan = "192.168.1.20:8541"
+token_file = "/state/custom token"
+
+[ports]
+range = "31000-31999"
+
+[resources]
+setup_timeout = "6m"
+teardown_timeout = "3m"
+idle_teardown = "12m"
+
+[gate]
+shard_target = "45s"
+max_shards = 20
+unknown_unit_duration = "7s"
+default_timeout = "40m"
+guard = "report"
+guard_max_units = 20
+prove_runs = 4
+
+[stop]
+grace = "15s"
+
+[sampler]
+history_interval = "45s"
+rotate_bytes = "80MiB"
+
+[enforcement]
+mode = "advisory"
+recheck = "45s"
+conflicts = [{ name = "local-scheduler", socket = "/state/local.sock" }]
+
+[route]
+enabled = false
+heavy = ["cargo test", "cargo build"]
+"#;
+    let facts = host(32, 60 << 30);
+    let state_dir = Path::new("/state");
+    let config = MachineConfig::resolve_with_state_dir(Some(input), &facts, state_dir).unwrap();
+    let rendered = config.to_toml();
+    let reparsed =
+        MachineConfig::resolve_with_state_dir(Some(&rendered), &facts, state_dir).unwrap();
+    assert_eq!(reparsed, config);
+}
+
+#[test]
 fn automatically_computed_defaults_follow_host_capacity() {
     for (threads, ram_gib, headroom, cushion, cutoff, unknown, shards) in [
         (32, 60, 2, 4_509_715_660, 8_375_186_227, 4_509_715_660, 64),
