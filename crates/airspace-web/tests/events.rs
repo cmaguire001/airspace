@@ -144,12 +144,19 @@ fn ids(frame: &Value) -> Vec<&str> {
 
 #[test]
 fn first_reading_is_full_then_only_changed_regions_are_sent() {
-    let mut unchanged = status_fixture();
+    // Running and waiting rows render elapsed time from the wall clock, so a minute rollover
+    // between readings would change those regions; this test needs regions that depend only on
+    // the reading.
+    let mut first = status_fixture();
+    first.running.clear();
+    first.queued.clear();
+    first.gates.clear();
+    let mut unchanged = first.clone();
     unchanged.sampled_at = NEXT.into();
     let mut changed = unchanged.clone();
     changed.sampled_at = LATER.into();
     changed.host.name = "new-host".into();
-    let script: Vec<_> = reading(status_fixture())
+    let script: Vec<_> = reading(first)
         .into_iter()
         .chain(reading(unchanged))
         .chain(reading(changed))
