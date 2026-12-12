@@ -8,21 +8,22 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use jiff::Timestamp;
-use serde::{Deserialize, Deserializer, Serialize, de};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use toml::Spanned;
 
-use crate::{CpuList, HostFacts, parse_duration, parse_percent, parse_size};
+use crate::{CpuList, HostFacts, format_size, parse_duration, parse_percent, parse_size};
 
 const GIB: u64 = 1 << 30;
 const MIB: u64 = 1 << 20;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct MachineConfig {
     pub cpu: CpuConfig,
     pub memory: MemoryConfig,
     pub pressure: PressureConfig,
     pub queue: QueueConfig,
     pub profile: ProfileConfig,
+    #[serde(serialize_with = "serialize_profiles")]
     pub profiles: BTreeMap<String, Profile>,
     pub dashboard: DashboardConfig,
     pub ports: PortConfig,
@@ -104,6 +105,11 @@ impl MachineConfig {
     pub fn profile(&self, name: &str) -> Option<&Profile> {
         self.profiles.get(name)
     }
+
+    /// Renders resolved values using the machine configuration's input format.
+    pub fn to_toml(&self) -> String {
+        toml::to_string(self).expect("resolved machine config is representable as TOML")
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -167,12 +173,12 @@ struct MachineTable {
 macro_rules! config_table {
     (
         $config:ident, $table:ident $(, $context:ident: $context_ty:ty)? {
-            $($key:ident: $ty:ty $(as $input:ty)? => $resolve:expr,)*
+            $($(#[serde(serialize_with = $serializer:literal)])? $key:ident: $ty:ty $(as $input:ty)? => $resolve:expr,)*
         }
     ) => {
-        #[derive(Clone, Debug, PartialEq)]
+        #[derive(Clone, Debug, PartialEq, Serialize)]
         pub struct $config {
-            $(pub $key: $ty,)*
+            $($(#[serde(serialize_with = $serializer)])? pub $key: $ty,)*
         }
 
         #[derive(Default, Deserialize)]
@@ -195,7 +201,9 @@ macro_rules! config_table {
 config_table! {
     CpuConfig, CpuTable, threads: u32 {
         headroom_threads: u32 as Auto<u32> => auto(headroom_threads, (threads / 16).max(1)),
+        #[serde(serialize_with = "serialize_time")]
         window: Duration as Time => value(window, Duration::from_secs(10)),
+        #[serde(serialize_with = "serialize_time")]
         start_charge: Duration as Time => value(start_charge, Duration::from_secs(10)),
     }
 }
@@ -203,19 +211,30 @@ config_table! {
 config_table! {
     MemoryConfig, MemoryTable, total: u64 {
         mode: MemoryMode => mode.unwrap_or(MemoryMode::Shadow),
+        #[serde(serialize_with = "serialize_size")]
         desktop_cushion: u64 as Auto<Size> => auto(desktop_cushion, percent_bytes(total, 7).max(2 * GIB)),
+        #[serde(serialize_with = "serialize_time")]
         growth_horizon: Duration as Time => value(growth_horizon, Duration::from_secs(5)),
+        #[serde(serialize_with = "serialize_time")]
         sample_interval: Duration as Time => value(sample_interval, Duration::from_millis(250)),
+        #[serde(serialize_with = "serialize_time")]
         idle_sample_interval: Duration as Time => value(idle_sample_interval, Duration::from_secs(1)),
+        #[serde(serialize_with = "serialize_time")]
         startup_settle: Duration as Time => value(startup_settle, Duration::from_secs(2)),
+        #[serde(serialize_with = "serialize_size")]
         large_cutoff: u64 as Auto<Size> => auto(large_cutoff, percent_bytes(total, 13).max(4 * GIB)),
+        #[serde(serialize_with = "serialize_size")]
         unknown_estimate: u64 as Auto<Size> => auto(unknown_estimate, percent_bytes(total, 7).max(GIB)),
         estimate_percentile: u32 as Percentile => value(estimate_percentile, 95),
+        #[serde(serialize_with = "serialize_percent")]
         estimate_margin: f64 as Percent => value(estimate_margin, 0.15),
+        #[serde(serialize_with = "serialize_size")]
         estimate_margin_min: u64 as Size => value(estimate_margin_min, 256 * MIB),
         history_runs: u32 => history_runs.unwrap_or(100),
         min_runs_for_tail: u32 => min_runs_for_tail.unwrap_or(40),
+        #[serde(serialize_with = "serialize_percent")]
         cap_margin: f64 as Percent => value(cap_margin, 0.25),
+        #[serde(serialize_with = "serialize_size")]
         cap_margin_min: u64 as Size => value(cap_margin_min, 512 * MIB),
         retry_factor: f64 as RetryFactor => value(retry_factor, 1.25),
         cap_retries: u32 => cap_retries.unwrap_or(1),
@@ -224,11 +243,16 @@ config_table! {
 
 config_table! {
     PressureConfig, PressureTable {
+        #[serde(serialize_with = "serialize_time")]
         window: Duration as Time => value(window, Duration::from_secs(2)),
+        #[serde(serialize_with = "serialize_percent")]
         pause_some: f64 as Percent => value(pause_some, 0.05),
+        #[serde(serialize_with = "serialize_percent")]
         urgent_full: f64 as Percent => value(urgent_full, 0.02),
+        #[serde(serialize_with = "serialize_percent")]
         stop_some: f64 as Percent => value(stop_some, 0.10),
         stop_windows: u32 => stop_windows.unwrap_or(2),
+        #[serde(serialize_with = "serialize_percent")]
         resume_some: f64 as Percent => value(resume_some, 0.02),
         resume_windows: u32 => resume_windows.unwrap_or(2),
     }
@@ -236,9 +260,13 @@ config_table! {
 
 config_table! {
     QueueConfig, QueueTable {
+        #[serde(serialize_with = "serialize_time")]
         backfill_age_limit: Duration as Time => value(backfill_age_limit, Duration::from_secs(600)),
+        #[serde(serialize_with = "serialize_time")]
         client_grace: Duration as Time => value(client_grace, Duration::from_secs(30)),
+        #[serde(serialize_with = "serialize_time")]
         ready_hold: Duration as Time => value(ready_hold, Duration::from_secs(120)),
+        #[serde(serialize_with = "serialize_time")]
         result_retention: Duration as Time => value(result_retention, Duration::from_secs(86_400)),
         max_requeues: u32 => max_requeues.unwrap_or(3),
     }
@@ -248,7 +276,9 @@ config_table! {
     DashboardConfig, DashboardTable, state_dir: &Path {
         enabled: bool => enabled.unwrap_or(true),
         listen: SocketAddr => listen.unwrap_or_else(|| SocketAddr::from((Ipv4Addr::LOCALHOST, 7461))),
+        #[serde(serialize_with = "serialize_lan")]
         lan: Option<SocketAddr> as Lan => value(lan, None),
+        #[serde(serialize_with = "serialize_token_file")]
         token_file: PathBuf as TokenFile => match token_file {
             Some(TokenFile(path)) if path != Path::new("auto") => path,
             _ => state_dir.join("dashboard.token"),
@@ -258,23 +288,30 @@ config_table! {
 
 config_table! {
     PortConfig, PortTable {
+        #[serde(serialize_with = "serialize_ports")]
         range: RangeInclusive<u16> as Ports => value(range, 20_000..=29_999),
     }
 }
 
 config_table! {
     ResourceConfig, ResourceTable {
+        #[serde(serialize_with = "serialize_time")]
         setup_timeout: Duration as Time => value(setup_timeout, Duration::from_secs(300)),
+        #[serde(serialize_with = "serialize_time")]
         teardown_timeout: Duration as Time => value(teardown_timeout, Duration::from_secs(120)),
+        #[serde(serialize_with = "serialize_time")]
         idle_teardown: Duration as Time => value(idle_teardown, Duration::from_secs(600)),
     }
 }
 
 config_table! {
     GateConfig, GateTable, threads: u32 {
+        #[serde(serialize_with = "serialize_time")]
         shard_target: Duration as Time => value(shard_target, Duration::from_secs(60)),
         max_shards: u32 as Auto<u32> => auto(max_shards, threads.saturating_mul(2)),
+        #[serde(serialize_with = "serialize_time")]
         unknown_unit_duration: Duration as Time => value(unknown_unit_duration, Duration::from_secs(5)),
+        #[serde(serialize_with = "serialize_time")]
         default_timeout: Duration as Time => value(default_timeout, Duration::from_secs(1800)),
         guard: Guard => guard.unwrap_or(Guard::Write),
         guard_max_units: u32 => guard_max_units.unwrap_or(16),
@@ -284,13 +321,16 @@ config_table! {
 
 config_table! {
     StopConfig, StopTable {
+        #[serde(serialize_with = "serialize_time")]
         grace: Duration as Time => value(grace, Duration::from_secs(10)),
     }
 }
 
 config_table! {
     SamplerConfig, SamplerTable {
+        #[serde(serialize_with = "serialize_time")]
         history_interval: Duration as Time => value(history_interval, Duration::from_secs(60)),
+        #[serde(serialize_with = "serialize_size")]
         rotate_bytes: u64 as Size => value(rotate_bytes, 64 * MIB),
     }
 }
@@ -298,6 +338,7 @@ config_table! {
 config_table! {
     EnforcementConfig, EnforcementTable {
         mode: EnforcementMode => mode.unwrap_or(EnforcementMode::Auto),
+        #[serde(serialize_with = "serialize_time")]
         recheck: Duration as Time => value(recheck, Duration::from_secs(30)),
         conflicts: Vec<Conflict> => conflicts.unwrap_or_else(|| vec![Conflict {
             name: "dp-referee".into(),
@@ -343,7 +384,7 @@ pub enum Guard {
     Off,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ProfileConfig {
     pub default: String,
 }
@@ -462,6 +503,94 @@ fn auto<T: Into<U>, U>(input: Option<Auto<T>>, default: U) -> U {
 
 fn percent_bytes(total: u64, percent: u64) -> u64 {
     total / 100 * percent + total % 100 * percent / 100
+}
+
+fn serialize_profiles<S: Serializer>(
+    profiles: &BTreeMap<String, Profile>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct ConfigProfile<'a> {
+        keep_cpus: &'a CpuList,
+        max_threads: u32,
+        #[serde(serialize_with = "serialize_size")]
+        margin: u64,
+        new_work: NewWork,
+        priority: &'a BTreeMap<String, Priority>,
+    }
+
+    serializer.collect_map(profiles.iter().map(|(name, profile)| {
+        (
+            name,
+            ConfigProfile {
+                keep_cpus: &profile.keep_cpus,
+                max_threads: profile.max_threads,
+                margin: profile.margin,
+                new_work: profile.new_work,
+                priority: &profile.priority,
+            },
+        )
+    }))
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "Serde passes fields by reference"
+)]
+fn serialize_size<S: Serializer>(bytes: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&format_size(*bytes))
+}
+
+fn serialize_time<S: Serializer>(time: &Duration, serializer: S) -> Result<S::Ok, S::Error> {
+    let seconds = time.as_secs();
+    let nanos = time.subsec_nanos();
+    if nanos == 0 {
+        serializer.collect_str(&format_args!("{seconds}s"))
+    } else {
+        let seconds = format!("{seconds}.{nanos:09}");
+        serializer.collect_str(&format_args!("{}s", seconds.trim_end_matches('0')))
+    }
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "Serde passes fields by reference"
+)]
+fn serialize_percent<S: Serializer>(fraction: &f64, serializer: S) -> Result<S::Ok, S::Error> {
+    let percent = fraction * 100.0;
+    let decoded = percent / 100.0;
+    // Scaling back to a percentage can round to a neighbor of the original input.
+    let percent = if decoded < *fraction {
+        percent.next_up()
+    } else if decoded > *fraction {
+        percent.next_down()
+    } else {
+        percent
+    };
+    serializer.collect_str(&format_args!("{percent}%"))
+}
+
+#[expect(clippy::ref_option, reason = "Serde passes fields by reference")]
+fn serialize_lan<S: Serializer>(
+    address: &Option<SocketAddr>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match address {
+        Some(address) => serializer.collect_str(address),
+        None => serializer.serialize_str(""),
+    }
+}
+
+fn serialize_token_file<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+    // A non-Unicode token path can only come from the state directory default.
+    serializer.serialize_str(path.to_str().unwrap_or("auto"))
+}
+
+fn serialize_ports<S: Serializer>(
+    range: &RangeInclusive<u16>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(&format_args!("{}-{}", range.start(), range.end()))
 }
 
 macro_rules! config_value {
