@@ -1,8 +1,8 @@
 use std::ffi::OsString;
-use std::fs::{self, DirBuilder, Permissions};
+use std::fs::{self, DirBuilder, File, Permissions};
 use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
@@ -10,6 +10,7 @@ use std::thread;
 use airspace_engine::Engine;
 use airspace_model::MachineConfig;
 use airspace_store::token_path;
+use rustix::fs::{FlockOperation, flock};
 use rustix::process::getuid;
 
 use crate::ServeError;
@@ -62,8 +63,7 @@ impl Running {
     }
 }
 
-/// Binds the socket and starts the engine and accept threads. `engine` already holds the
-/// state lock, so a socket file left at the path belongs to no live daemon and is replaced.
+/// Starts the server, replacing a stale socket only if it refuses a connection.
 pub fn start(config: ServerConfig, engine: Engine) -> Result<Running, ServeError> {
     let listener = bind(&config.socket)?;
     let (exits, exited) = mpsc::channel();
@@ -88,9 +88,26 @@ fn bind(socket: &Path) -> Result<UnixListener, ServeError> {
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     private_dir(dir)?;
+    // Servers using different state directories can race to replace the same stale socket.
+    let socket_dir = File::open(dir)
+        .map_err(|source| ServeError::io(format!("open {}", dir.display()), source))?;
+    flock(&socket_dir, FlockOperation::LockExclusive)
+        .map_err(|source| ServeError::io(format!("lock {}", dir.display()), source.into()))?;
     match fs::symlink_metadata(socket) {
-        Ok(metadata) if metadata.file_type().is_socket() => fs::remove_file(socket)
-            .map_err(|source| ServeError::io(format!("remove {}", socket.display()), source))?,
+        Ok(metadata) if metadata.file_type().is_socket() => match UnixStream::connect(socket) {
+            Ok(_) => return Err(ServeError::SocketInUse(socket.into())),
+            Err(error) if error.kind() == ErrorKind::ConnectionRefused => {
+                fs::remove_file(socket).map_err(|source| {
+                    ServeError::io(format!("remove {}", socket.display()), source)
+                })?;
+            }
+            Err(source) => {
+                return Err(ServeError::io(
+                    format!("connect to {}", socket.display()),
+                    source,
+                ));
+            }
+        },
         Ok(_) => return Err(ServeError::NotASocket(socket.into())),
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(source) => {

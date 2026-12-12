@@ -29,6 +29,7 @@ pub enum ServeError {
     NotADirectory(PathBuf),
     /// Something other than a socket sits at the socket path; it is left in place.
     NotASocket(PathBuf),
+    SocketInUse(PathBuf),
     Engine(EngineError),
     EngineStopped,
 }
@@ -57,6 +58,7 @@ impl fmt::Display for ServeError {
             Self::NotASocket(path) => {
                 write!(f, "{} exists and is not a socket", path.display())
             }
+            Self::SocketInUse(path) => write!(f, "another daemon answers on {}", path.display()),
             Self::Engine(error) => write!(f, "engine stopped: {error}"),
             Self::EngineStopped => f.write_str("engine thread stopped"),
         }
