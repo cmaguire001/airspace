@@ -646,11 +646,12 @@ mod workspace {
         (
             "airspace-web",
             "airspace-model airspace-proto airspace-server httparse jiff rustix serde serde_json",
-            "tempfile",
+            "airspace-decl airspace-engine airspace-host tempfile",
         ),
         (
             "airspaced",
-            "airspace-decl airspace-engine airspace-host airspace-model airspace-server jiff",
+            "airspace-decl airspace-engine airspace-host airspace-model airspace-server \
+             airspace-web jiff",
             "",
         ),
         (

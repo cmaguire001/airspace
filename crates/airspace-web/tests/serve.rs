@@ -71,7 +71,7 @@ fn missing_routes_and_methods_return_404_without_a_daemon_read() {
         assert!(response.text().contains("Not found"));
     }
     assert_eq!(post(addr, "/", &[], b"").status, 404);
-    assert_eq!(post(addr, "/api/cancel", &[], b"{}").status, 404);
+    assert_eq!(post(addr, "/api/missing", &[], b"{}").status, 404);
     backend.assert_calls(&[]);
 }
 

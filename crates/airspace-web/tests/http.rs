@@ -220,15 +220,20 @@ fn limits_body_to_64_kib_inclusive() {
     let backend = ScriptedBackend::default();
     let addr = run(&backend);
     for size in [0, 1, 65_535, 65_536] {
-        assert_eq!(
-            post(addr, "/api/cancel", &[], &vec![b'x'; size]).status,
-            404,
-            "{size}"
+        let response = post(
+            addr,
+            "/api/cancel",
+            &[("Content-Type", "application/json")],
+            &vec![b'x'; size],
         );
+        assert_eq!(response.status, 400, "{size}");
+        let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["code"], "bad_request", "{size}");
     }
     for length in ["65537", "99999999999999999999999999999999999"] {
         let wire = format!(
-            "POST /api/cancel HTTP/1.1\r\nHost: localhost\r\nContent-Length: {length}\r\n\r\n"
+            "POST /api/cancel HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+             Content-Length: {length}\r\n\r\n"
         );
         assert_eq!(exchange(addr, wire.as_bytes()).status, 413, "{length}");
     }
