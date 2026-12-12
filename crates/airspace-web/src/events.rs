@@ -1,11 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use airspace_proto::{GateState, Message, Request, Response as DaemonResponse};
+use rustix::io::Errno;
+use rustix::net::{RecvFlags, recv};
 use serde_json::json;
 
 use crate::backend::{Backend, query};
@@ -15,7 +17,7 @@ use crate::pages::{Ctx, PageRequest, Region, shell, states};
 use crate::routes::{Render, read_snapshot};
 
 const POLL: Duration = Duration::from_secs(1);
-const KEEP_ALIVE: Duration = Duration::from_secs(15);
+const KEEP_ALIVE: Duration = Duration::from_secs(3);
 static STREAMS: Mutex<BTreeMap<SocketAddr, usize>> = Mutex::new(BTreeMap::new());
 
 struct Slot(SocketAddr);
@@ -54,13 +56,14 @@ pub(crate) fn response(
     render: Render,
     params: Vec<String>,
     query: Vec<(String, String)>,
+    peer: TcpStream,
 ) -> Response<'_> {
     let Some(slot) = Slot::acquire(ctx.reach.bound[0]) else {
         return Response::text(503, "Too many open event streams");
     };
     Response::stream("text/event-stream", move |writer| {
         let _slot = slot;
-        stream(writer, backend, ctx, render, &params, &query)
+        stream(writer, backend, ctx, render, &params, &query, &peer)
     })
 }
 
@@ -71,29 +74,34 @@ fn stream(
     render: Render,
     params: &[String],
     query: &[(String, String)],
+    peer: &TcpStream,
 ) -> io::Result<()> {
-    writer.write_all(b"retry: 2000\n\n")?;
-    writer.flush()?;
+    let mut feed = Feed {
+        writer,
+        keep_alive_at: Instant::now(),
+    };
+    feed.write(format_args!("retry: 2000\n\n"))?;
     let mut last = Reading::default();
     let mut poll_at = Instant::now();
-    let mut keep_alive_at = poll_at + KEEP_ALIVE;
     loop {
         thread::sleep(
             poll_at
-                .min(keep_alive_at)
+                .min(feed.keep_alive_at)
                 .saturating_duration_since(Instant::now()),
         );
+        if !peer_open(peer) {
+            return Ok(());
+        }
         let now = Instant::now();
-        if now >= keep_alive_at {
-            writer.write_all(b": keep-alive\n\n")?;
-            writer.flush()?;
-            keep_alive_at = now + KEEP_ALIVE;
+        if now >= feed.keep_alive_at {
+            feed.write(format_args!(": keep-alive\n\n"))?;
         }
         if now < poll_at {
             continue;
         }
         ctx.now = jiff::Timestamp::now();
         if let Ok(snapshot) = read_snapshot(backend) {
+            last.record_contact(&mut feed, &snapshot.status.sampled_at)?;
             let page = render(&PageRequest {
                 backend,
                 snapshot: &snapshot,
@@ -105,12 +113,10 @@ fn stream(
                 let regions = std::iter::once(shell::header(&snapshot, &ctx))
                     .chain(page.regions)
                     .collect::<Vec<_>>();
-                last.update_regions(writer, snapshot.status.sampled_at, regions)?;
-            } else {
-                last.lose_contact(writer, ctx.now)?;
+                last.update_regions(&mut feed, &snapshot.status.sampled_at, regions)?;
             }
             last.update_gates(
-                writer,
+                &mut feed,
                 backend,
                 &ctx,
                 snapshot
@@ -121,9 +127,20 @@ fn stream(
                     .collect(),
             )?;
         } else {
-            last.lose_contact(writer, ctx.now)?;
+            last.lose_contact(&mut feed, ctx.now)?;
         }
         poll_at = Instant::now() + POLL;
+    }
+}
+
+fn peer_open(peer: &TcpStream) -> bool {
+    // Check for FIN even when the stream has no data to send.
+    let mut byte = [0];
+    loop {
+        match recv(peer, &mut byte[..], RecvFlags::PEEK | RecvFlags::DONTWAIT) {
+            Err(Errno::INTR) => {}
+            result => return matches!(result, Err(Errno::AGAIN)),
+        }
     }
 }
 
@@ -136,47 +153,42 @@ struct Reading {
 }
 
 impl Reading {
-    fn lose_contact(&mut self, writer: &mut dyn Write, now: jiff::Timestamp) -> io::Result<()> {
+    fn lose_contact(&mut self, feed: &mut Feed<'_>, now: jiff::Timestamp) -> io::Result<()> {
         if !self.lost {
             let since = self.sampled_at.clone().unwrap_or_else(|| now.to_string());
-            send(
-                writer,
-                "contact",
-                &json!({ "state": "lost", "since": since }),
-            )?;
+            feed.send("contact", &json!({ "state": "lost", "since": since }))?;
             self.lost = true;
         }
         Ok(())
     }
 
-    fn update_regions(
-        &mut self,
-        writer: &mut dyn Write,
-        sampled_at: String,
-        regions: Vec<Region>,
-    ) -> io::Result<()> {
+    fn record_contact(&mut self, feed: &mut Feed<'_>, sampled_at: &str) -> io::Result<()> {
         if self.lost {
-            send(
-                writer,
-                "contact",
-                &json!({ "state": "ok", "since": sampled_at }),
-            )?;
+            feed.send("contact", &json!({ "state": "ok", "since": sampled_at }))?;
             self.regions.clear();
             self.lost = false;
         }
+        self.sampled_at = Some(sampled_at.to_owned());
+        Ok(())
+    }
+
+    fn update_regions(
+        &mut self,
+        feed: &mut Feed<'_>,
+        sampled_at: &str,
+        regions: Vec<Region>,
+    ) -> io::Result<()> {
         let changed: Vec<_> = regions
             .iter()
             .filter(|region| self.regions.get(&region.id) != Some(&region.html))
             .map(|region| json!({ "id": region.id, "html": region.html.as_str() }))
             .collect();
         if !changed.is_empty() {
-            send(
-                writer,
+            feed.send(
                 "regions",
                 &json!({ "sampled_at": sampled_at, "regions": changed }),
             )?;
         }
-        self.sampled_at = Some(sampled_at);
         self.regions = regions
             .into_iter()
             .map(|region| (region.id, region.html))
@@ -187,7 +199,7 @@ impl Reading {
 
     fn update_gates(
         &mut self,
-        writer: &mut dyn Write,
+        feed: &mut Feed<'_>,
         backend: &Arc<dyn Backend>,
         ctx: &Ctx,
         gates: BTreeSet<String>,
@@ -200,7 +212,7 @@ impl Reading {
                 && detail.state == GateState::Finished
             {
                 let toast = states::gate_finished(&detail, ctx);
-                send(writer, "toast", &json!({ "html": toast.as_str() }))?;
+                feed.send("toast", &json!({ "html": toast.as_str() }))?;
             }
         }
         self.gates = gates;
@@ -208,7 +220,20 @@ impl Reading {
     }
 }
 
-fn send(writer: &mut dyn Write, name: &str, data: &serde_json::Value) -> io::Result<()> {
-    write!(writer, "event: {name}\ndata: {data}\n\n")?;
-    writer.flush()
+struct Feed<'a> {
+    writer: &'a mut dyn Write,
+    keep_alive_at: Instant,
+}
+
+impl Feed<'_> {
+    fn write(&mut self, frame: std::fmt::Arguments<'_>) -> io::Result<()> {
+        self.writer.write_fmt(frame)?;
+        self.writer.flush()?;
+        self.keep_alive_at = Instant::now() + KEEP_ALIVE;
+        Ok(())
+    }
+
+    fn send(&mut self, name: &str, data: &serde_json::Value) -> io::Result<()> {
+        self.write(format_args!("event: {name}\ndata: {data}\n\n"))
+    }
 }

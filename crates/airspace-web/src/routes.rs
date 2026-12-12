@@ -3,7 +3,7 @@ use std::sync::Arc;
 use airspace_proto::{Message, Request as DaemonRequest, Response as DaemonResponse};
 
 use crate::backend::{Backend, QueryError, query};
-use crate::http::{Request, Response};
+use crate::http::{IncomingRequest, Response};
 use crate::pages::{
     Ctx, Page, PageError, PageRequest, Reach, Snapshot, gate, history, now, profiles, shell, states,
 };
@@ -55,11 +55,15 @@ pub(crate) fn read_snapshot(backend: &Arc<dyn Backend>) -> Result<Snapshot, Quer
 }
 
 pub(crate) fn route<'a>(
-    request: Request,
+    incoming: IncomingRequest,
     backend: &'a Arc<dyn Backend>,
     config: &WebConfig,
     reach: &Reach,
 ) -> Response<'a> {
+    let IncomingRequest {
+        request,
+        event_peer,
+    } = incoming;
     let not_found = || Response::html(404, states::not_found(&request.path));
     if request.method == "POST" && request.path.starts_with("/api/") {
         return api::handle(&request, backend);
@@ -85,12 +89,15 @@ pub(crate) fn route<'a>(
         let Some((View::Page(render), params)) = view(path) else {
             return Response::html(404, states::not_found(path));
         };
+        let Some(peer) = event_peer else {
+            return Response::text(503, "Event stream unavailable");
+        };
         let query = request
             .query
             .into_iter()
             .filter(|(key, _)| key != "view")
             .collect();
-        return events::response(backend, ctx, render, params, query);
+        return events::response(backend, ctx, render, params, query, peer);
     }
     let Some((view, params)) = view(&request.path) else {
         return not_found();

@@ -115,8 +115,10 @@
   function openFeed() {
     const params = new URLSearchParams(location.search);
     params.set("view", decodeURIComponent(location.pathname));
-    feed = new EventSource("/events?" + params);
-    feed.addEventListener("regions", event => {
+    const source = new EventSource("/events?" + params);
+    feed = source;
+    receivedReading = false;
+    source.addEventListener("regions", event => {
       const reading = JSON.parse(event.data);
       if (live.hasAttribute("data-reload-on-contact")) {
         location.reload();
@@ -136,12 +138,20 @@
       echo();
       tick();
     });
-    feed.addEventListener("contact", event => {
+    source.addEventListener("contact", event => {
       const {state, since} = JSON.parse(event.data);
       contact(state === "ok", state === "ok" || receivedReading || !Number.isFinite(sample) ? Date.parse(since) : NaN);
     });
-    feed.addEventListener("error", () => contact(false));
-    feed.addEventListener("toast", event => toast(JSON.parse(event.data).html, true));
+    source.addEventListener("error", () => {
+      if (feed !== source) return;
+      contact(false);
+      if (source.readyState === EventSource.CLOSED) {
+        setTimeout(() => {
+          if (feed === source) openFeed();
+        }, 2000);
+      }
+    });
+    source.addEventListener("toast", event => toast(JSON.parse(event.data).html, true));
   }
 
   function toast(content, markup = false) {
@@ -276,7 +286,6 @@
     renewal = setTimeout(() => {
       renewal = undefined;
       if (feed && [...pending.values()].some(write => write.waiting)) {
-        receivedReading = false;
         feed.close();
         openFeed();
       }
