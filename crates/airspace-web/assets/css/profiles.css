@@ -35,7 +35,7 @@
 .dial .stepper .of { color: var(--ink-3); }
 .dial .stepper button:disabled { background: transparent; }
 
-.as.view-only .dial .seg [data-write] { display: inline-flex; pointer-events: none; }
+.as.view-only .dial .seg [data-write], .as.view-only .dial .stepper [data-write] { display: inline-flex; pointer-events: none; }
 
 .cpupick { display: flex; align-items: center; gap: 14px; }
 .cpupick svg { width: 96px; height: 96px; overflow: visible; flex: none; }

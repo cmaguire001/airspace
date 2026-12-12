@@ -38,12 +38,13 @@
 .chart.bars .base { stroke: var(--line-2); }
 
 table.slow { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 13px; }
-table.slow td { padding: 8px 10px 8px 0; border-bottom: 1px solid var(--line); }
+table.slow tr { border-bottom: 1px solid var(--line); }
+table.slow td { padding: 8px 10px 8px 0; line-height: 20px; }
 table.slow td.repo, table.slow td.step { color: var(--ink-3); }
 table.slow td.repo { width: 92px; }
 table.slow td.median { text-align: right; color: var(--ink); white-space: nowrap; }
 table.slow td.runs { text-align: right; color: var(--ink-3); padding-right: 0; white-space: nowrap; }
-table.slow code { overflow-wrap: anywhere; }
+table.slow code { overflow-wrap: anywhere; line-height: 20px; }
 
 .mem-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .mem-head .enf { display: inline-flex; align-items: center; gap: 10px; }

@@ -259,6 +259,19 @@ fn timeline_bars_sit_at_hand_computed_percentages() {
 }
 
 #[test]
+fn axis_ticks_fall_on_whole_minutes_at_their_own_positions() {
+    let id = "g-t3";
+    let detail = fixture(id, |_| {});
+    let (page, _) = render_at(NOW, id, &detail, [probe(id, 6, 0)], &[]);
+    let timeline = region(&page, "timeline");
+
+    assert!(timeline.contains(r#"style="--grid:30.0%""#));
+    assert!(timeline.contains(
+        r#"<div class="axis"><span style="left:0.0%">0</span><span style="left:30.0%">1m</span><span style="left:60.0%">2m</span><span style="left:90.0%">3m</span></div>"#
+    ));
+}
+
+#[test]
 fn finished_gate_bars_end_at_the_last_event_and_have_no_now_line() {
     let id = "g-t4";
     let detail = fixture(id, |value| {

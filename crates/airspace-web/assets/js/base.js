@@ -250,8 +250,8 @@
     } catch {
       // A malformed operation can still show its declared command.
     }
-    echoes.textContent = text;
-    echoes.hidden = !text;
+    echoes.textContent = text || echoes.dataset.default || "";
+    echoes.hidden = !echoes.textContent;
   }
 
   function keyFor(control) {
@@ -399,9 +399,10 @@
     if (event.key.toLowerCase() === "c" && !event.ctrlKey && !event.metaKey && !event.altKey
         && !event.target.closest("input, textarea, select, [contenteditable]")) {
       const target = event.target.closest("[data-copy]");
-      if (target) {
+      const value = target ? target.dataset.copy : echoes?.textContent;
+      if (value) {
         event.preventDefault();
-        copy(target.dataset.copy);
+        copy(value);
       }
     }
   });

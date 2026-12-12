@@ -215,6 +215,21 @@ fn in_use_and_default_marks_follow_the_reading_independently() {
 }
 
 #[test]
+fn the_default_profile_leads_the_list() {
+    let mut docs = support::profiles_fixture();
+    docs.default = "away".into();
+    let page = render_with(support::status_fixture(), docs, None, &ctx(None)).unwrap();
+    let links: Vec<_> = tags(&region(&page, "list"), "data-profile=")
+        .iter()
+        .map(|tag| attribute(tag, "href"))
+        .collect();
+    assert_eq!(
+        links,
+        ["/profiles/away", "/profiles/desk", "/profiles/gaming"]
+    );
+}
+
+#[test]
 fn the_active_profile_is_selected_by_default_and_the_named_one_otherwise() {
     for (name, current) in [
         (None, "desk"),

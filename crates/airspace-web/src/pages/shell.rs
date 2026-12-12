@@ -27,10 +27,20 @@ pub fn document(page: &Page, snapshot: &Snapshot, ctx: &Ctx) -> Html {
     for region in &page.regions {
         body.push_str(region.html.as_str());
     }
-    body.push_str(
-        r#"</main><footer class="echo"><code data-echo hidden></code><span class="hint"><kbd>c</kbd>copy</span></footer><div class="toasts" data-toasts role="status"></div>"#,
+    let command = default_command(page.tab);
+    let _ = write!(
+        body,
+        r#"</main><footer class="echo"><code data-echo data-default="{command}">{command}</code><span class="hint"><kbd>c</kbd>copy</span></footer><div class="toasts" data-toasts role="status"></div>"#,
     );
     wrap(&page.title, &Html::raw(body))
+}
+
+fn default_command(tab: Tab) -> &'static str {
+    match tab {
+        Tab::Now | Tab::Gates => "aspc status",
+        Tab::Profiles => "aspc profile list",
+        Tab::History => "aspc report --days 7",
+    }
 }
 
 fn tabs(current: Tab) -> Html {

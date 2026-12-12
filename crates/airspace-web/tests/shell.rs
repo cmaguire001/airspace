@@ -60,6 +60,14 @@ fn every_tab_marks_only_its_own_link_and_keeps_the_shell() {
         assert!(html.contains(r#"<span class="host">devbox</span>"#));
         assert!(html.contains(r#"<svg class="mark""#));
         assert!(html.contains(r#"<footer class="echo""#));
+        let command = match tab {
+            Tab::Now | Tab::Gates => "aspc status",
+            Tab::Profiles => "aspc profile list",
+            Tab::History => "aspc report --days 7",
+        };
+        assert!(html.contains(&format!(
+            r#"<code data-echo data-default="{command}">{command}</code>"#
+        )));
         assert!(html.contains(r#"<section data-region="example">Ready</section>"#));
         assert!(html.contains("<title>Example &lt;title&gt;</title>"));
     }

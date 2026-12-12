@@ -53,7 +53,16 @@ pub fn render(request: &PageRequest<'_>) -> Result<Page, PageError> {
 
 fn list(doc: &ProfilesDoc, selected: Option<&ProfileDoc>, threads: u32) -> Region {
     let mut rows = String::new();
-    for profile in &doc.profiles {
+    let default_first = doc
+        .profiles
+        .iter()
+        .filter(|profile| profile.name == doc.default)
+        .chain(
+            doc.profiles
+                .iter()
+                .filter(|profile| profile.name != doc.default),
+        );
+    for profile in default_first {
         let name = esc(&profile.name);
         let current = selected.is_some_and(|chosen| chosen.name == profile.name);
         let (class, aria) = if current {

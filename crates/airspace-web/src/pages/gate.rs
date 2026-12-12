@@ -379,6 +379,18 @@ fn percent(value: i64, length: i64) -> String {
     format!("{}.{}%", tenths / 10, tenths % 10)
 }
 
+const AXIS_STEPS_MS: [i64; 13] = [
+    1_000, 2_000, 5_000, 10_000, 15_000, 30_000, 60_000, 120_000, 300_000, 600_000, 900_000,
+    1_800_000, 3_600_000,
+];
+
+fn axis_step(length: i64) -> i64 {
+    AXIS_STEPS_MS
+        .into_iter()
+        .find(|step| length / step <= 4)
+        .unwrap_or_else(|| (length / 4 / 3_600_000 + 1) * 3_600_000)
+}
+
 fn axis_label(ms: i64) -> String {
     let seconds = u64::try_from(ms / 1_000).unwrap_or(0);
     match seconds {
@@ -542,9 +554,15 @@ fn timeline_region(
             shard_row(detail, shard, chosen, multi, span)
         })
         .collect();
+    let step = axis_step(length);
     let mut axis = String::new();
-    for quarter in 0..=4 {
-        let _ = write!(axis, "<span>{}</span>", axis_label(length * quarter / 4));
+    for tick in (0..=length).step_by(usize::try_from(step).unwrap_or(1)) {
+        let _ = write!(
+            axis,
+            r#"<span style="left:{}">{}</span>"#,
+            percent(tick, length),
+            axis_label(tick),
+        );
     }
     let nowline = if span.live && (span.origin..=span.end).contains(&span.now) {
         let thousandths = (i128::from(span.now - span.origin) * 1000 + i128::from(length) / 2)
@@ -558,7 +576,8 @@ fn timeline_region(
         String::new()
     };
     Html::raw(format!(
-        r#"<div class="tl" data-region="timeline" role="group" aria-label="Shard timeline">{rows}<div class="axis">{axis}</div>{nowline}</div>"#
+        r#"<div class="tl" data-region="timeline" role="group" aria-label="Shard timeline" style="--grid:{}">{rows}<div class="axis">{axis}</div>{nowline}</div>"#,
+        percent(step, length),
     ))
 }
 
