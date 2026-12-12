@@ -453,7 +453,8 @@ mod workspace {
         (
             "airspace-engine",
             "airspace-decl airspace-gate airspace-host airspace-lint airspace-memory airspace-model \
-             airspace-proto airspace-provision airspace-sched airspace-store jiff",
+             airspace-proto airspace-provision airspace-sched airspace-store jiff rustix serde \
+             serde_json",
             "tempfile",
         ),
         (
@@ -657,6 +658,9 @@ use_try_shorthand = true
                 assert_eq!(options["path"].as_str(), Some(path.as_str()));
             } else {
                 let options_expected = match (package, name.as_str()) {
+                    ("airspace-engine", "rustix") => {
+                        "workspace = true\nfeatures = ['event', 'fs', 'pipe']"
+                    }
                     ("airspace-host", "rustix") => {
                         r#"workspace = true
 features = ["event", "fs", "net", "pipe", "process", "rand", "thread"]"#
