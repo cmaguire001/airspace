@@ -214,11 +214,11 @@ fn idle_reading_keeps_the_header_and_exact_empty_regions() {
     );
     assert_eq!(
         reading["regions"][1]["html"],
-        r#"<section data-region="running">Nothing running</section>"#
+        r#"<section class="now-main" data-region="running"><div class="empty"><p><b>Nothing running</b>1/32 free</p></div></section>"#
     );
     assert_eq!(
         reading["regions"][2]["html"],
-        r#"<section data-region="waiting">Nothing waiting</section>"#
+        r#"<section class="now-main" data-region="waiting"></section>"#
     );
     backend.assert_calls(&[Request::Status {}, Request::ProfileList {}]);
 }
