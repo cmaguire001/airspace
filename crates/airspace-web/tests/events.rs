@@ -247,6 +247,9 @@ fn disappearing_gates_query_each_id_once_and_report_the_result() {
     let backend = ScriptedBackend::script(script);
     let mut stream = Stream::open(run(&backend), "%2Fgates");
     assert_eq!(ids(&stream.event("regions")), ["header", "gates"]);
+    let shrunk = stream.event("regions");
+    assert_eq!(shrunk["sampled_at"], NEXT);
+    assert_eq!(ids(&shrunk), ["gates"]);
     let failed = stream.event("toast");
     let html = failed["html"].as_str().unwrap();
     assert!(html.contains("g-7f3a</code> failed · 3m 02s"));
