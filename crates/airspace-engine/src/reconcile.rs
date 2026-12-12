@@ -178,6 +178,12 @@ impl Engine {
                 }
             }
             LedgerRecord::ProposalPending { repo, proposal, .. } => {
+                // Older engines recorded proposals before the finished result.
+                if let Some(request) = self.requests.get_mut(&RequestId(proposal.gate.clone()))
+                    && request.finished.is_none()
+                {
+                    request.mark_proposals_handled();
+                }
                 self.remember_proposal(&repo.to_string_lossy(), proposal);
             }
             LedgerRecord::ProposalResolved {

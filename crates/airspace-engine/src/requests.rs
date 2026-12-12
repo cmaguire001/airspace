@@ -12,7 +12,8 @@ use airspace_gate::{
 };
 use airspace_model::{JobId, JobKind, JobSpec, RequestId, RequestKind, ThreadRange, fingerprint};
 use airspace_proto::{
-    AcceptedState, Guard, LintFinding, Message, Outcome, Request, Response, RunResult, ShardState,
+    AcceptedState, GateResult, Guard, LintFinding, Message, Outcome, Request, Response, RunResult,
+    ShardState,
 };
 use airspace_sched::{ResourceKind, ResourceUse};
 use airspace_store::{LedgerRecord, RequestResult, RunManifest};
@@ -38,6 +39,13 @@ pub(crate) struct RequestState {
     pub(crate) gate: Option<Box<Gate>>,
     pub(crate) cancellation: Option<StopReason>,
     pub(crate) expired: bool,
+    proposals: ProposalState,
+}
+
+#[derive(PartialEq, Eq)]
+enum ProposalState {
+    AwaitingClient,
+    Handled,
 }
 
 pub(crate) struct Gate {
@@ -68,6 +76,34 @@ struct GateLocation<'a> {
 }
 
 impl RequestState {
+    fn writes_serial(&self) -> bool {
+        matches!(
+            self.request,
+            Request::SubmitGate {
+                guard: Guard::Write,
+                ..
+            }
+        )
+    }
+
+    fn unclaimed_proposals(&self) -> Option<&GateResult> {
+        match self.result.as_ref()? {
+            RequestResult::Gate(result)
+                if self.writes_serial()
+                    && self.proposals == ProposalState::AwaitingClient
+                    && !result.serial_written
+                    && !result.serial_proposals.is_empty() =>
+            {
+                Some(result)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn mark_proposals_handled(&mut self) {
+        self.proposals = ProposalState::Handled;
+    }
+
     pub(crate) fn outcome(&self) -> Option<Outcome> {
         match self.result.as_ref()? {
             RequestResult::Run(run) => Some(run.outcome),
@@ -282,6 +318,7 @@ impl Engine {
                 gate: gate.map(Box::new),
                 cancellation: None,
                 expired: false,
+                proposals: ProposalState::AwaitingClient,
             },
         );
         Ok(())
@@ -719,6 +756,13 @@ impl Engine {
             .get(&id)
             .filter(|r| !r.expired)
             .ok_or_else(|| EngineError::UnknownId(id.clone()))?;
+        if request.writes_serial()
+            && request.finished.is_some_and(|finished| {
+                elapsed(finished, self.time.wall) >= millis(self.deps.config.queue.result_retention)
+            })
+        {
+            return Err(EngineError::UnknownId(id));
+        }
         if request.gate.is_some() && stdio.is_some() {
             return Err(bad("gate attach takes no stdio"));
         }
@@ -746,7 +790,11 @@ impl Engine {
                 }
                 self.requests.get_mut(&id).unwrap().client = Some(send);
             } else {
-                let _ = send.send(Message::Response(terminal(result)));
+                let event = terminal(result);
+                if request.unclaimed_proposals().is_some() {
+                    self.mark_proposals_handled(&id)?;
+                }
+                let _ = send.send(Message::Response(event));
             }
             return Ok(receive);
         }
@@ -895,10 +943,15 @@ impl Engine {
         let retention = millis(config.result_retention);
         let client_grace = millis(config.client_grace);
         let mut cancel = Vec::new();
+        let mut unclaimed = Vec::new();
         for (id, request) in &mut self.requests {
             if let Some(finished) = request.finished {
                 if request.client.is_none() && elapsed(finished, now) >= retention {
-                    request.expired = true;
+                    if let Some(result) = request.unclaimed_proposals() {
+                        unclaimed.push((id.clone(), finished, result.clone()));
+                    } else {
+                        request.expired = true;
+                    }
                 }
             } else if request.deadline.is_some_and(|deadline| deadline <= now) {
                 cancel.push((id.clone(), StopReason::Deadline));
@@ -909,6 +962,17 @@ impl Engine {
             {
                 cancel.push((id.clone(), StopReason::Cancelled));
             }
+        }
+        unclaimed.sort_by_key(|(_, finished, _)| *finished);
+        for (id, _, result) in unclaimed {
+            let path = self.proposals_handled_path(&id);
+            if !path.try_exists()? {
+                self.store_proposals(&id, &result)?;
+                atomic_write(&path, b"")?;
+            }
+            let request = self.requests.get_mut(&id).unwrap();
+            request.mark_proposals_handled();
+            request.expired = true;
         }
         for job in self.jobs.values() {
             if job.finished.is_none()
@@ -1052,7 +1116,9 @@ impl Engine {
         code: i32,
     ) -> Result<(), EngineError> {
         let result = self.gate_result(id, outcome, code);
-        self.store_proposals(id, &result)?;
+        if !self.requests[id].writes_serial() {
+            self.store_proposals(id, &result)?;
+        }
         self.finish_request(id, RequestResult::Gate(result))
     }
 
@@ -1075,18 +1141,35 @@ impl Engine {
             .values()
             .any(|job| job.spec.request == *id && job.relay.is_some())
         {
-            self.deliver_result(id);
+            self.deliver_result(id)?;
         }
         Ok(())
     }
 
-    pub(crate) fn deliver_result(&mut self, id: &RequestId) {
+    pub(crate) fn deliver_result(&mut self, id: &RequestId) -> Result<(), EngineError> {
         let request = self.requests.get_mut(id).unwrap();
         if let Some(result) = &request.result
             && let Some(sender) = request.client.take()
+            && sender.send(Message::Response(terminal(result))).is_ok()
+            && request.unclaimed_proposals().is_some()
         {
-            let _ = sender.send(Message::Response(terminal(result)));
+            self.mark_proposals_handled(id)?;
         }
+        Ok(())
+    }
+
+    fn proposals_handled_path(&self, id: &RequestId) -> PathBuf {
+        self.deps
+            .state_dir
+            .join("runs")
+            .join(id.as_str())
+            .join("serial-proposals-handled")
+    }
+
+    fn mark_proposals_handled(&mut self, id: &RequestId) -> Result<(), EngineError> {
+        atomic_write(&self.proposals_handled_path(id), b"")?;
+        self.requests.get_mut(id).unwrap().mark_proposals_handled();
+        Ok(())
     }
 
     pub(crate) fn run_result(

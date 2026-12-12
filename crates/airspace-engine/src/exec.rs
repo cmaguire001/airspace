@@ -1476,7 +1476,7 @@ impl Engine {
             }
         }
         for request in drained {
-            self.deliver_result(&request);
+            self.deliver_result(&request)?;
         }
         Ok(progress)
     }

@@ -453,15 +453,28 @@ impl Engine {
         }
         let repo = &result.repo;
         let serial = load_serial(repo)?;
+        let observed_at = self.requests[id].finished.unwrap_or(self.time.wall);
         for item in &result.serial_proposals {
-            if serial.contains(&item.step, &item.unit) {
+            if serial.contains(&item.step, &item.unit)
+                || self.proposals.get(repo).is_some_and(|pending| {
+                    pending.iter().any(|proposal| {
+                        proposal.step == item.step
+                            && proposal.unit == item.unit
+                            && (proposal.gate == id.as_str()
+                                || proposal
+                                    .observed_at
+                                    .parse::<Timestamp>()
+                                    .is_ok_and(|at| at > observed_at))
+                    })
+                })
+            {
                 continue;
             }
             let proposal = PendingProposal {
                 step: item.step.clone(),
                 unit: item.unit.clone(),
                 gate: id.to_string(),
-                observed_at: self.time.wall.to_string(),
+                observed_at: result.finished_at.clone(),
                 failed_in_parallel: true,
                 passed_alone: true,
             };
