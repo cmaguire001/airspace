@@ -1,0 +1,822 @@
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File};
+use std::io::{self, BufRead as _, BufReader};
+use std::path::{Path, PathBuf};
+
+use airspace_gate::{InterruptKind, ShardOutcome, ShardSpec};
+use airspace_host::StartToken;
+use airspace_model::{JobId, JobSpec, RequestId, StartsHold, ThreadsHold};
+use airspace_proto::{Outcome, WaitRecord};
+use airspace_provision::InstanceRecord;
+use airspace_sched::{Candidate, Holder, ResourceKey, ResourceKind};
+use airspace_store::{LedgerRecord, RequestResult, RunManifest};
+use jiff::Timestamp;
+
+use crate::control::STARTS;
+use crate::engine::{elapsed, millis};
+use crate::exec::{Finished, Job, LaunchRecord, Running};
+use crate::requests::safe_component;
+use crate::{Engine, EngineError};
+
+#[derive(Default)]
+struct Replay {
+    ready: HashMap<RequestId, Vec<ShardSpec>>,
+    completed: HashMap<RequestId, Timestamp>,
+    finishes: HashMap<JobId, String>,
+    instances: BTreeMap<String, (PathBuf, String)>,
+}
+
+impl Engine {
+    pub(crate) fn reconcile(&mut self, records: Vec<LedgerRecord>) -> Result<(), EngineError> {
+        self.load_waits()?;
+        let mut replay = Replay::default();
+        for record in &records {
+            match record {
+                LedgerRecord::RequestFinished { ts, result } => {
+                    replay.completed.insert(result_id(result), *ts);
+                }
+                LedgerRecord::JobRequeued { job, reason, .. } => {
+                    replay.finishes.insert(job.clone(), reason.clone());
+                }
+                _ => {}
+            }
+        }
+        self.replaying = true;
+        for record in records {
+            self.replay_record(record, &mut replay)?;
+        }
+        self.replaying = false;
+        self.restore_live_leases()?;
+        self.restore_instances(replay.instances)?;
+        self.restore_pending(replay.ready)?;
+        self.restore_running()?;
+        self.dispose_orphans()?;
+        self.settle_requests()?;
+        self.expire_requests()?;
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the ledger variants are replayed in one match"
+    )]
+    fn replay_record(
+        &mut self,
+        record: LedgerRecord,
+        replay: &mut Replay,
+    ) -> Result<(), EngineError> {
+        match record {
+            LedgerRecord::RequestSubmitted { ts, id, request } => {
+                let retained = replay.completed.get(&id).is_none_or(|finished| {
+                    elapsed(*finished, self.time.wall)
+                        < millis(self.deps.config.queue.result_retention)
+                });
+                let gate =
+                    if matches!(*request, airspace_proto::Request::SubmitRun { .. }) || !retained {
+                        None
+                    } else {
+                        self.restore_gate(&id, &request, ts, replay.completed.contains_key(&id))?
+                    };
+                self.insert_request(id.clone(), *request, gate, None, ts)?;
+                if !retained {
+                    self.requests.get_mut(&id).unwrap().expired = true;
+                }
+            }
+            LedgerRecord::JobQueued { ts, job } => {
+                self.restore_queue(*job, ts, &mut replay.ready)?;
+            }
+            LedgerRecord::JobStarted {
+                ts,
+                job,
+                pid,
+                start_token,
+                leaf,
+            } => {
+                if self.jobs.contains_key(&job) {
+                    self.restore_start(
+                        &job,
+                        ts,
+                        pid,
+                        StartToken {
+                            boot_id: start_token.boot_id,
+                            starttime: start_token.starttime,
+                        },
+                        leaf,
+                    )?;
+                }
+            }
+            LedgerRecord::JobFinished {
+                ts,
+                job,
+                outcome,
+                exit_code,
+                duration_ms,
+                peak_bytes,
+            } => {
+                if self.jobs.contains_key(&job) {
+                    let finish = Finished {
+                        at: ts,
+                        code: exit_code,
+                        outcome,
+                        duration: duration_ms,
+                        peak: peak_bytes,
+                    };
+                    self.restore_finish(
+                        &job,
+                        finish,
+                        replay.finishes.get(&job).map(String::as_str),
+                    )?;
+                }
+            }
+            LedgerRecord::RequestFinished { ts, result } => {
+                let id = result_id(&result);
+                if let Some(request) = self.requests.get_mut(&id) {
+                    if let RequestResult::Gate(gate) = &result {
+                        self.recent_repos.insert(gate.repo.clone(), ts);
+                    }
+                    request.result = Some(result);
+                    request.finished = Some(ts);
+                    self.controls.gate_limits.remove(&id);
+                }
+            }
+            LedgerRecord::ProfileSet {
+                ts,
+                name,
+                source,
+                until,
+            } => {
+                if self.deps.config.profile(&name).is_some() {
+                    self.set_profile(name, source, until, ts)?;
+                }
+            }
+            LedgerRecord::HoldSet {
+                purpose,
+                threads,
+                until,
+                ..
+            } => {
+                if purpose == STARTS {
+                    self.controls.holds.starts = Some(StartsHold { until });
+                } else if let Some(until) = until {
+                    self.controls
+                        .holds
+                        .threads
+                        .insert(purpose, ThreadsHold { threads, until });
+                }
+            }
+            LedgerRecord::HoldReleased { purpose, .. } => self.release(&purpose)?,
+            LedgerRecord::LimitSet { id, threads, .. } => self.apply_limit(id, threads),
+            LedgerRecord::Attached { id, .. } => {
+                if let Some(request) = self.requests.get_mut(&id) {
+                    request.detached = None;
+                }
+            }
+            LedgerRecord::Detached { ts, id } => {
+                if let Some(request) = self.requests.get_mut(&id) {
+                    request.detached = Some(ts);
+                }
+            }
+            LedgerRecord::ProposalPending { repo, proposal, .. } => {
+                self.remember_proposal(&repo.to_string_lossy(), proposal);
+            }
+            LedgerRecord::ProposalResolved {
+                repo, step, unit, ..
+            } => self.forget_proposal(&repo.to_string_lossy(), &step, &unit),
+            LedgerRecord::InstanceCreated {
+                name,
+                repo,
+                resource,
+                ..
+            } => {
+                if safe_component(&name) {
+                    replay.instances.insert(name, (repo, resource));
+                }
+            }
+            LedgerRecord::InstanceDestroyed { name, .. } => {
+                replay.instances.remove(&name);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn restore_instances(
+        &mut self,
+        instances: BTreeMap<String, (PathBuf, String)>,
+    ) -> Result<(), EngineError> {
+        for (name, (repo, resource)) in instances {
+            let record = match self.inspect_instance(&name) {
+                Ok(record) => record,
+                Err(EngineError::Internal(_)) if !self.instance_path(&name).exists() => {
+                    InstanceRecord {
+                        repo: repo.display().to_string(),
+                        resource,
+                        instance: name.clone(),
+                        teardown: None,
+                    }
+                }
+                Err(error) => return Err(error),
+            };
+            self.orphans.insert(name, record);
+        }
+        Ok(())
+    }
+
+    fn restore_pending(
+        &mut self,
+        mut ready: HashMap<RequestId, Vec<ShardSpec>>,
+    ) -> Result<(), EngineError> {
+        for id in self.active_requests() {
+            self.requests.get_mut(&id).unwrap().fail_fast_pending = false;
+            if let Some(shards) = ready.remove(&id) {
+                for shard in shards {
+                    self.enqueue_shard(&id, shard)?;
+                }
+            }
+            if self.requests[&id].gate.is_none()
+                && !self.jobs.values().any(|job| job.spec.request == id)
+            {
+                let spec = self.run_spec(&id);
+                self.enqueue(Job::new(
+                    spec,
+                    None,
+                    Vec::new(),
+                    self.time.wall,
+                    self.time.ms,
+                ))?;
+            }
+            let cancel = match fs::read(self.run_dir(&id).join("cancel.json")) {
+                Ok(bytes) => Some(serde_json::from_slice(&bytes)?),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            };
+            if let Some(reason) = cancel {
+                self.cancel_request(&id, reason)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn restore_running(&mut self) -> Result<(), EngineError> {
+        let running: Vec<_> = self
+            .jobs
+            .iter()
+            .filter(|(_, job)| job.running.is_some())
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in running {
+            let process = self.jobs[&id].running.as_ref().unwrap();
+            let exit = self.deps.spawner.read_exit(&process.exit)?;
+            if exit.is_none() && self.same_process(process)? {
+                let estimate = self.job_estimate(&self.jobs[&id]);
+                self.memory.charge(&id, &estimate, self.time.ms);
+                self.reconciling_until = self.time.ms.saturating_add(30_000);
+            } else {
+                let exit = match exit {
+                    Some(exit) => Some(exit),
+                    None => self.deps.spawner.read_exit(&process.exit)?,
+                };
+                self.finish_process(&id, exit.as_ref(), None)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn settle_requests(&mut self) -> Result<(), EngineError> {
+        for id in self.active_requests() {
+            if self.requests[&id].gate.is_some() {
+                self.dispatch_shards(&id)?;
+            } else if let Some(job) = self
+                .jobs
+                .values()
+                .find(|job| job.spec.request == id && job.finished.is_some())
+            {
+                let finish = job.finished.as_ref().unwrap();
+                let result = self.run_result(
+                    &id,
+                    finish.outcome,
+                    finish.code,
+                    finish.duration,
+                    finish.peak,
+                );
+                self.finish_request(&id, RequestResult::Run(result))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn active_requests(&self) -> Vec<RequestId> {
+        self.requests
+            .iter()
+            .filter(|(_, request)| request.result.is_none())
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    fn restore_gate(
+        &self,
+        id: &RequestId,
+        request: &airspace_proto::Request,
+        submitted: Timestamp,
+        finished: bool,
+    ) -> Result<Option<crate::requests::Gate>, EngineError> {
+        let saved = RunManifest::read(&self.deps.state_dir, id)?;
+        if let Some(manifest) = &saved
+            && let Some(gate) = self.load_gate_plan(id, submitted, manifest.clone())?
+        {
+            return Ok(Some(gate));
+        }
+        let seed = saved.as_ref().map_or(0, |manifest| manifest.seed);
+        match self.build_gate(id, request, seed, submitted) {
+            Ok((mut gate, _)) => {
+                if let Some(manifest) = saved {
+                    gate.manifest = manifest;
+                }
+                Ok(Some(gate))
+            }
+            Err(_) if finished => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn load_waits(&mut self) -> Result<(), EngineError> {
+        for name in ["waits.jsonl.1", "waits.jsonl"] {
+            let path = self.deps.state_dir.join(name);
+            let file = match File::open(path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            for line in BufReader::new(file).lines() {
+                let row: WaitRecord = serde_json::from_str(&line?)?;
+                self.waits
+                    .entry(RequestId(row.id.clone()))
+                    .or_default()
+                    .push(row);
+            }
+        }
+        Ok(())
+    }
+
+    fn restore_queue(
+        &mut self,
+        spec: JobSpec,
+        ts: Timestamp,
+        ready: &mut HashMap<RequestId, Vec<ShardSpec>>,
+    ) -> Result<(), EngineError> {
+        self.used_jobs.insert(spec.id.clone());
+        if self.jobs.contains_key(&spec.id) || self.requests[&spec.request].expired {
+            return Ok(());
+        }
+        let mut shard = None;
+        let mut uses = Vec::new();
+        let request_id = spec.request.clone();
+        if let Some(gate) = self.requests.get_mut(&request_id).unwrap().gate.as_mut() {
+            let pending = ready.entry(request_id.clone()).or_default();
+            if pending.is_empty() {
+                pending.extend(gate.run.ready_shards());
+            }
+            if let Some(index) = pending.iter().position(|shard| {
+                Some(&shard.step) == spec.step.as_ref()
+                    && Some(shard.shard) == spec.shard
+                    && shard.seed == spec.seed
+            }) {
+                let found = pending.remove(index);
+                gate.attempts.insert(found.id, spec.id.clone());
+                uses = self.shard_resources(&request_id, &found);
+                shard = Some(found);
+            } else {
+                return Err(EngineError::Internal(format!(
+                    "could not restore queued shard {}",
+                    spec.id
+                )));
+            }
+        } else if spec.kind == airspace_model::JobKind::Shard {
+            return Ok(());
+        }
+        let enqueued = self.time.ms.saturating_sub(elapsed(ts, self.time.wall));
+        let mut job = Job::new(spec, shard, uses, ts, enqueued);
+        if let Some(rows) = self.waits.get(&request_id) {
+            let id = job.spec.id.clone();
+            for row in rows.iter().filter(|row| row.job == id.as_str()) {
+                Self::restore_wait(&mut job, row);
+            }
+            if let Some(request) = self.requests.get_mut(&request_id) {
+                request.wait_ms = request
+                    .wait_ms
+                    .saturating_add(job.waits.iter().map(|wait| wait.ms).sum::<u64>());
+            }
+        }
+        let ready_at = if job.spec.kind == airspace_model::JobKind::Run
+            && self.requests[&request_id].fail_fast
+            && job
+                .wait
+                .as_ref()
+                .is_some_and(|wait| wait.reason == "not_attached")
+        {
+            job.wait_since
+        } else {
+            None
+        };
+        job.ready_at = ready_at;
+        let job_id = job.spec.id.clone();
+        self.enqueue(job)?;
+        if ready_at.is_some() {
+            self.scheduler.remove(&job_id);
+        }
+        Ok(())
+    }
+
+    fn restore_start(
+        &mut self,
+        id: &JobId,
+        ts: Timestamp,
+        pid: u32,
+        token: StartToken,
+        leaf: Option<PathBuf>,
+    ) -> Result<(), EngineError> {
+        let job = &self.jobs[id];
+        let dir = self.run_dir(&job.spec.request);
+        let record = read_launch(&dir, id)?;
+        let log = record
+            .as_ref()
+            .map_or_else(|| self.log_path(job), |record| record.log.clone());
+        let threads = record
+            .as_ref()
+            .map_or(job.spec.threads.min, |record| record.threads);
+        let request = job.spec.request.clone();
+        let job = self.jobs.get_mut(id).unwrap();
+        job.started = Some(ts);
+        job.log = Some(log);
+        job.granted_threads = Some(threads);
+        job.estimate_ms = record.as_ref().and_then(|record| record.estimate_ms);
+        job.cap = record.as_ref().and_then(|record| record.cap);
+        job.restore_instances(record.map_or_else(Vec::new, |record| record.instances));
+        job.running = Some(Running {
+            pid,
+            token,
+            leaf: leaf.and_then(|path| {
+                path.file_name()?
+                    .to_str()
+                    .filter(|name| safe_component(name))
+                    .map(str::to_owned)
+            }),
+            exit: dir.join(format!("{id}.exit.json")),
+            started: ts,
+            resident: 0,
+            peak: 0,
+            stop: None,
+            adopted: true,
+            oom_kills: 0,
+        });
+        job.reservation = Some(Candidate {
+            job: id.clone(),
+            threads,
+            leases: Vec::new(),
+            affinity: None,
+        });
+        self.scheduler.remove(id);
+        self.requests
+            .get_mut(&request)
+            .unwrap()
+            .started
+            .get_or_insert(ts);
+        Ok(())
+    }
+
+    fn restore_finish(
+        &mut self,
+        id: &JobId,
+        finish: Finished,
+        reason: Option<&str>,
+    ) -> Result<(), EngineError> {
+        let job = self.jobs.get_mut(id).unwrap();
+        let shard = job.shard.as_ref().map(|shard| shard.id);
+        let request = job.spec.request.clone();
+        let code = finish.code;
+        let outcome = finish.outcome;
+        job.finished = Some(finish);
+        job.running = None;
+        job.reservation = None;
+        job.ready_at = None;
+        self.scheduler.remove(id);
+        if let Some(shard) = shard {
+            let result = match (outcome, reason) {
+                (Outcome::Passed, _) => ShardOutcome::Passed,
+                (Outcome::Preempted, _) => ShardOutcome::Stopped,
+                (Outcome::Cancelled | Outcome::Deadline, _) => {
+                    let gate = self
+                        .requests
+                        .get_mut(&request)
+                        .unwrap()
+                        .gate
+                        .as_mut()
+                        .unwrap();
+                    gate.run.cancel(if outcome == Outcome::Deadline {
+                        airspace_gate::CancelReason::Deadline
+                    } else {
+                        airspace_gate::CancelReason::Cancelled
+                    });
+                    ShardOutcome::Cancelled
+                }
+                (Outcome::Error, Some("lost")) => ShardOutcome::Interrupted {
+                    kind: InterruptKind::Lost,
+                    detail: "shim disappeared without an exit record".into(),
+                },
+                (Outcome::ResourceInterrupted, _) => ShardOutcome::Interrupted {
+                    kind: if reason == Some("memory_cap") {
+                        InterruptKind::MemoryCap
+                    } else {
+                        InterruptKind::Setup
+                    },
+                    detail: reason.unwrap_or("resource setup failed").into(),
+                },
+                _ => ShardOutcome::Failed(code),
+            };
+            self.on_shard_result(&request, shard, result)?;
+        }
+        Ok(())
+    }
+
+    fn restore_live_leases(&mut self) -> Result<(), EngineError> {
+        let jobs = self.jobs.values_mut().filter(|job| job.running.is_some());
+        for job in jobs {
+            let candidate = job.reservation.as_mut().unwrap();
+            let id = &job.spec.id;
+            let path = self
+                .deps
+                .state_dir
+                .join("runs")
+                .join(job.spec.request.as_str());
+            let ports = read_launch(&path, id)?.map_or_else(BTreeMap::new, |record| record.ports);
+            let holder = Holder {
+                job: id.clone(),
+                request: job.spec.request.clone(),
+            };
+            for resource in &job.uses {
+                let book = self.scheduler.resources_mut();
+                let key = ResourceKey {
+                    repo: job.spec.repo.clone(),
+                    name: resource.name.clone(),
+                };
+                let lease = match (resource.kind, ports.get(&resource.name)) {
+                    (ResourceKind::Ports(count), Some(&base)) => {
+                        book.lease_exact(&holder, &key, count, base, &|_| true)
+                    }
+                    (ResourceKind::Ports(_), None) => continue,
+                    (kind, _) => book.lease(&holder, &key, kind, &|_| true),
+                };
+                if let Ok(lease) = lease {
+                    candidate.leases.push(lease);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn dispose_orphans(&mut self) -> Result<(), EngineError> {
+        let mut pending = Vec::new();
+        self.orphans.retain(|name, record| {
+            if self
+                .jobs
+                .values()
+                .any(|job| job.running.is_some() && job.has_instance(name))
+            {
+                return true;
+            }
+            pending.push(record.clone());
+            false
+        });
+        for record in pending.iter().filter(|record| record.teardown.is_none()) {
+            self.destroy_instance(
+                &record.instance,
+                record.repo.clone(),
+                record.resource.clone(),
+            )?;
+        }
+        for teardown in self.pools.orphans(&pending) {
+            self.start_teardown(teardown)?;
+        }
+        Ok(())
+    }
+}
+
+fn read_launch(dir: &Path, id: &JobId) -> Result<Option<LaunchRecord>, EngineError> {
+    match fs::read(dir.join(format!("{id}.launch.json"))) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn result_id(result: &RequestResult) -> RequestId {
+    match result {
+        RequestResult::Run(result) => RequestId(result.id.clone()),
+        RequestResult::Gate(result) => RequestId(result.id.clone()),
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredGate {
+    declaration: Option<String>,
+    plan: StoredPlan,
+    prove: Option<StoredProve>,
+    lint: Vec<airspace_proto::LintFinding>,
+    lint_failed: bool,
+    max_requeues: u32,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredProve {
+    step: String,
+    unit: String,
+    plans: Vec<StoredPlan>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredPlan {
+    gate: String,
+    seed: u64,
+    guard: airspace_model::Guard,
+    guard_max_units: u32,
+    steps: Vec<StoredStep>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredStep {
+    id: String,
+    needs: Vec<String>,
+    shards: Vec<StoredShard>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredShard(#[serde(with = "ShardFields")] ShardSpec);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(remote = "ShardSpec")]
+struct ShardFields {
+    #[serde(with = "ShardIdFields")]
+    id: airspace_gate::ShardId,
+    step: String,
+    shard: u32,
+    of: u32,
+    units: Vec<String>,
+    #[serde(with = "ShardKindFields")]
+    kind: airspace_gate::ShardKind,
+    threads: airspace_model::ThreadRange,
+    uses: Vec<String>,
+    mem_prior: Option<u64>,
+    raise_memory: bool,
+    rerunnable: bool,
+    timeout: std::time::Duration,
+    attempt: u32,
+    seed: u64,
+    #[serde(with = "ProgramFields")]
+    program: airspace_gate::Program,
+    dir: PathBuf,
+    #[serde(with = "EnvFields")]
+    env: airspace_gate::ShardEnv,
+    #[serde(with = "PortsFields")]
+    ports: airspace_gate::PortLease,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(remote = "airspace_gate::ShardId")]
+struct ShardIdFields(u32);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(remote = "airspace_gate::ShardKind")]
+enum ShardKindFields {
+    Parallel,
+    Serial,
+    Guard,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(remote = "airspace_gate::Program")]
+enum ProgramFields {
+    Shell(String),
+    Argv(Vec<String>),
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(remote = "airspace_gate::ShardEnv")]
+enum EnvFields {
+    Declared(BTreeMap<String, String>),
+    Recorded(BTreeMap<String, String>),
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(remote = "airspace_gate::PortLease")]
+enum PortsFields {
+    Any,
+    Exact(BTreeMap<String, u16>),
+}
+
+impl From<&airspace_gate::GatePlan> for StoredPlan {
+    fn from(plan: &airspace_gate::GatePlan) -> Self {
+        Self {
+            gate: plan.gate.clone(),
+            seed: plan.seed,
+            guard: plan.guard,
+            guard_max_units: plan.guard_max_units,
+            steps: plan
+                .steps
+                .iter()
+                .map(|step| StoredStep {
+                    id: step.id.clone(),
+                    needs: step.needs.clone(),
+                    shards: step.shards.iter().cloned().map(StoredShard).collect(),
+                })
+                .collect(),
+        }
+    }
+}
+
+impl From<StoredPlan> for airspace_gate::GatePlan {
+    fn from(stored: StoredPlan) -> Self {
+        Self {
+            gate: stored.gate,
+            seed: stored.seed,
+            guard: stored.guard,
+            guard_max_units: stored.guard_max_units,
+            steps: stored
+                .steps
+                .into_iter()
+                .map(|step| airspace_gate::StepPlan {
+                    id: step.id,
+                    needs: step.needs,
+                    shards: step.shards.into_iter().map(|shard| shard.0).collect(),
+                })
+                .collect(),
+        }
+    }
+}
+
+impl Engine {
+    pub(crate) fn save_gate_plan(
+        &self,
+        id: &RequestId,
+        gate: &crate::requests::Gate,
+        declaration: Option<String>,
+    ) -> Result<(), EngineError> {
+        let plan = StoredGate {
+            declaration,
+            plan: StoredPlan::from(&gate.plan),
+            prove: gate.prove.as_ref().map(|prove| StoredProve {
+                step: prove.step.clone(),
+                unit: prove.unit.clone(),
+                plans: prove.plans.iter().map(StoredPlan::from).collect(),
+            }),
+            lint: gate.lint.clone(),
+            lint_failed: gate.lint_failed,
+            max_requeues: gate.max_requeues,
+        };
+        crate::exec::atomic_write(
+            &self.run_dir(id).join("plan.json"),
+            &serde_json::to_vec(&plan)?,
+        )?;
+        Ok(())
+    }
+
+    fn load_gate_plan(
+        &self,
+        id: &RequestId,
+        submitted: Timestamp,
+        manifest: RunManifest,
+    ) -> Result<Option<crate::requests::Gate>, EngineError> {
+        let path = self.run_dir(id).join("plan.json");
+        let plan: StoredGate = match fs::read(path) {
+            Ok(data) => serde_json::from_slice(&data)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let declaration = plan
+            .declaration
+            .as_deref()
+            .map(|text| {
+                airspace_decl::parse_repo(text, &manifest.repo.join(airspace_decl::REPO_FILE))
+            })
+            .transpose()?;
+        let gate_plan = plan.plan.into();
+        let prove = plan.prove.map(|prove| crate::requests::ProveRun {
+            step: prove.step,
+            unit: prove.unit,
+            plans: prove.plans.into_iter().map(Into::into).collect(),
+            index: 0,
+            failed: Vec::new(),
+        });
+        Ok(Some(crate::requests::Gate {
+            repo: manifest.repo.clone(),
+            declaration,
+            run: self.gate_run(&gate_plan, id, submitted, plan.max_requeues),
+            plan: gate_plan,
+            manifest,
+            attempts: BTreeMap::new(),
+            lint: plan.lint,
+            lint_failed: plan.lint_failed,
+            prove,
+            max_requeues: plan.max_requeues,
+        }))
+    }
+}

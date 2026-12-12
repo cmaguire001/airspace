@@ -1,1 +1,127 @@
 #![deny(unsafe_code)]
+
+mod control;
+mod enforce;
+mod engine;
+mod exec;
+mod reconcile;
+mod requests;
+mod sampler;
+mod views;
+
+use std::fmt;
+use std::os::fd::OwnedFd;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use airspace_decl::GoLister;
+use airspace_host::{Cgroups, Clock, HostProbe, PortProbe, Spawner};
+use airspace_model::{IdSource, MachineConfig, RequestId};
+use airspace_proto::Outcome;
+use jiff::tz::TimeZone;
+
+pub use engine::Engine;
+
+pub type Stdio = [OwnedFd; 3];
+
+pub struct EngineDeps {
+    pub state_dir: PathBuf,
+    pub config_path: PathBuf,
+    pub config: MachineConfig,
+    pub clock: Arc<dyn Clock>,
+    pub host: Arc<dyn HostProbe>,
+    pub cgroups: Option<Arc<dyn Cgroups>>,
+    pub spawner: Arc<dyn Spawner>,
+    pub ports: Arc<dyn PortProbe>,
+    pub ids: Arc<dyn IdSource>,
+    pub go: Arc<dyn GoLister + Send + Sync>,
+    pub in_process: bool,
+    pub zone: TimeZone,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CallerKind {
+    Local,
+    Remote,
+}
+
+impl CallerKind {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Remote => "remote",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum EngineError {
+    EngineBusy,
+    UnknownId(RequestId),
+    TooLate(Outcome),
+    UnknownProfile(String),
+    BadRequest(String),
+    DeclInvalid(String),
+    Forbidden,
+    Internal(String),
+}
+
+impl EngineError {
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::EngineBusy => "engine_busy",
+            Self::UnknownId(_) => "unknown_id",
+            Self::TooLate(_) => "too_late",
+            Self::UnknownProfile(_) => "unknown_profile",
+            Self::BadRequest(_) => "bad_request",
+            Self::DeclInvalid(_) => "decl_invalid",
+            Self::Forbidden => "forbidden",
+            Self::Internal(_) => "internal",
+        }
+    }
+}
+
+impl fmt::Display for EngineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EngineBusy => f.write_str("another engine owns the state directory"),
+            Self::UnknownId(id) => write!(f, "unknown request or shard {id}"),
+            Self::TooLate(outcome) => {
+                let outcome = serde_json::to_value(outcome).map_err(|_| fmt::Error)?;
+                write!(
+                    f,
+                    "request already finished ({})",
+                    outcome.as_str().unwrap_or_default()
+                )
+            }
+            Self::UnknownProfile(name) => write!(f, "unknown profile {name:?}"),
+            Self::Forbidden => f.write_str("request is forbidden for remote callers"),
+            Self::BadRequest(message) | Self::DeclInvalid(message) | Self::Internal(message) => {
+                f.write_str(message)
+            }
+        }
+    }
+}
+
+impl std::error::Error for EngineError {}
+
+impl From<airspace_store::StoreError> for EngineError {
+    fn from(error: airspace_store::StoreError) -> Self {
+        if matches!(error, airspace_store::StoreError::EngineBusy) {
+            Self::EngineBusy
+        } else {
+            Self::Internal(error.to_string())
+        }
+    }
+}
+
+macro_rules! error_from {
+    ($variant:ident: $($error:ty),+ $(,)?) => {
+        $(impl From<$error> for EngineError {
+            fn from(error: $error) -> Self { Self::$variant(error.to_string()) }
+        })+
+    };
+}
+
+error_from!(Internal: std::io::Error, rustix::io::Errno, serde_json::Error, airspace_host::HostError);
+error_from!(DeclInvalid: airspace_decl::DeclError, airspace_model::ConfigError);

@@ -1,0 +1,355 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime};
+
+use airspace_host::Pressure;
+use airspace_memory::{Decision, MemVerdict, MemoryModel, Victim};
+use airspace_model::{HostFacts, HostSnapshot, JobId, MemoryMode, RequestId, WaitReason};
+use airspace_proto::{PendingProposal, WaitRecord};
+use airspace_provision::Pools;
+use airspace_sched::{Controls, RunningJob, Scheduler};
+use airspace_store::{AppendLog, Estimates, Ledger, LedgerRecord, StateDirLock, lock_state_dir};
+use jiff::{SignedDuration, Timestamp};
+
+use crate::enforce::Enforcement;
+use crate::exec::{HookProcess, Job, StopReason};
+use crate::requests::RequestState;
+use crate::sampler::Sampler;
+use crate::{EngineDeps, EngineError};
+
+pub struct Engine {
+    pub(crate) deps: EngineDeps,
+    pub(crate) facts: HostFacts,
+    pub(crate) boot_id: String,
+    pub(crate) ledger: Ledger,
+    pub(crate) waits_log: AppendLog,
+    pub(crate) decisions_log: AppendLog,
+    pub(crate) utilisation_log: AppendLog,
+    pub(crate) estimates: Estimates,
+    pub(crate) time: Time,
+    pub(crate) sampler: Sampler,
+    pub(crate) snapshot: HostSnapshot,
+    pub(crate) pressure: Pressure,
+    pub(crate) scheduler: Scheduler,
+    pub(crate) memory: MemoryModel,
+    pub(crate) controls: Controls,
+    pub(crate) profile_set_at: Option<Timestamp>,
+    pub(crate) enforcement: Enforcement,
+    pub(crate) requests: BTreeMap<RequestId, RequestState>,
+    pub(crate) jobs: BTreeMap<JobId, Job>,
+    pub(crate) pools: Pools,
+    pub(crate) hooks: Vec<HookProcess>,
+    pub(crate) retired_leaves: BTreeSet<String>,
+    pub(crate) orphans: BTreeMap<String, airspace_provision::InstanceRecord>,
+    pub(crate) proposals: BTreeMap<String, Vec<PendingProposal>>,
+    pub(crate) recent_repos: BTreeMap<String, Timestamp>,
+    pub(crate) waits: BTreeMap<RequestId, Vec<WaitRecord>>,
+    pub(crate) used_ids: BTreeSet<RequestId>,
+    pub(crate) used_jobs: BTreeSet<JobId>,
+    pub(crate) reconciling_until: u64,
+    pub(crate) replaying: bool,
+    _lock: StateDirLock,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Time {
+    pub(crate) ms: u64,
+    pub(crate) wall: Timestamp,
+}
+
+impl Time {
+    pub(crate) fn read(deps: &EngineDeps) -> Self {
+        Self {
+            ms: deps.clock.now_ms(),
+            wall: timestamp(deps.clock.wall()),
+        }
+    }
+}
+
+pub(crate) fn timestamp(time: SystemTime) -> Timestamp {
+    Timestamp::try_from(time).unwrap_or(Timestamp::MIN)
+}
+
+pub(crate) fn elapsed(start: Timestamp, end: Timestamp) -> u64 {
+    u64::try_from(end.duration_since(start).as_millis()).unwrap_or_default()
+}
+
+pub(crate) fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+pub(crate) fn count(value: usize) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
+}
+
+pub(crate) fn scheduler_config(
+    config: &airspace_model::MachineConfig,
+) -> airspace_model::MachineConfig {
+    let mut config = config.clone();
+    // Backfill can replan against the same snapshot after a failed reservation.
+    config.cpu.start_charge = config.cpu.start_charge.max(Duration::from_millis(1));
+    config
+}
+
+pub(crate) fn add_ms(ts: Timestamp, ms: u64) -> Option<Timestamp> {
+    ts.checked_add(SignedDuration::from_millis(i64::try_from(ms).ok()?))
+        .ok()
+}
+
+impl Engine {
+    pub fn open(deps: EngineDeps) -> Result<Self, EngineError> {
+        let lock = lock_state_dir(&deps.state_dir)?;
+        let (ledger, records) = Ledger::open(&deps.state_dir)?;
+        let facts = deps.host.facts()?;
+        let boot_id = deps.host.boot_id()?;
+        let time = Time::read(&deps);
+        let mut sampler = Sampler::default();
+        let (snapshot, pressure) = sampler.sample(&deps, time)?;
+        let controls = Controls::new(&deps.config);
+        let mut memory = MemoryModel::new(&deps.config.memory, &deps.config.pressure);
+        memory.set_cushion(controls.profile.margin);
+        let rotate = deps.config.sampler.rotate_bytes;
+        let mut engine = Self {
+            waits_log: AppendLog::open(&deps.state_dir, "waits.jsonl", rotate)?,
+            decisions_log: AppendLog::open(&deps.state_dir, "decisions.jsonl", rotate)?,
+            utilisation_log: AppendLog::open(&deps.state_dir, "utilisation.jsonl", rotate)?,
+            estimates: Estimates::load_with_history_runs(
+                &deps.state_dir,
+                deps.config.memory.history_runs,
+            )?,
+            scheduler: Scheduler::new(scheduler_config(&deps.config), facts.clone()),
+            pools: Pools::new(deps.config.resources.idle_teardown),
+            deps,
+            facts,
+            boot_id,
+            time,
+            ledger,
+            sampler,
+            snapshot,
+            pressure,
+            memory,
+            controls,
+            profile_set_at: None,
+            enforcement: Enforcement::default(),
+            requests: BTreeMap::new(),
+            jobs: BTreeMap::new(),
+            hooks: Vec::new(),
+            retired_leaves: BTreeSet::new(),
+            orphans: BTreeMap::new(),
+            proposals: BTreeMap::new(),
+            recent_repos: BTreeMap::new(),
+            waits: BTreeMap::new(),
+            used_ids: BTreeSet::new(),
+            used_jobs: BTreeSet::new(),
+            reconciling_until: 0,
+            replaying: false,
+            _lock: lock,
+        };
+        engine.reconcile(records)?;
+        engine.expire_controls()?;
+        engine.recheck_enforcement();
+        engine.append(LedgerRecord::DaemonStarted {
+            ts: time.wall,
+            pid: std::process::id(),
+        })?;
+        Ok(engine)
+    }
+
+    pub fn tick(&mut self) -> Result<(), EngineError> {
+        self.time = Time::read(&self.deps);
+        (self.snapshot, self.pressure) = self.sampler.sample(&self.deps, self.time)?;
+        self.expire_controls()?;
+        self.poll_jobs()?;
+        self.collect_retired_leaves()?;
+        self.dispose_orphans()?;
+        self.poll_hooks()?;
+        self.expire_requests()?;
+        self.recheck_enforcement();
+        let update = self
+            .memory
+            .pressure_mut()
+            .update(&self.snapshot, self.time.ms);
+        if let Some(decision) = update.decision {
+            self.record_decision(&decision)?;
+        }
+        self.maybe_stop()?;
+        self.admit()?;
+        self.record_utilisation()
+    }
+
+    pub fn run_loop(&mut self, stop: &AtomicBool) -> Result<(), EngineError> {
+        while !stop.load(Ordering::Acquire) {
+            self.tick()?;
+            let interval = if self.jobs.is_empty() && self.hooks.is_empty() {
+                self.deps.config.memory.idle_sample_interval
+            } else {
+                self.deps.config.memory.sample_interval
+            };
+            std::thread::park_timeout(interval);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn append(&mut self, record: LedgerRecord) -> Result<(), EngineError> {
+        if !self.replaying {
+            self.ledger.append(record)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn sched_running(&self) -> Vec<RunningJob> {
+        self.jobs
+            .values()
+            .filter_map(|job| {
+                Some(RunningJob {
+                    job: job.spec.id.clone(),
+                    request: job.spec.request.clone(),
+                    threads: job.reservation.as_ref()?.threads,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn record_decision(&mut self, d: &Decision) -> Result<(), EngineError> {
+        let job = d.job.as_ref().and_then(|id| self.jobs.get(id));
+        self.decisions_log.append(&serde_json::json!({
+            "ts": self.time.wall, "kind": d.kind.code(), "job": d.job, "would": d.would.code(),
+            "enforced": d.enforced, "mem_available": d.mem_available, "cushion": d.cushion,
+            "growth_sum": d.growth_sum, "estimate": d.estimate, "psi_some": d.psi_some,
+            "psi_full": d.psi_full, "detail": d.detail,
+            "repo": job.and_then(|job| job.spec.repo.as_ref()),
+            "step": job.and_then(|job| job.spec.step.as_ref()),
+        }))?;
+        Ok(())
+    }
+
+    fn maybe_stop(&mut self) -> Result<(), EngineError> {
+        let victims: Vec<_> = self
+            .jobs
+            .values()
+            .filter_map(|job| {
+                let running = job.running.as_ref()?;
+                if running.stop.is_some() {
+                    return None;
+                }
+                Some(Victim {
+                    job: job.spec.id.clone(),
+                    rerunnable: job.spec.rerunnable,
+                    preemptible: job.spec.preemptible,
+                    resident: running.resident,
+                    elapsed_ms: elapsed(running.started, self.time.wall),
+                })
+            })
+            .collect();
+        if let Some(stop) = self
+            .memory
+            .pressure_mut()
+            .pick_victim(&victims, self.time.ms)
+        {
+            self.record_decision(&stop.decision)?;
+            if self.deps.config.memory.mode == MemoryMode::Enforce {
+                self.stop_job(&stop.job, StopReason::Pressure)?;
+            } else {
+                self.memory.pressure_mut().victim_exited(&stop.job);
+            }
+        }
+        Ok(())
+    }
+
+    fn admit(&mut self) -> Result<(), EngineError> {
+        let reconciling = self.time.ms < self.reconciling_until;
+        let mut deferred = BTreeMap::new();
+        let mut positions = BTreeMap::new();
+        let waits = loop {
+            let running = self.sched_running();
+            let plan = self.scheduler.plan(
+                &self.snapshot,
+                self.time.ms,
+                &self.controls,
+                &running,
+                &|port| self.deps.ports.is_free(port),
+            );
+            if positions.is_empty() {
+                for wait in &plan.waits {
+                    positions.insert(wait.job.clone(), wait.position);
+                }
+                let depth = count(plan.waits.len() + plan.candidates.len());
+                let mut candidate_positions = (1..=depth)
+                    .filter(|position| !plan.waits.iter().any(|wait| wait.position == *position));
+                for candidate in &plan.candidates {
+                    positions.insert(
+                        candidate.job.clone(),
+                        candidate_positions.next().unwrap_or(depth),
+                    );
+                }
+            }
+            let mut rejected = false;
+            for candidate in plan.candidates {
+                let id = candidate.job.clone();
+                if let Some(wait) = self.candidate_wait(candidate, reconciling)? {
+                    self.scheduler.remove(&id);
+                    deferred.insert(id, wait);
+                    rejected = true;
+                }
+            }
+            if !rejected || reconciling || plan.waits.is_empty() {
+                break plan.waits;
+            }
+        };
+
+        let mut remaining = Vec::with_capacity(deferred.len() + waits.len());
+        for wait in waits {
+            let (reason, need) = if reconciling {
+                (WaitReason::Reconciling, None)
+            } else {
+                (wait.reason, Some(wait.need))
+            };
+            remaining.push((wait.job, reason, None, need));
+        }
+        for (id, (reason, detail)) in deferred {
+            let job = &self.jobs[&id];
+            if job.ready_at.is_none() {
+                self.scheduler
+                    .enqueue(job.spec.clone(), job.uses.clone(), job.enqueued_ms);
+            }
+            remaining.push((id, reason, Some(detail), None));
+        }
+        remaining.sort_by_key(|(id, ..)| positions.get(id).copied());
+        let depth = count(remaining.len());
+        for (index, (id, reason, detail, need)) in remaining.into_iter().enumerate() {
+            self.record_wait(&id, &reason, detail, count(index + 1), depth, need)?;
+        }
+        self.send_fail_fast();
+        Ok(())
+    }
+
+    fn candidate_wait(
+        &mut self,
+        candidate: airspace_sched::Candidate,
+        reconciling: bool,
+    ) -> Result<Option<(WaitReason, String)>, EngineError> {
+        if reconciling {
+            return Ok(Some((
+                WaitReason::Reconciling,
+                "waiting for restarted jobs".into(),
+            )));
+        }
+        let id = &candidate.job;
+        let estimate = self.job_estimate(&self.jobs[id]);
+        let assessment = self.memory.assess(
+            id,
+            &estimate,
+            &self.snapshot,
+            &self.memory_growth(),
+            &[],
+            self.time.ms,
+        );
+        self.record_decision(&assessment.decision)?;
+        if let MemVerdict::Wait { reason, detail } = assessment.verdict
+            && self.deps.config.memory.mode == MemoryMode::Enforce
+        {
+            return Ok(Some((reason, detail)));
+        }
+        self.admit_candidate(candidate, estimate)
+    }
+}

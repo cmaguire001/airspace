@@ -1,0 +1,1591 @@
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+use airspace_decl::{render, shell_quote};
+use airspace_gate::{InterruptKind, Program, ShardEnv, ShardKind, ShardOutcome, ShardSpec};
+use airspace_host::{
+    CgroupUsage, ExitRecord, JobStdio, LeafSettings, MemoryLimits, Signal, SpawnRequest, StartToken,
+};
+use airspace_memory::{Estimate, Growth, Usage, estimate, retry_allowed, retry_estimate};
+use airspace_model::{JobId, JobKind, JobSpec, MemoryMode, class_key_for, fingerprint};
+use airspace_proto::{EnforcementState, Outcome, ShardState};
+use airspace_provision::{Acquire, Hook, HookOutput, InstanceRecord, SetupResult, Teardown};
+use airspace_sched::{Candidate, Grant, Lease, ResourceUse};
+use airspace_store::{JobStartToken, LedgerRecord, RequestResult};
+use jiff::Timestamp;
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+use rustix::pipe::{PipeFlags, pipe_with};
+use serde::{Deserialize, Serialize};
+
+use crate::engine::{elapsed, millis};
+use crate::requests::safe_component;
+use crate::{Engine, EngineError, Stdio};
+
+pub(crate) struct Job {
+    pub(crate) spec: JobSpec,
+    pub(crate) shard: Option<ShardSpec>,
+    pub(crate) uses: Vec<ResourceUse>,
+    pub(crate) queued: Timestamp,
+    pub(crate) enqueued_ms: u64,
+    pub(crate) ready_at: Option<Timestamp>,
+    pub(crate) wait: Option<airspace_proto::QueueEntry>,
+    pub(crate) wait_since: Option<Timestamp>,
+    pub(crate) waits: Vec<airspace_proto::ShardWait>,
+    pub(crate) reservation: Option<Candidate>,
+    pub(crate) running: Option<Running>,
+    pub(crate) started: Option<Timestamp>,
+    pub(crate) finished: Option<Finished>,
+    pub(crate) estimate_ms: Option<u64>,
+    pub(crate) granted_threads: Option<u32>,
+    pub(crate) log: Option<PathBuf>,
+    pub(crate) relay: Option<Relay>,
+    pub(crate) cap: Option<u64>,
+    pub(crate) retry_prior: Option<u64>,
+    instances: Vec<String>,
+    hook_env: BTreeMap<String, String>,
+    next_resource: usize,
+}
+
+impl Job {
+    pub(crate) fn restore_instances(&mut self, instances: Vec<String>) {
+        self.instances = instances;
+    }
+
+    pub(crate) fn has_instance(&self, name: &str) -> bool {
+        self.instances.iter().any(|instance| instance == name)
+    }
+
+    pub(crate) fn new(
+        spec: JobSpec,
+        shard: Option<ShardSpec>,
+        uses: Vec<ResourceUse>,
+        queued: Timestamp,
+        enqueued_ms: u64,
+    ) -> Self {
+        Self {
+            spec,
+            shard,
+            uses,
+            queued,
+            enqueued_ms,
+            ready_at: None,
+            wait: None,
+            wait_since: None,
+            waits: Vec::new(),
+            reservation: None,
+            running: None,
+            started: None,
+            finished: None,
+            estimate_ms: None,
+            granted_threads: None,
+            log: None,
+            relay: None,
+            cap: None,
+            retry_prior: None,
+            instances: Vec::new(),
+            hook_env: BTreeMap::new(),
+            next_resource: 0,
+        }
+    }
+}
+
+pub(crate) struct Finished {
+    pub(crate) at: Timestamp,
+    pub(crate) code: i32,
+    pub(crate) outcome: Outcome,
+    pub(crate) duration: u64,
+    pub(crate) peak: u64,
+}
+
+enum ProcessState {
+    Running,
+    Finished(Option<ExitRecord>),
+}
+
+pub(crate) struct Running {
+    pub(crate) pid: u32,
+    pub(crate) token: StartToken,
+    pub(crate) leaf: Option<String>,
+    pub(crate) exit: PathBuf,
+    pub(crate) started: Timestamp,
+    pub(crate) resident: u64,
+    pub(crate) peak: u64,
+    pub(crate) stop: Option<Stop>,
+    pub(crate) adopted: bool,
+    pub(crate) oom_kills: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) enum StopReason {
+    Pressure,
+    Cancelled,
+    Deadline,
+    Timeout,
+    NotAttached,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Stop {
+    reason: StopReason,
+    since: u64,
+    killed: bool,
+}
+
+pub(crate) struct HookProcess {
+    pub(crate) running: Running,
+    pub(crate) action: HookAction,
+    pub(crate) log: PathBuf,
+}
+
+pub(crate) enum HookAction {
+    Setup { job: JobId, instance: String },
+    Teardown(Teardown),
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct LaunchRecord {
+    pub(crate) threads: u32,
+    pub(crate) ports: BTreeMap<String, u16>,
+    pub(crate) estimate_ms: Option<u64>,
+    pub(crate) cap: Option<u64>,
+    pub(crate) log: PathBuf,
+    pub(crate) instances: Vec<String>,
+}
+
+impl Engine {
+    pub(crate) fn job_estimate(&self, job: &Job) -> Estimate {
+        let (class, _) = estimate_key(&job.spec, job.shard.as_ref());
+        estimate(
+            self.estimates.peaks(&class),
+            job.retry_prior.or(job.spec.mem_bytes),
+            &self.deps.config.memory,
+        )
+    }
+
+    pub(crate) fn memory_growth(&self) -> Vec<Growth> {
+        self.jobs
+            .values()
+            .filter(|job| job.running.is_some())
+            .map(|job| Growth {
+                job: job.spec.id.clone(),
+                learned: 0,
+            })
+            .collect()
+    }
+
+    pub(crate) fn admit_candidate(
+        &mut self,
+        candidate: Candidate,
+        estimate: Estimate,
+    ) -> Result<Option<(airspace_model::WaitReason, String)>, EngineError> {
+        let id = candidate.job.clone();
+        let request = &self.requests[&self.jobs[&id].spec.request];
+        if self.jobs[&id].spec.kind == JobKind::Run && request.stdio.is_none() {
+            if request.fail_fast && !request.fail_fast_pending {
+                self.jobs
+                    .get_mut(&id)
+                    .unwrap()
+                    .ready_at
+                    .get_or_insert(self.time.wall);
+            }
+            return Ok(Some((
+                airspace_model::WaitReason::NotAttached,
+                "waiting for an attached client".into(),
+            )));
+        }
+        if let Some(resource) = self.pool_wait(&self.jobs[&id]) {
+            return Ok(Some((
+                airspace_model::WaitReason::Resource(resource.clone()),
+                format!("waiting for {resource} teardown"),
+            )));
+        }
+        self.scheduler
+            .on_started(&id, candidate.threads, self.time.ms);
+        self.memory.charge(&id, &estimate, self.time.ms);
+        let job = self.jobs.get_mut(&id).unwrap();
+        job.granted_threads = Some(candidate.threads);
+        job.reservation = Some(candidate);
+        self.provision(&id)?;
+        Ok(None)
+    }
+
+    fn pool_wait(&self, job: &Job) -> Option<String> {
+        let repo = job.spec.repo.as_ref()?.to_str()?;
+        for resource in &job.uses {
+            let airspace_sched::ResourceKind::Pool(limit) = resource.kind else {
+                continue;
+            };
+            let tearing = self.hooks.iter().filter(|process| matches!(&process.action, HookAction::Teardown(t) if t.repo == repo && t.resource == resource.name)).count();
+            let orphans = self
+                .orphans
+                .values()
+                .filter(|instance| instance.repo == repo && instance.resource == resource.name)
+                .count();
+            if tearing + orphans == 0 {
+                continue;
+            }
+            let key = airspace_sched::ResourceKey {
+                repo: job.spec.repo.clone(),
+                name: resource.name.clone(),
+            };
+            let held = self.scheduler.resources().holders(&key).len();
+            if tearing + orphans + held >= limit as usize {
+                return Some(resource.name.clone());
+            }
+        }
+        None
+    }
+
+    fn provision(&mut self, id: &JobId) -> Result<(), EngineError> {
+        loop {
+            let job = &self.jobs[id];
+            let Some(resource) = job.uses.get(job.next_resource) else {
+                return self.launch_job(id);
+            };
+            let resource = resource.name.clone();
+            let repo = job.spec.repo.as_deref().unwrap();
+            let decl = self.requests[&job.spec.request]
+                .gate
+                .as_ref()
+                .and_then(|gate| gate.declaration.as_ref());
+            let hook = decl
+                .and_then(|decl| decl.resources.get(&resource))
+                .and_then(Hook::from_decl);
+            let acquired = hook.as_ref().map(|hook| {
+                self.pools
+                    .acquire(&repo.to_string_lossy(), &resource, hook, id)
+            });
+            self.jobs.get_mut(id).unwrap().next_resource += 1;
+            match acquired {
+                None => {}
+                Some(Ok(Acquire::Ready { instance, env })) => {
+                    let job = self.jobs.get_mut(id).unwrap();
+                    job.instances.push(instance);
+                    job.hook_env.extend(env);
+                }
+                Some(Ok(Acquire::NeedsSetup { instance, setup })) => {
+                    let job = self.jobs.get_mut(id).unwrap();
+                    job.instances.push(instance.clone());
+                    let path = job.spec.repo.clone().unwrap();
+                    self.record_instance(&instance)?;
+                    if let Err(error) = self.spawn_hook(
+                        HookAction::Setup {
+                            job: id.clone(),
+                            instance: instance.clone(),
+                        },
+                        &path,
+                        setup,
+                    ) {
+                        let output = HookOutput {
+                            exit_code: Some(125),
+                            stdout: String::new(),
+                        };
+                        self.finish_setup(id, &instance, output, Some(error.to_string()))?;
+                    } else {
+                        self.shard_event(id, ShardState::Provisioning, None, None, None);
+                    }
+                    return Ok(());
+                }
+                Some(Ok(Acquire::Full)) => {
+                    return self.setup_failed(id, format!("resource {resource} pool is full"));
+                }
+                Some(Err(error)) => return self.setup_failed(id, error.to_string()),
+            }
+        }
+    }
+
+    fn record_instance(&mut self, name: &str) -> Result<(), EngineError> {
+        let record = self
+            .pools
+            .records()
+            .into_iter()
+            .find(|record| record.instance == name)
+            .unwrap();
+        let path = self.instance_path(name);
+        atomic_write(
+            &path,
+            &serde_json::to_vec(&(&record.repo, &record.resource, &record.teardown))?,
+        )?;
+        self.append(LedgerRecord::InstanceCreated {
+            ts: self.time.wall,
+            repo: record.repo.into(),
+            resource: record.resource,
+            name: name.into(),
+        })
+    }
+
+    pub(crate) fn instance_path(&self, name: &str) -> PathBuf {
+        self.deps
+            .state_dir
+            .join("instances")
+            .join(format!("{name}.json"))
+    }
+
+    fn launch_job(&mut self, id: &JobId) -> Result<(), EngineError> {
+        match self
+            .prepare_launch(id)
+            .and_then(|launch| self.spawn_job(id, launch))
+        {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                if self.jobs[id].running.is_some() {
+                    return Err(error);
+                }
+                let explanation = error.to_string();
+                self.finish_process(id, None, Some((Outcome::Error, 125, explanation)))
+            }
+        }
+    }
+
+    fn prepare_launch(&mut self, id: &JobId) -> Result<Launch, EngineError> {
+        let job = &self.jobs[id];
+        let candidate = job.reservation.as_ref().unwrap();
+        let dir = self.run_dir(&job.spec.request);
+        private_dir(&dir)?;
+        let tmpdir = dir.join(format!("{id}.tmp"));
+        private_dir(&tmpdir)?;
+        let log = self.log_path(job);
+        let exit = dir.join(format!("{id}.exit.json"));
+        let mut env = job.spec.env.clone();
+        let (command, ports) = if let Some(shard) = &job.shard {
+            shard_command(job, shard, &tmpdir, candidate, &mut env)?
+        } else {
+            env.insert("AIRSPACE_JOB_ID".into(), id.to_string());
+            (argv_command(&job.spec.argv), BTreeMap::new())
+        };
+        let dur = job
+            .shard
+            .as_ref()
+            .map(|shard| self.duration_estimate(job, shard));
+        let mut cap = None;
+        let leaf_settings = if self.enforcement.doc.state == EnforcementState::Cgroup {
+            let memory = if self.deps.config.memory.mode == MemoryMode::Enforce {
+                let verdict = self.memory.cap(
+                    id,
+                    &self.job_estimate(job),
+                    self.snapshot.mem_total,
+                    self.time.ms,
+                );
+                cap = Some(verdict.bytes);
+                Some((
+                    MemoryLimits {
+                        max_bytes: verdict.bytes,
+                        swap_max_bytes: 0,
+                    },
+                    verdict.decision,
+                ))
+            } else {
+                None
+            };
+            Some((candidate.threads, memory))
+        } else {
+            None
+        };
+        let record = LaunchRecord {
+            threads: candidate.threads,
+            ports,
+            estimate_ms: dur,
+            cap,
+            log: log.clone(),
+            instances: job.instances.clone(),
+        };
+        let spawn = SpawnRequest {
+            command,
+            cwd: job.spec.cwd.clone(),
+            env,
+            stdio: JobStdio::Log(log.clone()),
+            exit_file: exit,
+            affinity: candidate.affinity.clone(),
+            cgroup_procs: None,
+        };
+        let mut launch = Launch {
+            record,
+            spawn,
+            leaf: None,
+        };
+        self.record_manifest(id, &launch)?;
+        atomic_write(
+            &dir.join(format!("{id}.launch.json")),
+            &serde_json::to_vec(&launch.record)?,
+        )?;
+        if let Some((threads, memory)) = leaf_settings {
+            if let Some((_, decision)) = &memory {
+                self.record_decision(decision)?;
+            }
+            let settings = LeafSettings {
+                threads,
+                memory: memory.map(|(limits, _)| limits),
+            };
+            let leaf = self
+                .deps
+                .cgroups
+                .as_ref()
+                .unwrap()
+                .create_leaf(id.as_str(), &settings)?;
+            launch.spawn.cgroup_procs = Some(leaf.procs);
+            launch.leaf = Some(leaf.name);
+        }
+        Ok(launch)
+    }
+
+    fn record_manifest(&mut self, id: &JobId, launch: &Launch) -> Result<(), EngineError> {
+        let job = &self.jobs[id];
+        if let Some(shard) = &job.shard {
+            let request = self.requests.get_mut(&job.spec.request).unwrap();
+            let gate = request.gate.as_mut().unwrap();
+            let item = shard.manifest(launch.spawn.env.clone(), launch.record.ports.clone());
+            if shard.kind != ShardKind::Guard {
+                if let Some(existing) = gate
+                    .manifest
+                    .shards
+                    .iter_mut()
+                    .find(|item| item.step == shard.step && item.shard == shard.shard)
+                {
+                    if existing.env.is_empty() {
+                        *existing = item;
+                    }
+                } else {
+                    gate.manifest.shards.push(item);
+                }
+            }
+            gate.manifest.write(&self.deps.state_dir)?;
+        }
+        Ok(())
+    }
+
+    fn spawn_job(&mut self, id: &JobId, mut launch: Launch) -> Result<(), EngineError> {
+        let request_id = self.jobs[id].spec.request.clone();
+        let result = self.spawn_job_inner(id, &request_id, &mut launch);
+        if result.is_err()
+            && self.jobs[id].running.is_none()
+            && let Some(leaf) = &launch.leaf
+        {
+            let _ = self.deps.cgroups.as_ref().unwrap().remove(leaf);
+        }
+        result
+    }
+
+    fn spawn_job_inner(
+        &mut self,
+        id: &JobId,
+        request_id: &airspace_model::RequestId,
+        launch: &mut Launch,
+    ) -> Result<(), EngineError> {
+        let log = &launch.record.log;
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(log)?;
+        let stdio = self.requests.get_mut(request_id).unwrap().stdio.take();
+        let relay = if let Some(stdio) = stdio {
+            let (relay, descriptors) = Relay::new(log, stdio)?;
+            launch.spawn.stdio = JobStdio::Handed {
+                stdin: descriptors[0].try_clone()?,
+                stdout: descriptors[1].try_clone()?,
+                stderr: descriptors[2].try_clone()?,
+            };
+            Some(relay)
+        } else {
+            None
+        };
+        let spawn = std::mem::replace(&mut launch.spawn.stdio, JobStdio::Log(log.clone()));
+        let exit = launch.spawn.exit_file.clone();
+        let spawned = self.deps.spawner.spawn(SpawnRequest {
+            command: std::mem::take(&mut launch.spawn.command),
+            cwd: std::mem::take(&mut launch.spawn.cwd),
+            env: std::mem::take(&mut launch.spawn.env),
+            stdio: spawn,
+            exit_file: exit.clone(),
+            affinity: launch.spawn.affinity.take(),
+            cgroup_procs: launch.spawn.cgroup_procs.take(),
+        })?;
+        let boot_id = spawned.start_token.boot_id.clone();
+        let starttime = spawned.start_token.starttime;
+        let job = self.jobs.get_mut(id).unwrap();
+        job.running = Some(Running {
+            pid: spawned.pid,
+            token: spawned.start_token,
+            leaf: launch.leaf.clone(),
+            exit,
+            started: self.time.wall,
+            resident: 0,
+            peak: 0,
+            stop: None,
+            adopted: false,
+            oom_kills: 0,
+        });
+        job.started = Some(self.time.wall);
+        job.estimate_ms = launch.record.estimate_ms;
+        job.log = Some(log.clone());
+        job.relay = relay;
+        job.cap = launch.record.cap;
+        self.append(LedgerRecord::JobStarted {
+            ts: self.time.wall,
+            job: id.clone(),
+            pid: spawned.pid,
+            start_token: JobStartToken { boot_id, starttime },
+            leaf: launch.leaf.as_ref().map(PathBuf::from),
+        })?;
+        self.admit_wait(id)?;
+        self.requests
+            .get_mut(request_id)
+            .unwrap()
+            .started
+            .get_or_insert(self.time.wall);
+        self.emit(
+            request_id,
+            airspace_proto::Response::Started {
+                id: request_id.to_string(),
+                job: id.to_string(),
+                pid: spawned.pid,
+            },
+        );
+        self.shard_event(id, ShardState::Running, None, None, None);
+        Ok(())
+    }
+
+    pub(crate) fn duration_estimate(&self, job: &Job, shard: &ShardSpec) -> u64 {
+        let prior = millis(self.deps.config.gate.unknown_unit_duration);
+        let repo = job
+            .spec
+            .repo
+            .as_deref()
+            .unwrap_or(&job.spec.cwd)
+            .to_string_lossy();
+        if shard.units.is_empty() {
+            return prior;
+        }
+        shard
+            .units
+            .iter()
+            .map(|unit| {
+                self.estimates
+                    .unit_duration(&repo, &shard.step, unit)
+                    .unwrap_or(prior)
+            })
+            .fold(0, u64::saturating_add)
+    }
+
+    pub(crate) fn run_dir(&self, id: &airspace_model::RequestId) -> PathBuf {
+        self.deps.state_dir.join("runs").join(id.as_str())
+    }
+
+    pub(crate) fn log_path(&self, job: &Job) -> PathBuf {
+        let name = match &job.shard {
+            Some(shard)
+                if safe_component(&shard.step)
+                    && shard.kind != ShardKind::Guard
+                    && !matches!(
+                        self.requests[&job.spec.request].request,
+                        airspace_proto::Request::SerialProve { .. }
+                    ) =>
+            {
+                format!("{}-{}.log", shard.step, shard.shard)
+            }
+            _ => format!("{}.log", job.spec.id),
+        };
+        self.run_dir(&job.spec.request).join(name)
+    }
+}
+
+struct Launch {
+    record: LaunchRecord,
+    spawn: SpawnRequest,
+    leaf: Option<String>,
+}
+
+fn argv_command(argv: &[String]) -> String {
+    format!(
+        "exec {}",
+        argv.iter()
+            .map(|arg| shell_quote(arg))
+            .collect::<Vec<_>>()
+            .join(" ")
+    )
+}
+
+fn shard_command(
+    job: &Job,
+    shard: &ShardSpec,
+    tmpdir: &Path,
+    candidate: &Candidate,
+    env: &mut BTreeMap<String, String>,
+) -> Result<(String, BTreeMap<String, u16>), EngineError> {
+    let repo = job.spec.repo.as_deref().unwrap();
+    let mut sub = shard.substitution(repo);
+    sub.threads = Some(candidate.threads);
+    sub.tmpdir = Some(tmpdir.to_path_buf());
+    sub.name = Some(
+        job.instances
+            .first()
+            .cloned()
+            .unwrap_or_else(|| job_name(&job.spec.id)),
+    );
+    let mut first = None;
+    for lease in &candidate.leases {
+        if let Lease {
+            resource,
+            grant: Grant::Ports { base, count },
+        } = lease
+        {
+            first.get_or_insert((*base, *count));
+            sub.port_bases.insert(resource.clone(), *base);
+        }
+    }
+    sub.port_base = first.map(|(base, _)| base);
+    match &shard.env {
+        ShardEnv::Declared(values) => {
+            for (key, value) in values {
+                env.insert(key.clone(), render(value, &sub)?);
+            }
+            env.extend(job.hook_env.clone());
+        }
+        ShardEnv::Recorded(values) => {
+            env.clone_from(values);
+        }
+    }
+    for (key, value) in [
+        ("AIRSPACE_JOB_ID", job.spec.id.to_string()),
+        ("AIRSPACE_GATE_ID", job.spec.request.to_string()),
+        ("AIRSPACE_STEP", shard.step.clone()),
+        ("AIRSPACE_SHARD", shard.shard.to_string()),
+        ("AIRSPACE_SHARDS", shard.of.to_string()),
+        ("AIRSPACE_THREADS", candidate.threads.to_string()),
+        ("AIRSPACE_NAME", sub.name.clone().unwrap()),
+        ("AIRSPACE_SEED", shard.seed.to_string()),
+        ("AIRSPACE_TMPDIR", tmpdir.display().to_string()),
+        ("TMPDIR", tmpdir.display().to_string()),
+    ] {
+        env.insert(key.into(), value);
+    }
+    if let Some((base, count)) = first {
+        env.insert("AIRSPACE_PORT_BASE".into(), base.to_string());
+        env.insert("AIRSPACE_PORT_COUNT".into(), count.to_string());
+    }
+    for (name, base) in &sub.port_bases {
+        env.insert(
+            format!(
+                "AIRSPACE_PORT_BASE_{}",
+                name.to_ascii_uppercase().replace('-', "_")
+            ),
+            base.to_string(),
+        );
+    }
+    let command = match &shard.program {
+        Program::Shell(template) => render(template, &sub)?,
+        Program::Argv(argv) => argv_command(argv),
+    };
+    Ok((command, sub.port_bases))
+}
+
+fn job_name(id: &JobId) -> String {
+    id.as_str()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() {
+                ch.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect()
+}
+
+fn estimate_key(spec: &JobSpec, shard: Option<&ShardSpec>) -> (airspace_model::ClassKey, u64) {
+    let repo = spec.repo.as_deref().unwrap_or(&spec.cwd).to_string_lossy();
+    if let Some(ShardSpec {
+        program: Program::Shell(program),
+        ..
+    }) = shard
+    {
+        let argv = [String::from(
+            program.split_whitespace().next().unwrap_or_default(),
+        )];
+        (
+            class_key_for(&argv, &repo),
+            fingerprint(&repo, std::slice::from_ref(program)),
+        )
+    } else {
+        (
+            class_key_for(&spec.argv, &repo),
+            fingerprint(&repo, &spec.argv),
+        )
+    }
+}
+
+pub(crate) fn private_dir(dir: &Path) -> io::Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+}
+
+pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    private_dir(parent)?;
+    let mut temporary;
+    let mut file = loop {
+        let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        temporary = parent.join(format!(".airspace-{}-{seq}.tmp", std::process::id()));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)
+        {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            result => break result?,
+        }
+    };
+    let result = file
+        .write_all(data)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result?;
+    File::open(parent)?.sync_all()
+}
+
+impl Engine {
+    pub(crate) fn poll_jobs(&mut self) -> Result<(), EngineError> {
+        let ids: Vec<_> = self
+            .jobs
+            .iter()
+            .filter(|(_, job)| job.running.is_some())
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            let mut running = self.jobs.get_mut(&id).unwrap().running.take().unwrap();
+            let poll = self.poll_process(&id, &mut running);
+            self.jobs.get_mut(&id).unwrap().running = Some(running);
+            if let ProcessState::Finished(exit) = poll? {
+                self.finish_process(&id, exit.as_ref(), None)?;
+            }
+        }
+        if !self
+            .jobs
+            .values()
+            .any(|job| job.running.as_ref().is_some_and(|running| running.adopted))
+        {
+            self.reconciling_until = 0;
+        }
+        Ok(())
+    }
+
+    fn poll_process(
+        &mut self,
+        id: &JobId,
+        running: &mut Running,
+    ) -> Result<ProcessState, EngineError> {
+        if let Some(relay) = &mut self.jobs.get_mut(id).unwrap().relay {
+            relay.pump()?;
+        }
+        if let Some((usage, sample)) = self.observe_process(running)? {
+            self.memory.observe(id, sample, self.time.ms);
+            running.oom_kills = running.oom_kills.max(usage.events_oom_kill);
+        }
+        if let Some(exit) = self.deps.spawner.read_exit(&running.exit)? {
+            return Ok(ProcessState::Finished(Some(exit)));
+        }
+        if !self.same_process(running)? {
+            return Ok(ProcessState::Finished(
+                self.deps.spawner.read_exit(&running.exit)?,
+            ));
+        }
+        let timeout = self.jobs[id]
+            .shard
+            .as_ref()
+            .is_some_and(|shard| elapsed(running.started, self.time.wall) >= millis(shard.timeout));
+        if timeout && running.stop.is_none() {
+            self.signal_stop(running, StopReason::Timeout)?;
+        }
+        self.escalate(running)?;
+        Ok(ProcessState::Running)
+    }
+
+    pub(crate) fn retire_leaf(&mut self, leaf: String) {
+        self.retired_leaves.insert(leaf);
+    }
+
+    pub(crate) fn collect_retired_leaves(&mut self) -> Result<(), EngineError> {
+        let Some(groups) = &self.deps.cgroups else {
+            return Ok(());
+        };
+        let mut failure = None;
+        self.retired_leaves
+            .retain(|leaf| match groups.remove(leaf) {
+                Ok(()) => false,
+                Err(airspace_host::HostError::Io { source, .. })
+                    if matches!(
+                        source.kind(),
+                        io::ErrorKind::ResourceBusy | io::ErrorKind::DirectoryNotEmpty
+                    ) =>
+                {
+                    true
+                }
+                Err(error) => {
+                    failure = Some(error);
+                    true
+                }
+            });
+        failure.map_or(Ok(()), |error| Err(error.into()))
+    }
+
+    fn observe_process(
+        &self,
+        running: &mut Running,
+    ) -> Result<Option<(CgroupUsage, Usage)>, EngineError> {
+        let (group, usage) = if let Some(leaf) = &running.leaf {
+            let Some(groups) = self.deps.cgroups.as_ref() else {
+                return Ok(None);
+            };
+            let usage = groups.usage(leaf)?;
+            running.peak = running
+                .peak
+                .max(usage.memory_peak.unwrap_or(usage.memory_current));
+            (
+                usage,
+                Usage::Leaf {
+                    anon: usage.anon,
+                    shmem: usage.shmem,
+                },
+            )
+        } else {
+            if !self.same_process(running)? {
+                return Ok(None);
+            }
+            let usage = self.deps.host.session_usage(running.pid)?;
+            running.peak = running.peak.max(usage.rss_bytes);
+            (
+                CgroupUsage::default(),
+                Usage::Session {
+                    rss: usage.rss_bytes,
+                },
+            )
+        };
+        running.resident = usage.resident();
+        Ok(Some((group, usage)))
+    }
+
+    pub(crate) fn same_process(&self, running: &Running) -> Result<bool, EngineError> {
+        Ok(running.token.boot_id == self.boot_id
+            && self.deps.host.start_token(running.pid)?.as_ref() == Some(&running.token))
+    }
+
+    pub(crate) fn stop_job(&mut self, id: &JobId, reason: StopReason) -> Result<(), EngineError> {
+        let mut running = self.jobs.get_mut(id).unwrap().running.take();
+        if let Some(process) = &mut running {
+            let result = self.signal_stop(process, reason);
+            self.jobs.get_mut(id).unwrap().running = running;
+            result?;
+        } else {
+            if let Some(index) = self
+                .hooks
+                .iter()
+                .position(|hook| matches!(&hook.action, HookAction::Setup { job, .. } if job == id))
+            {
+                let mut hook = self.hooks.swap_remove(index);
+                let result = self.signal_stop(&mut hook.running, reason);
+                self.hooks.push(hook);
+                return result;
+            }
+            let (outcome, code) = stop_outcome(reason);
+            if reason == StopReason::NotAttached {
+                self.record_wait(
+                    id,
+                    &airspace_model::WaitReason::NotAttached,
+                    None,
+                    1,
+                    1,
+                    None,
+                )?;
+            }
+            self.finish_process(id, None, Some((outcome, code, stop_detail(reason).into())))?;
+        }
+        Ok(())
+    }
+
+    fn signal_stop(&self, running: &mut Running, reason: StopReason) -> Result<(), EngineError> {
+        if running.stop.is_some() {
+            return Ok(());
+        }
+        let killed = running.leaf.is_some();
+        if let Some(leaf) = &running.leaf {
+            if let Some(groups) = &self.deps.cgroups {
+                groups.kill(leaf)?;
+            }
+        } else {
+            self.signal_owned_session(running, Signal::TERM)?;
+        }
+        running.stop = Some(Stop {
+            reason,
+            since: self.time.ms,
+            killed,
+        });
+        Ok(())
+    }
+
+    fn escalate(&self, running: &mut Running) -> Result<(), EngineError> {
+        if let Some(stop) = running.stop
+            && !stop.killed
+            && self.time.ms.saturating_sub(stop.since) >= millis(self.deps.config.stop.grace)
+        {
+            self.signal_owned_session(running, Signal::KILL)?;
+            running.stop = Some(Stop {
+                killed: true,
+                ..stop
+            });
+        }
+        Ok(())
+    }
+
+    fn signal_owned_session(&self, running: &Running, signal: Signal) -> Result<(), EngineError> {
+        if self.same_process(running)? {
+            // Advisory enforcement accepts the brief risk of group ID reuse between the host's session listing and signal.
+            self.deps.spawner.signal_session(running.pid, signal)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish_process(
+        &mut self,
+        id: &JobId,
+        exit: Option<&ExitRecord>,
+        failure: Option<(Outcome, i32, String)>,
+    ) -> Result<(), EngineError> {
+        let leaf = self.jobs[id]
+            .running
+            .as_ref()
+            .and_then(|running| running.leaf.clone());
+        let stop = self.jobs[id]
+            .running
+            .as_ref()
+            .and_then(|running| running.stop)
+            .map(|stop| stop.reason);
+        let finished_at = exit.map_or(self.time.wall, |exit| exit.ended_at);
+        let job = &self.jobs[id];
+        let mut peak = job.running.as_ref().map_or(0, |running| running.peak);
+        let duration = job
+            .started
+            .map_or(0, |started| elapsed(started, finished_at));
+        if let Some(exit) = &exit
+            && leaf.is_none()
+        {
+            peak = peak.max(exit.max_rss_kib.saturating_mul(1024));
+        }
+        let (outcome, code, shard_outcome, reason) = self.classify_job(job, stop, exit, failure);
+        self.append(LedgerRecord::JobFinished {
+            ts: finished_at,
+            job: id.clone(),
+            outcome,
+            exit_code: code,
+            duration_ms: duration,
+            peak_bytes: peak,
+        })?;
+        if matches!(
+            shard_outcome,
+            ShardOutcome::Stopped
+                | ShardOutcome::Interrupted {
+                    kind: InterruptKind::Lost | InterruptKind::MemoryCap,
+                    ..
+                }
+        ) && self.jobs[id].shard.is_some()
+        {
+            self.append(LedgerRecord::JobRequeued {
+                ts: finished_at,
+                job: id.clone(),
+                reason: reason.clone().unwrap_or_default(),
+            })?;
+        }
+        let request_id = self.jobs[id].spec.request.clone();
+        self.leave_wait(id)?;
+        self.scheduler.remove(id);
+        self.scheduler.on_finished(id);
+        self.memory.release(id);
+        self.memory.pressure_mut().victim_exited(id);
+        if let Some(leaf) = leaf {
+            self.retire_leaf(leaf);
+        }
+
+        let mut job = self.jobs.remove(id).unwrap();
+        if let Some(relay) = &mut job.relay {
+            relay.pump()?;
+        }
+        job.relay = None;
+        job.running = None;
+        job.reservation = None;
+        job.finished = Some(Finished {
+            at: finished_at,
+            code,
+            outcome,
+            duration,
+            peak,
+        });
+        let instances = std::mem::take(&mut job.instances);
+        for instance in instances {
+            if let Some(teardown) = self.pools.release(&instance, true, self.time.ms) {
+                self.start_teardown(teardown)?;
+            }
+        }
+        let tmp = self.run_dir(&request_id).join(format!("{id}.tmp"));
+        match fs::remove_dir_all(tmp) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        if let Some(ShardOutcome::Interrupted {
+            kind: InterruptKind::MemoryCap,
+            ..
+        }) = job.shard.as_ref().map(|_| &shard_outcome)
+        {
+            job.retry_prior = Some(retry_estimate(
+                job.cap.unwrap_or_default(),
+                peak,
+                &self.deps.config.memory,
+            ));
+        }
+        if exit.is_some()
+            && stop.is_none()
+            && !matches!(shard_outcome, ShardOutcome::Interrupted { .. })
+        {
+            self.learn_job(&job, duration, peak)?;
+        }
+        self.jobs.insert(id.clone(), job);
+        self.dispatch_finish(id, &request_id, shard_outcome, reason)
+    }
+
+    fn dispatch_finish(
+        &mut self,
+        id: &JobId,
+        request_id: &airspace_model::RequestId,
+        shard_outcome: ShardOutcome,
+        reason: Option<String>,
+    ) -> Result<(), EngineError> {
+        let finished = self.jobs[id].finished.as_ref().unwrap();
+        let (outcome, code, duration, peak) = (
+            finished.outcome,
+            finished.code,
+            finished.duration,
+            finished.peak,
+        );
+        if self.jobs[id].shard.is_some() {
+            let state = if outcome == Outcome::Passed {
+                ShardState::Passed
+            } else if matches!(
+                outcome,
+                Outcome::Preempted | Outcome::ResourceInterrupted | Outcome::Error
+            ) {
+                ShardState::Interrupted
+            } else {
+                ShardState::Failed
+            };
+            self.shard_event(id, state, Some(duration), Some(code), reason);
+            let shard_id = self.jobs[id].shard.as_ref().unwrap().id;
+            let retry_prior = self.jobs[id].retry_prior;
+            self.on_shard_result(request_id, shard_id, shard_outcome)?;
+            if let Some(new_id) = self.requests[request_id]
+                .gate
+                .as_ref()
+                .and_then(|gate| gate.attempts.get(&shard_id))
+                .filter(|new_id| *new_id != id)
+                .cloned()
+                && let Some(next) = self.jobs.get_mut(&new_id)
+            {
+                next.retry_prior = retry_prior;
+            }
+        } else {
+            if outcome == Outcome::Preempted {
+                self.emit(
+                    request_id,
+                    airspace_proto::Response::Preempted {
+                        id: request_id.to_string(),
+                        reason: "pressure".into(),
+                    },
+                );
+            }
+            let result = self.run_result(request_id, outcome, code, duration, peak);
+            self.finish_request(request_id, RequestResult::Run(result))?;
+        }
+        Ok(())
+    }
+
+    fn classify_job(
+        &self,
+        job: &Job,
+        stop: Option<StopReason>,
+        exit: Option<&ExitRecord>,
+        failure: Option<(Outcome, i32, String)>,
+    ) -> (Outcome, i32, ShardOutcome, Option<String>) {
+        if let Some(reason) = stop.or(self.requests[&job.spec.request].cancellation) {
+            let (outcome, code) = stop_outcome(reason);
+            let shard = match reason {
+                StopReason::Pressure => ShardOutcome::Stopped,
+                StopReason::Timeout => ShardOutcome::TimedOut,
+                _ => ShardOutcome::Cancelled,
+            };
+            return (outcome, code, shard, Some(stop_detail(reason).into()));
+        }
+        if let Some((outcome, code, detail)) = failure {
+            let shard = if outcome == Outcome::ResourceInterrupted {
+                ShardOutcome::Interrupted {
+                    kind: InterruptKind::Setup,
+                    detail: detail.clone(),
+                }
+            } else {
+                ShardOutcome::Failed(code)
+            };
+            return (outcome, code, shard, Some(detail));
+        }
+        if job
+            .running
+            .as_ref()
+            .is_some_and(|running| running.oom_kills > 0)
+        {
+            let detail = "shard hit its memory cap".to_owned();
+            let retry = retry_allowed(
+                u32::from(job.shard.as_ref().is_some_and(|shard| shard.raise_memory)),
+                &self.deps.config.memory,
+            );
+            let kind = if retry || job.shard.as_ref().is_some_and(|shard| shard.raise_memory) {
+                InterruptKind::MemoryCap
+            } else {
+                InterruptKind::Setup
+            };
+            let shard = ShardOutcome::Interrupted { kind, detail };
+            return (
+                Outcome::ResourceInterrupted,
+                71,
+                shard,
+                Some("memory_cap".into()),
+            );
+        }
+        let Some(exit) = exit else {
+            let detail = "shim disappeared without an exit record".to_owned();
+            return (
+                Outcome::Error,
+                70,
+                ShardOutcome::Interrupted {
+                    kind: InterruptKind::Lost,
+                    detail,
+                },
+                Some("lost".into()),
+            );
+        };
+        let code = exit
+            .exit_code
+            .or_else(|| exit.signal.map(|signal| 128_i32.saturating_add(signal)))
+            .unwrap_or(70);
+        if code == 0 {
+            (Outcome::Passed, 0, ShardOutcome::Passed, None)
+        } else {
+            (Outcome::Failed, code, ShardOutcome::Failed(code), None)
+        }
+    }
+
+    fn learn_job(&mut self, job: &Job, duration: u64, peak: u64) -> Result<(), EngineError> {
+        if peak > 0 {
+            let (class, fingerprint) = estimate_key(&job.spec, job.shard.as_ref());
+            self.estimates.record_peak(&class, fingerprint, peak);
+        }
+        if let Some(shard) = &job.shard
+            && !shard.units.is_empty()
+        {
+            let repo = job.spec.repo.as_ref().unwrap().to_string_lossy();
+            let per_unit = duration / u64::try_from(shard.units.len()).unwrap_or(u64::MAX);
+            for unit in &shard.units {
+                self.estimates
+                    .record_unit_duration(&repo, &shard.step, unit, per_unit);
+            }
+        }
+        self.estimates.save()?;
+        Ok(())
+    }
+
+    fn spawn_hook(
+        &mut self,
+        action: HookAction,
+        cwd: &Path,
+        command: String,
+    ) -> Result<(), EngineError> {
+        let id = self.deps.ids.job_id(JobKind::Shard);
+        if !safe_component(id.as_str()) {
+            return Err(io::Error::other("invalid hook id").into());
+        }
+        let dir = self.deps.state_dir.join("hooks");
+        private_dir(&dir)?;
+        let exit = dir.join(format!("{id}.exit.json"));
+        let log = dir.join(format!("{id}.log"));
+        let leaf = if self.enforcement.doc.state == EnforcementState::Cgroup {
+            Some(self.deps.cgroups.as_ref().unwrap().create_leaf(
+                id.as_str(),
+                &LeafSettings {
+                    threads: 1,
+                    memory: None,
+                },
+            )?)
+        } else {
+            None
+        };
+        let env = match &action {
+            HookAction::Setup { job, .. } => self.jobs[job].spec.env.clone(),
+            HookAction::Teardown(_) => BTreeMap::new(),
+        };
+        let request = SpawnRequest {
+            command,
+            cwd: cwd.to_path_buf(),
+            env,
+            stdio: JobStdio::Log(log.clone()),
+            exit_file: exit.clone(),
+            affinity: airspace_sched::affinity(&self.controls.profile, self.facts.threads),
+            cgroup_procs: leaf.as_ref().map(|leaf| leaf.procs.clone()),
+        };
+        match self.deps.spawner.spawn(request) {
+            Ok(spawn) => {
+                self.hooks.push(HookProcess {
+                    running: Running {
+                        pid: spawn.pid,
+                        token: spawn.start_token,
+                        leaf: leaf.map(|leaf| leaf.name),
+                        exit,
+                        started: self.time.wall,
+                        resident: 0,
+                        peak: 0,
+                        stop: None,
+                        adopted: false,
+                        oom_kills: 0,
+                    },
+                    action,
+                    log,
+                });
+                Ok(())
+            }
+            Err(error) => {
+                if let Some(leaf) = leaf {
+                    self.deps.cgroups.as_ref().unwrap().remove(&leaf.name)?;
+                }
+                Err(error.into())
+            }
+        }
+    }
+
+    pub(crate) fn poll_hooks(&mut self) -> Result<(), EngineError> {
+        for mut hook in std::mem::take(&mut self.hooks) {
+            let process = &mut hook.running;
+            let exit = self.deps.spawner.read_exit(&process.exit)?;
+            if exit.is_none() && self.same_process(process)? {
+                let timeout = match hook.action {
+                    HookAction::Setup { .. } => self.deps.config.resources.setup_timeout,
+                    HookAction::Teardown(_) => self.deps.config.resources.teardown_timeout,
+                };
+                if elapsed(process.started, self.time.wall) >= millis(timeout) {
+                    self.signal_stop(process, StopReason::Timeout)?;
+                }
+                self.escalate(process)?;
+                self.hooks.push(hook);
+                continue;
+            }
+            if let Some(leaf) = &process.leaf {
+                self.retire_leaf(leaf.clone());
+            }
+            match hook.action {
+                HookAction::Setup { job, instance } => {
+                    let output = HookOutput {
+                        exit_code: exit.as_ref().and_then(|exit| exit.exit_code),
+                        stdout: fs::read_to_string(&hook.log).unwrap_or_default(),
+                    };
+                    let stop = process.stop.map(|stop| stop_detail(stop.reason).into());
+                    self.finish_setup(&job, &instance, output, stop)?;
+                }
+                HookAction::Teardown(teardown) => {
+                    self.pools.teardown_finished(&teardown.instance);
+                    self.destroy_instance(&teardown.instance, teardown.repo, teardown.resource)?;
+                }
+            }
+        }
+        for teardown in self.pools.idle_expired(self.time.ms) {
+            self.start_teardown(teardown)?;
+        }
+        Ok(())
+    }
+
+    fn finish_setup(
+        &mut self,
+        job: &JobId,
+        instance: &str,
+        mut output: HookOutput,
+        reason: Option<String>,
+    ) -> Result<(), EngineError> {
+        if reason.is_some() {
+            output.exit_code = None;
+        }
+        match self.pools.setup_finished(instance, output) {
+            Some(SetupResult::Ready { env }) => {
+                self.jobs.get_mut(job).unwrap().hook_env.extend(env);
+                self.provision(job)
+            }
+            Some(SetupResult::Failed { error, teardown }) => {
+                if let Some(teardown) = teardown {
+                    self.start_teardown(teardown)?;
+                } else {
+                    let spec = &self.jobs[job].spec;
+                    let repo = spec.repo.as_ref().unwrap().to_string_lossy().into_owned();
+                    let resource = self.jobs[job].uses[self.jobs[job].next_resource - 1]
+                        .name
+                        .clone();
+                    self.destroy_instance(instance, repo, resource)?;
+                }
+                self.setup_failed(job, reason.unwrap_or_else(|| error.to_string()))
+            }
+            None => Ok(()),
+        }
+    }
+
+    fn setup_failed(&mut self, id: &JobId, detail: String) -> Result<(), EngineError> {
+        self.finish_process(id, None, Some((Outcome::ResourceInterrupted, 71, detail)))
+    }
+
+    pub(crate) fn start_teardown(&mut self, teardown: Teardown) -> Result<(), EngineError> {
+        let cwd = PathBuf::from(&teardown.repo);
+        let command = teardown.command.clone();
+        self.spawn_hook(HookAction::Teardown(teardown), &cwd, command)
+    }
+
+    pub(crate) fn destroy_instance(
+        &mut self,
+        name: &str,
+        repo: String,
+        resource: String,
+    ) -> Result<(), EngineError> {
+        self.append(LedgerRecord::InstanceDestroyed {
+            ts: self.time.wall,
+            repo: repo.into(),
+            resource,
+            name: name.into(),
+        })?;
+        match fs::remove_file(self.instance_path(name)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub(crate) fn inspect_instance(&self, name: &str) -> Result<InstanceRecord, EngineError> {
+        let (repo, resource, teardown) =
+            serde_json::from_slice(&fs::read(self.instance_path(name))?)?;
+        Ok(InstanceRecord {
+            repo,
+            resource,
+            instance: name.to_owned(),
+            teardown,
+        })
+    }
+
+    pub(crate) fn replay_stdio(
+        &self,
+        job: &JobId,
+        [_, stdout, _]: Stdio,
+    ) -> Result<(), EngineError> {
+        if let Some(path) = &self.jobs[job].log {
+            let mut input = File::open(path)?;
+            let mut output = File::from(stdout);
+            std::thread::spawn(move || {
+                let _ = io::copy(&mut input, &mut output);
+            });
+        }
+        Ok(())
+    }
+}
+
+fn stop_outcome(reason: StopReason) -> (Outcome, i32) {
+    match reason {
+        StopReason::Pressure => (Outcome::Preempted, 76),
+        StopReason::Deadline => (Outcome::Deadline, 124),
+        StopReason::Timeout => (Outcome::Failed, 124),
+        StopReason::Cancelled | StopReason::NotAttached => (Outcome::Cancelled, 130),
+    }
+}
+
+fn stop_detail(reason: StopReason) -> &'static str {
+    match reason {
+        StopReason::Pressure => "pressure",
+        StopReason::Cancelled => "cancelled",
+        StopReason::Deadline => "deadline",
+        StopReason::Timeout => "timeout",
+        StopReason::NotAttached => "not_attached",
+    }
+}
+
+pub(crate) struct Relay {
+    input: Option<OwnedFd>,
+    outputs: [Option<OwnedFd>; 2],
+    log: File,
+    replay: File,
+    written: u64,
+    client: Option<RelayClient>,
+    pending_input: Vec<u8>,
+}
+
+struct RelayClient {
+    descriptors: Stdio,
+    replay_at: u64,
+    replay_end: u64,
+    pending: [Vec<u8>; 2],
+}
+
+impl Relay {
+    fn new(path: &Path, client: Stdio) -> io::Result<(Self, Stdio)> {
+        let (stdin, input) = pipe_with(PipeFlags::CLOEXEC)?;
+        let (out, stdout) = pipe_with(PipeFlags::CLOEXEC)?;
+        let (err, stderr) = pipe_with(PipeFlags::CLOEXEC)?;
+        for fd in [&input, &out, &err] {
+            fcntl_setfl(fd, fcntl_getfl(fd)? | OFlags::NONBLOCK)?;
+        }
+        let log = OpenOptions::new().append(true).open(path)?;
+        let history = File::open(path)?;
+        let written = log.metadata()?.len();
+        let mut relay = Self {
+            input: Some(input),
+            outputs: [Some(out), Some(err)],
+            log,
+            replay: history,
+            written,
+            client: None,
+            pending_input: Vec::new(),
+        };
+        relay.attach(client);
+        Ok((relay, [stdin, stdout, stderr]))
+    }
+
+    pub(crate) fn attach(&mut self, descriptors: Stdio) {
+        self.client = Some(RelayClient {
+            descriptors,
+            replay_at: 0,
+            replay_end: self.written,
+            pending: [Vec::new(), Vec::new()],
+        });
+    }
+
+    pub(crate) fn detach(&mut self) {
+        self.client = None;
+        self.pending_input.clear();
+    }
+
+    fn pump(&mut self) -> io::Result<()> {
+        if let Some(client) = &mut self.client
+            && (pump_client_input(client, &mut self.input, &mut self.pending_input).is_err()
+                || pump_client_output(client, &mut self.replay).is_err())
+        {
+            self.detach();
+        }
+        for channel in 0..self.outputs.len() {
+            for _ in 0..64 {
+                let Some(fd) = &self.outputs[channel] else {
+                    break;
+                };
+                let mut bytes = [0; 4096];
+                let size = match rustix::io::read(fd, &mut bytes) {
+                    Ok(0) => {
+                        self.outputs[channel] = None;
+                        break;
+                    }
+                    Ok(size) => size,
+                    Err(rustix::io::Errno::AGAIN) => break,
+                    Err(error) => return Err(error.into()),
+                };
+                self.log.write_all(&bytes[..size])?;
+                self.written = self.written.saturating_add(size as u64);
+                if let Some(client) = &mut self.client {
+                    client.pending[channel].extend_from_slice(&bytes[..size]);
+                    if pump_client_output(client, &mut self.replay).is_err() {
+                        self.detach();
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn ready(fd: impl AsFd, want: PollFlags) -> io::Result<bool> {
+    let mut fds = [PollFd::new(&fd, want)];
+    let timeout = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    poll(&mut fds, Some(&timeout))?;
+    Ok(fds[0]
+        .revents()
+        .intersects(want | PollFlags::HUP | PollFlags::ERR))
+}
+
+fn pump_client_input(
+    client: &RelayClient,
+    input: &mut Option<OwnedFd>,
+    pending: &mut Vec<u8>,
+) -> io::Result<()> {
+    let Some(writer) = input.as_ref() else {
+        return Ok(());
+    };
+    if pending.is_empty() && ready(&client.descriptors[0], PollFlags::IN)? {
+        let mut bytes = [0; 4096];
+        match rustix::io::read(&client.descriptors[0], &mut bytes) {
+            Ok(0) => {
+                *input = None;
+                return Ok(());
+            }
+            Ok(n) => pending.extend_from_slice(&bytes[..n]),
+            Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if !pending.is_empty() {
+        match rustix::io::write(writer, pending) {
+            Ok(n) => {
+                pending.drain(..n);
+            }
+            Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => {}
+            Err(rustix::io::Errno::PIPE) => {
+                *input = None;
+                pending.clear();
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+fn pump_client_output(client: &mut RelayClient, replay: &mut File) -> io::Result<()> {
+    if client.replay_at < client.replay_end {
+        let mut bytes = [0; 4096];
+        let max = usize::try_from((client.replay_end - client.replay_at).min(4096)).unwrap();
+        replay.seek(SeekFrom::Start(client.replay_at))?;
+        let read = replay.read(&mut bytes[..max])?;
+        if read == 0 {
+            client.replay_at = client.replay_end;
+        } else if ready(&client.descriptors[1], PollFlags::OUT)? {
+            client.replay_at += rustix::io::write(&client.descriptors[1], &bytes[..read])? as u64;
+        }
+        return Ok(());
+    }
+    for (descriptor, bytes) in client.descriptors[1..].iter().zip(&mut client.pending) {
+        if !bytes.is_empty() && ready(descriptor, PollFlags::OUT)? {
+            let n = rustix::io::write(descriptor, &bytes[..bytes.len().min(4096)])?;
+            bytes.drain(..n);
+        }
+    }
+    Ok(())
+}

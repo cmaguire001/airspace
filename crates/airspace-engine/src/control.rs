@@ -1,0 +1,578 @@
+use std::fs;
+use std::io;
+use std::path::Path;
+
+use airspace_decl::{SerialFile, set_machine_key};
+use airspace_memory::MemoryModel;
+use airspace_model::{
+    ActiveProfile, MachineConfig, ProfileSource, RequestId, StartsHold, ThreadsHold, parse_until,
+};
+use airspace_proto::{
+    ActiveProfileDoc, Message, PendingProposal, ProfileDoc, ProfilesDoc, Request, Response,
+    SerialDoc, SerialProposal,
+};
+use airspace_store::{LedgerRecord, read_or_mint_token, summarise, token_path};
+use jiff::Timestamp;
+
+use crate::engine::add_ms;
+use crate::exec::atomic_write;
+use crate::requests::bad;
+use crate::{CallerKind, Engine, EngineError};
+
+pub(crate) const STARTS: &str = "";
+
+impl Engine {
+    pub fn control(
+        &mut self,
+        message: Message,
+        caller: CallerKind,
+    ) -> Result<Message, EngineError> {
+        self.refresh_time();
+        let Message::Request(request) = message else {
+            return Err(bad("expected a request"));
+        };
+        request.validate().map_err(bad)?;
+        if caller == CallerKind::Remote
+            && !airspace_proto::remote_allowed(&Message::Request(request.clone()))
+        {
+            return Err(EngineError::Forbidden);
+        }
+        let response = match request {
+            Request::ProfileList {} => Response::Profiles(self.profiles()),
+            Request::SerialList { repo } => Response::Serial(self.serial(&repo)?),
+            Request::GateDetail { id } => {
+                Response::GateDetail(Box::new(self.gate_detail(&RequestId(id))?))
+            }
+            Request::Log {
+                id,
+                step,
+                shard,
+                offset,
+                max_bytes,
+            } => Response::Log(self.log_chunk(&RequestId(id), step, shard, offset, max_bytes)?),
+            Request::History { days } => {
+                let end = self
+                    .time
+                    .wall
+                    .checked_add(jiff::SignedDuration::from_nanos(1))
+                    .unwrap_or(self.time.wall);
+                let mut history = summarise(&self.deps.state_dir, days, end)?;
+                history.to = self.time.wall.to_string();
+                Response::History(Box::new(history))
+            }
+            Request::Status {} => Response::Status(Box::new(self.status())),
+            Request::Queue {} => Response::Queue {
+                entries: self.queue(),
+            },
+            Request::Why { id } => Response::Why {
+                waits: self.why(RequestId(id.clone()))?,
+                id,
+            },
+            Request::Doctor {} => Response::Doctor(self.doctor_facts()),
+            Request::DashboardToken { rotate } => {
+                let token = read_or_mint_token(
+                    &token_path(&self.deps.config.dashboard, &self.deps.state_dir),
+                    rotate,
+                )?;
+                self.audit("dashboard_token", caller)?;
+                Response::Token { token }
+            }
+            Request::Cancel { id } => {
+                self.cancel_as(&RequestId(id), caller)?;
+                applied("cancel", "request cancelled")
+            }
+            request => self.write_control(request, caller)?,
+        };
+        Ok(Message::Response(response))
+    }
+
+    fn write_control(
+        &mut self,
+        request: Request,
+        caller: CallerKind,
+    ) -> Result<Response, EngineError> {
+        let now = self.time.wall;
+        let (op, detail) = match request {
+            Request::ProfileUse {
+                name,
+                for_ms,
+                until,
+            } => {
+                if self.deps.config.profile(&name).is_none() {
+                    return Err(EngineError::UnknownProfile(name));
+                }
+                let until = self.end_time(for_ms, until.as_deref())?;
+                self.set_profile(name.clone(), ProfileSource::Set, until, now)?;
+                ("profile_use", format!("using {name}"))
+            }
+            Request::HoldStarts { for_ms, until } => {
+                let until = self.end_time(for_ms, until.as_deref())?;
+                self.append(LedgerRecord::HoldSet {
+                    ts: now,
+                    purpose: STARTS.into(),
+                    threads: 0,
+                    until,
+                })?;
+                self.controls.holds.starts = Some(StartsHold { until });
+                ("hold_starts", "starts held".into())
+            }
+            Request::ReleaseStarts {} => {
+                self.release(STARTS)?;
+                ("release_starts", "starts released".into())
+            }
+            Request::HoldThreads {
+                purpose,
+                threads,
+                for_ms,
+                until,
+            } => {
+                if purpose.trim().is_empty() || threads == 0 {
+                    return Err(bad("thread hold requires a purpose and positive threads"));
+                }
+                let end = self
+                    .end_time(for_ms, until.as_deref())?
+                    .ok_or_else(|| bad("thread hold requires an end time"))?;
+                self.append(LedgerRecord::HoldSet {
+                    ts: now,
+                    purpose: purpose.clone(),
+                    threads,
+                    until: Some(end),
+                })?;
+                self.controls.holds.threads.insert(
+                    purpose.clone(),
+                    ThreadsHold {
+                        threads,
+                        until: end,
+                    },
+                );
+                (
+                    "hold_threads",
+                    format!("held {threads} threads for {purpose}"),
+                )
+            }
+            Request::ReleaseThreads { purpose } => {
+                if purpose.trim().is_empty() {
+                    return Err(bad("thread hold requires a purpose"));
+                }
+                self.release(&purpose)?;
+                ("release_threads", format!("released {purpose}"))
+            }
+            Request::Limit { id, threads } => {
+                let id = RequestId(id);
+                if self.check_active(&id)?.gate.is_none() {
+                    return Err(bad("limits apply to gates"));
+                }
+                self.append(LedgerRecord::LimitSet {
+                    ts: now,
+                    id: id.clone(),
+                    threads,
+                })?;
+                self.apply_limit(id, threads);
+                ("limit", "gate thread limit updated".into())
+            }
+            Request::ConfigSet { key, value } => {
+                self.set_config(key, value)?;
+                ("config_set", "machine configuration updated".into())
+            }
+            Request::SerialAdd { .. }
+            | Request::SerialRemove { .. }
+            | Request::SerialDismiss { .. } => self.write_serial(request)?,
+            _ => return Err(bad("request requires a streaming handler")),
+        };
+        self.audit(op, caller)?;
+        Ok(applied(op, &detail))
+    }
+
+    fn write_serial(&mut self, request: Request) -> Result<(&'static str, String), EngineError> {
+        Ok(match request {
+            Request::SerialAdd {
+                repo,
+                step,
+                unit,
+                reason,
+                evidence,
+                note,
+            } => {
+                if step.is_empty() || unit.is_empty() || reason.trim().is_empty() {
+                    return Err(bad("serial entry requires a step, unit and reason"));
+                }
+                let mut serial = load_serial(&repo)?;
+                let text = format!(
+                    "version = 1\n[[serial]]\nstep = {}\nunit = {}\nreason = {}\nsince = {}\n",
+                    serde_json::to_string(&step)?,
+                    serde_json::to_string(&unit)?,
+                    serde_json::to_string(&reason)?,
+                    self.today(),
+                );
+                let mut entry = SerialFile::parse(&text, serial.path())?.entries()[0].clone();
+                entry.evidence = evidence;
+                entry.note = note;
+                if serial.append(&[entry])? > 0 {
+                    serial.save()?;
+                }
+                self.resolve_proposal(&repo, &step, &unit)?;
+                ("serial_add", format!("added {unit} to {step}"))
+            }
+            Request::SerialRemove { repo, step, unit } => {
+                let mut serial = load_serial(&repo)?;
+                if !serial.remove(&step, &unit) {
+                    return Err(bad("serial entry not found"));
+                }
+                serial.save()?;
+                ("serial_remove", format!("removed {unit} from {step}"))
+            }
+            Request::SerialDismiss { repo, step, unit } => {
+                if !self.resolve_proposal(&repo, &step, &unit)? {
+                    return Err(bad("pending proposal not found"));
+                }
+                ("serial_dismiss", format!("dismissed {unit} from {step}"))
+            }
+            _ => unreachable!(),
+        })
+    }
+
+    pub(crate) fn audit(&mut self, op: &str, caller: CallerKind) -> Result<(), EngineError> {
+        self.append(LedgerRecord::Control {
+            ts: self.time.wall,
+            op: op.into(),
+            caller: caller.name().into(),
+        })
+    }
+
+    fn end_time(
+        &self,
+        for_ms: Option<u64>,
+        until: Option<&str>,
+    ) -> Result<Option<Timestamp>, EngineError> {
+        if let Some(ms) = for_ms {
+            return add_ms(self.time.wall, ms)
+                .map(Some)
+                .ok_or_else(|| bad("duration is out of range"));
+        }
+        let now = self.time.wall.to_zoned_datetime(self.deps.zone.clone());
+        until
+            .map(|until| {
+                parse_until(until, &now)
+                    .map(|end| end.timestamp())
+                    .map_err(|error| bad(error.to_string()))
+            })
+            .transpose()
+    }
+
+    pub(crate) fn set_profile(
+        &mut self,
+        name: String,
+        source: ProfileSource,
+        until: Option<Timestamp>,
+        at: Timestamp,
+    ) -> Result<(), EngineError> {
+        let record = LedgerRecord::ProfileSet {
+            ts: at,
+            name: name.clone(),
+            source,
+            until,
+        };
+        self.controls
+            .use_profile(
+                &self.deps.config,
+                ActiveProfile {
+                    name,
+                    source,
+                    until,
+                },
+            )
+            .map_err(|error| EngineError::UnknownProfile(error.0))?;
+        self.append(record)?;
+        self.profile_set_at = Some(at);
+        self.memory.set_cushion(self.controls.profile.margin);
+        Ok(())
+    }
+
+    pub(crate) fn expire_controls(&mut self) -> Result<(), EngineError> {
+        let expired = self.controls.expire(self.time.wall.as_millisecond());
+        if expired.profile.is_some() {
+            let name = self.controls.active.name.clone();
+            self.set_profile(name, ProfileSource::Default, None, self.time.wall)?;
+        }
+        if expired.starts.is_some() {
+            self.release(STARTS)?;
+        }
+        for (purpose, _) in expired.threads {
+            self.release(&purpose)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn apply_limit(&mut self, id: RequestId, threads: Option<u32>) {
+        if let Some(threads) = threads {
+            self.controls.gate_limits.insert(id, threads);
+        } else {
+            self.controls.gate_limits.remove(&id);
+        }
+    }
+
+    pub(crate) fn release(&mut self, purpose: &str) -> Result<(), EngineError> {
+        self.append(LedgerRecord::HoldReleased {
+            ts: self.time.wall,
+            purpose: purpose.into(),
+        })?;
+        if purpose == STARTS {
+            self.controls.holds.starts = None;
+        } else {
+            self.controls.holds.threads.remove(purpose);
+        }
+        Ok(())
+    }
+
+    fn set_config(&mut self, key: String, value: String) -> Result<(), EngineError> {
+        let path = &self.deps.config_path;
+        let old = match fs::read_to_string(path) {
+            Ok(text) => Some(text),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        let edited = set_machine_key(old.as_deref(), &key, &value, &self.facts)?;
+        let config = MachineConfig::resolve_with_state_dir(
+            Some(&edited),
+            &self.facts,
+            &self.deps.state_dir,
+        )?;
+        atomic_write(path, edited.as_bytes())?;
+        self.append(LedgerRecord::ConfigSet {
+            ts: self.time.wall,
+            key,
+            value,
+        })?;
+        let memory_changed = config.memory != self.deps.config.memory
+            || config.pressure != self.deps.config.pressure;
+        let reset_profile = self.controls.active.source == ProfileSource::Default
+            && self.controls.active.name != config.profile.default;
+        let replaced = self.controls.reconfigure(&config).is_some();
+        self.scheduler
+            .set_config(crate::engine::scheduler_config(&config));
+        self.deps.config = config;
+        if reset_profile || replaced {
+            let name = self.deps.config.profile.default.clone();
+            self.set_profile(name, ProfileSource::Default, None, self.time.wall)?;
+        }
+        if memory_changed {
+            self.memory = MemoryModel::new(&self.deps.config.memory, &self.deps.config.pressure);
+            for job in self.jobs.values().filter(|job| job.reservation.is_some()) {
+                self.memory
+                    .charge(&job.spec.id, &self.job_estimate(job), self.time.ms);
+            }
+        }
+        self.memory.set_cushion(self.controls.profile.margin);
+        self.enforcement.next_check = 0;
+        Ok(())
+    }
+
+    pub(crate) fn profiles(&self) -> ProfilesDoc {
+        let active = &self.controls.active;
+        ProfilesDoc {
+            active: ActiveProfileDoc {
+                name: active.name.clone(),
+                source: profile_source(active.source),
+                until: active.until.map(|until| until.to_string()),
+                set_at: self.profile_set_at.map(|at| at.to_string()),
+            },
+            default: self.deps.config.profile.default.clone(),
+            profiles: self
+                .deps
+                .config
+                .profiles
+                .iter()
+                .map(|(name, profile)| ProfileDoc {
+                    name: name.clone(),
+                    builtin: name == "desk",
+                    keep_cpus: profile.keep_cpus.to_string(),
+                    max_threads: profile.max_threads,
+                    margin_bytes: profile.margin,
+                    new_work: match profile.new_work {
+                        airspace_model::NewWork::Start => airspace_proto::NewWork::Start,
+                        airspace_model::NewWork::HoldHeavy => airspace_proto::NewWork::HoldHeavy,
+                        airspace_model::NewWork::HoldAll => airspace_proto::NewWork::HoldAll,
+                    },
+                    priority: profile
+                        .priority
+                        .iter()
+                        .map(|(client, priority)| {
+                            (
+                                client.clone(),
+                                match priority {
+                                    airspace_model::Priority::Low => airspace_proto::Priority::Low,
+                                    airspace_model::Priority::Normal => {
+                                        airspace_proto::Priority::Normal
+                                    }
+                                    airspace_model::Priority::High => {
+                                        airspace_proto::Priority::High
+                                    }
+                                },
+                            )
+                        })
+                        .collect(),
+                })
+                .collect(),
+        }
+    }
+
+    pub(crate) fn serial(&self, repo: &str) -> Result<SerialDoc, EngineError> {
+        let file = load_serial(repo)?;
+        Ok(SerialDoc {
+            repo: repo.into(),
+            entries: file
+                .entries()
+                .iter()
+                .map(|entry| SerialProposal {
+                    step: entry.step.clone(),
+                    unit: entry.unit.clone(),
+                    reason: entry.reason.clone(),
+                    evidence: entry.evidence.clone().unwrap_or_default(),
+                    since: entry.since.to_string(),
+                    note: entry.note.clone(),
+                })
+                .collect(),
+            proposals: self
+                .proposals
+                .get(repo)
+                .into_iter()
+                .flatten()
+                .filter(|item| !file.contains(&item.step, &item.unit))
+                .cloned()
+                .collect(),
+        })
+    }
+
+    pub(crate) fn store_proposals(
+        &mut self,
+        id: &RequestId,
+        result: &airspace_proto::GateResult,
+    ) -> Result<(), EngineError> {
+        if result.serial_written || result.serial_proposals.is_empty() {
+            return Ok(());
+        }
+        let repo = &result.repo;
+        let serial = load_serial(repo)?;
+        for item in &result.serial_proposals {
+            if serial.contains(&item.step, &item.unit) {
+                continue;
+            }
+            let proposal = PendingProposal {
+                step: item.step.clone(),
+                unit: item.unit.clone(),
+                gate: id.to_string(),
+                observed_at: self.time.wall.to_string(),
+                failed_in_parallel: true,
+                passed_alone: true,
+            };
+            self.append(LedgerRecord::ProposalPending {
+                ts: self.time.wall,
+                repo: repo.into(),
+                proposal: proposal.clone(),
+            })?;
+            self.remember_proposal(repo, proposal);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn remember_proposal(&mut self, repo: &str, proposal: PendingProposal) {
+        let pending = self.proposals.entry(repo.into()).or_default();
+        pending.retain(|item| item.step != proposal.step || item.unit != proposal.unit);
+        pending.push(proposal);
+        if pending.len() > 50 {
+            pending.remove(0);
+        }
+    }
+
+    fn resolve_proposal(
+        &mut self,
+        repo: &str,
+        step: &str,
+        unit: &str,
+    ) -> Result<bool, EngineError> {
+        let exists = self.proposals.get(repo).is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item.step == step && item.unit == unit)
+        });
+        if exists {
+            self.append(LedgerRecord::ProposalResolved {
+                ts: self.time.wall,
+                repo: repo.into(),
+                step: step.into(),
+                unit: unit.into(),
+            })?;
+            self.forget_proposal(repo, step, unit);
+        }
+        Ok(exists)
+    }
+
+    pub(crate) fn forget_proposal(&mut self, repo: &str, step: &str, unit: &str) {
+        if let Some(items) = self.proposals.get_mut(repo) {
+            items.retain(|item| item.step != step || item.unit != unit);
+        }
+    }
+
+    pub(crate) fn apply_prove(&self, id: &RequestId) -> Result<(), EngineError> {
+        let gate = self.requests[id].gate.as_ref().unwrap();
+        let prove = gate.prove.as_ref().unwrap();
+        let mut serial = SerialFile::load(&gate.repo)?;
+        if prove.failed.is_empty() {
+            if serial.remove(&prove.step, &prove.unit) {
+                serial.save()?;
+            }
+        } else if let Some(entry) = serial
+            .entries()
+            .iter()
+            .find(|item| item.step == prove.step && item.unit == prove.unit)
+        {
+            let seeds = prove
+                .failed
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let suffix = format!(
+                " | prove {}: failed {}/{} (seeds {seeds})",
+                self.today(),
+                prove.failed.len(),
+                prove.plans.len()
+            );
+            let evidence = entry.evidence.clone().unwrap_or_default() + &suffix;
+            if serial.set_evidence(&prove.step, &prove.unit, &evidence) {
+                serial.save()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn today(&self) -> String {
+        self.time
+            .wall
+            .to_zoned_datetime(self.deps.zone.clone())
+            .date()
+            .to_string()
+    }
+}
+
+pub(crate) const fn profile_source(source: ProfileSource) -> airspace_proto::ProfileSource {
+    match source {
+        ProfileSource::Default => airspace_proto::ProfileSource::Default,
+        ProfileSource::Set => airspace_proto::ProfileSource::Set,
+    }
+}
+
+fn load_serial(repo: &str) -> Result<SerialFile, EngineError> {
+    let path = Path::new(repo);
+    if !path.is_absolute() {
+        return Err(bad("repository must be an absolute path"));
+    }
+    Ok(SerialFile::load(path)?)
+}
+
+fn applied(op: &str, detail: &str) -> Response {
+    Response::Applied {
+        op: op.into(),
+        detail: detail.into(),
+    }
+}
