@@ -2,13 +2,13 @@ use std::sync::Arc;
 
 use airspace_proto::{Message, Request as DaemonRequest, Response as DaemonResponse};
 
-use crate::assets;
 use crate::backend::{Backend, QueryError, query};
 use crate::http::{Request, Response};
 use crate::pages::{
     Ctx, Page, PageError, PageRequest, Reach, Snapshot, gate, history, now, profiles, shell, states,
 };
 use crate::server::WebConfig;
+use crate::{api, assets};
 
 type Render = fn(&PageRequest<'_>) -> Result<Page, PageError>;
 
@@ -61,6 +61,9 @@ pub(crate) fn route<'a>(
     reach: &Reach,
 ) -> Response<'a> {
     let not_found = || Response::html(404, states::not_found(&request.path));
+    if request.method == "POST" && request.path.starts_with("/api/") {
+        return api::handle(&request, backend);
+    }
     if request.method != "GET" {
         return not_found();
     }

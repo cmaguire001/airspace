@@ -1,5 +1,6 @@
 #![deny(unsafe_code)]
 
+mod api;
 mod assets;
 pub mod backend;
 pub mod html;

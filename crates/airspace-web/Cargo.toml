@@ -16,6 +16,9 @@ jiff.workspace = true
 rustix = { workspace = true, features = ["net"] }
 
 [dev-dependencies]
+airspace-decl = { path = "../airspace-decl" }
+airspace-engine = { path = "../airspace-engine" }
+airspace-host = { path = "../airspace-host" }
 tempfile.workspace = true
 
 [package.metadata.cargo-machete]

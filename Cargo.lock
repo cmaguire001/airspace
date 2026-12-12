@@ -159,6 +159,9 @@ dependencies = [
 name = "airspace-web"
 version = "0.1.0"
 dependencies = [
+ "airspace-decl",
+ "airspace-engine",
+ "airspace-host",
  "airspace-model",
  "airspace-proto",
  "airspace-server",
@@ -179,6 +182,7 @@ dependencies = [
  "airspace-host",
  "airspace-model",
  "airspace-server",
+ "airspace-web",
  "jiff",
 ]
 
