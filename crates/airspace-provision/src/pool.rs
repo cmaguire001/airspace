@@ -84,7 +84,10 @@ pub struct InstanceRecord {
 
 enum State {
     Setup(JobId),
-    Busy(JobId),
+    Busy {
+        job: JobId,
+        reusable: bool,
+    },
     Idle {
         since_ms: u64,
     },
@@ -138,7 +141,10 @@ impl Pools {
                 .instances
                 .get_mut(&name)
                 .expect("name came from the map");
-            instance.state = State::Busy(job.clone());
+            instance.state = State::Busy {
+                job: job.clone(),
+                reusable: true,
+            };
             return Ok(Acquire::Ready {
                 instance: name,
                 env: instance.env.clone(),
@@ -198,7 +204,10 @@ impl Pools {
         match output.into_env() {
             Ok(env) => {
                 entry.env.clone_from(&env);
-                entry.state = State::Busy(job);
+                entry.state = State::Busy {
+                    job,
+                    reusable: true,
+                };
                 Some(SetupResult::Ready { env })
             }
             Err(error) => Some(SetupResult::Failed {
@@ -208,19 +217,36 @@ impl Pools {
         }
     }
 
-    /// Ends a lease. A healthy instance becomes idle at `now_ms`; an unhealthy one is torn down.
-    /// Ignored when the instance is not leased.
+    /// Ends a lease. A healthy, reusable instance becomes idle at `now_ms`. An unhealthy
+    /// or re-adopted instance is torn down. Ignored when the instance is not leased.
     pub fn release(&mut self, instance: &str, healthy: bool, now_ms: u64) -> Option<Teardown> {
         let entry = self.instances.get_mut(instance)?;
-        if !matches!(entry.state, State::Busy(_)) {
+        let State::Busy { reusable, .. } = entry.state else {
             return None;
-        }
-        if healthy {
+        };
+        if healthy && reusable {
             entry.state = State::Idle { since_ms: now_ms };
             None
         } else {
             self.condemn(instance)
         }
+    }
+
+    /// Restores a running job's lease before orphan cleanup. The ledger does not retain the
+    /// setup environment, so the instance is torn down when the lease ends.
+    pub fn adopt_busy(&mut self, record: &InstanceRecord, job: JobId) {
+        self.instances
+            .entry(record.instance.clone())
+            .or_insert_with(|| Instance {
+                repo: record.repo.clone(),
+                resource: record.resource.clone(),
+                teardown: record.teardown.clone(),
+                env: Vec::new(),
+                state: State::Busy {
+                    job,
+                    reusable: false,
+                },
+            });
     }
 
     /// Tears down every idle instance unused for at least `idle_teardown`.
@@ -287,7 +313,7 @@ impl Pools {
         self.instances
             .iter()
             .filter(|(_, instance)| {
-                matches!(&instance.state, State::Setup(holder) | State::Busy(holder) if holder == job)
+                matches!(&instance.state, State::Setup(holder) | State::Busy { job: holder, .. } if holder == job)
             })
             .map(|(name, _)| name.clone())
             .collect()
