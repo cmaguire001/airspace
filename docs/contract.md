@@ -107,10 +107,10 @@ with no daemon it prints `airspace off` and exits 0.
 |---|---|---|
 | 0 | — | Success: the command exited 0, every gate step passed, no lint error, prove passed. |
 | 1 | `gate_failed`, `lint_failed`, `prove_failed`, `doctor_failed`, `too_late` | A test or build failure, lint errors, a failed prove, a failed doctor check, or a cancel or limit that arrived after the request finished. |
-| 64 | `usage`, `bad_request`, `unknown_id`, `unknown_profile` | Bad arguments, unknown gate or step, a request the daemon refuses as malformed (`bad_request`), an id the daemon does not know, or a profile machine.toml does not define. |
+| 64 | `usage`, `unknown_id`, `unknown_profile` | Bad arguments, unknown gate or step, an id the daemon does not know, or a profile machine.toml does not define. The daemon error code `bad_request` maps to `usage`. |
 | 65 | `decl_invalid` | `airspace.toml`, `airspace.serial.toml` or `machine.toml` failed validation. |
 | 69 | `daemon_unreachable` | No daemon and the fallback was refused. |
-| 70 | `internal` | An airspace bug or an unreadable state directory. Also any slug with no row in this table, including `forbidden` and `token_required` (see the note below). |
+| 70 | `internal` | An airspace bug, an unreadable state directory, or a daemon error code with no explicit CLI mapping, including `forbidden` and `token_required` (see the note below). |
 | 71 | `resource_interrupted` | The gate failed only through resource interruptions (a memory cap hit twice, a setup hook failure), never through a test failure. |
 | 75 | `queued` | `--fail-fast` and the request could not start; the id is on stdout. |
 | 76 | `preempted` | A `run` job was stopped for host pressure; it is not re-run. |

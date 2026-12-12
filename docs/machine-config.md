@@ -6,8 +6,10 @@ key and keeps the file's comments.
 
 The table below is what `airspaced --print-config` prints for the example host: 32 hardware threads
 and about 60 GiB of memory. Values that are `auto` in the file resolve to the numbers shown here.
-Sizes print as byte counts and durations print in seconds. The printed `token_file` path depends on
-the state directory, so it is shown as `$AIRSPACE_STATE_DIR/dashboard.token`.
+Sizes use the largest of `GiB`, `MiB`, or `KiB` that gives a value of at least one and represents
+the size exactly with at most three decimal places. If no unit fits, sizes print as raw byte counts.
+Durations print in seconds. The printed `token_file` path depends on the state directory, so it is
+shown as `$AIRSPACE_STATE_DIR/dashboard.token`.
 
 Generated with:
 

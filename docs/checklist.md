@@ -105,9 +105,9 @@ Module: `crates/airspace-store/src/ledger.rs`, `crates/airspace-store/src/histor
 Status: **met**.
 
 ### 7. Restart-safe; re-adopt running work; version skew
-Module: `crates/airspace-engine/src/reconcile.rs` (or the reconcile path in `engine.rs`),
+Module: `crates/airspace-engine/src/reconcile.rs`,
 `crates/airspace-host/src/procfs.rs`, `crates/airspace-provision/src/pool.rs`,
-`crates/airspace-server/src/server.rs`.
+`crates/airspace-server/src/conn.rs`.
 
 | Test | File |
 |---|---|
@@ -226,9 +226,8 @@ Unmet: items the code does not meet, or meets only in part, for a decision.
 3. **Waive: rule 11 met by absence.** The search found nothing, but no test asserts the absence.
    Proposed: waive.
 4. **Decision: exit codes for `forbidden` and `token_required`.** The code exits 70 (`internal`) for
-   both because neither has a row in the contract's exit table. `bad_request` is mapped to 64 in code
-   and is now in the contract's 64 row. Options: give the two their own codes, or keep 70 and say so
-   in the contract. No code is changed here.
+   both because neither has an explicit CLI mapping. `bad_request` maps to exit 64 and prints
+   `ERROR_CODE=usage`. Options: give the two their own codes, or keep 70 as documented in the contract.
 5. **Partial coverage, no code change proposed:** the doctor checks other than `socket` have no named
    test; the utilisation sampler's write cadence has no test; "agents never stopped" and "one
    lifecycle owner" hold by construction, with no test that asserts them.
