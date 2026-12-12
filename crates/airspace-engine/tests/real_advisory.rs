@@ -72,12 +72,16 @@ fn real_advisory_runs_two_steps_and_preserves_both_logs() {
         EnforcementState::Advisory
     );
     let mut request = sim.gate(Guard::Off);
-    let airspace_proto::Request::SubmitGate { env, .. } = &mut request else { unreachable!() };
+    let airspace_proto::Request::SubmitGate { env, .. } = &mut request else {
+        unreachable!()
+    };
     for (key, path) in [
         ("AIRSPACE_STATE_DIR", sim.state.clone()),
         ("AIRSPACE_SOCKET", sim.dir.path().join("aspc.sock")),
         ("AIRSPACE_CONFIG", sim.config.clone()),
-    ] { env.insert(key.into(), path.display().to_string()); }
+    ] {
+        env.insert(key.into(), path.display().to_string());
+    }
     let id = engine.submit_gate(request).unwrap();
     let events = engine.attach(id, None).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);

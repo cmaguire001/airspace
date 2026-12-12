@@ -262,7 +262,9 @@ fn restart_waits_for_running_setup_before_tearing_down_its_instance() {
     let sim = Sim::new("", None);
     sim.declaration("version = 1\n[resources.db]\nsetup = 'make {name}'\nteardown = 'drop {name}'\n[steps.unit]\nrun = 'unit'\nuses = ['db']\n[gates]\ndefault = ['unit']\n");
     let mut engine = sim.open();
-    let id = engine.submit_gate(sim.gate(airspace_proto::Guard::Off)).unwrap();
+    let id = engine
+        .submit_gate(sim.gate(airspace_proto::Guard::Off))
+        .unwrap();
     sim.tick(&mut engine, 1);
     let setup = &sim.spawner.spawns()[0];
     let name = setup.command.strip_prefix("make ").unwrap();

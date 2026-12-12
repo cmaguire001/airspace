@@ -12,7 +12,7 @@ use airspace_store::{AppendLog, Estimates, Ledger, LedgerRecord, StateDirLock, l
 use jiff::{SignedDuration, Timestamp};
 
 use crate::enforce::Enforcement;
-use crate::exec::{HookProcess, Job, StopReason};
+use crate::exec::{HookProcess, Job, Running, StopReason};
 use crate::requests::RequestState;
 use crate::sampler::Sampler;
 use crate::{EngineDeps, EngineError};
@@ -39,6 +39,7 @@ pub struct Engine {
     pub(crate) jobs: BTreeMap<JobId, Job>,
     pub(crate) pools: Pools,
     pub(crate) hooks: Vec<HookProcess>,
+    pub(crate) recovered_setups: BTreeMap<String, Running>,
     pub(crate) retired_leaves: BTreeSet<String>,
     pub(crate) orphans: BTreeMap<String, airspace_provision::InstanceRecord>,
     pub(crate) proposals: BTreeMap<String, Vec<PendingProposal>>,
@@ -134,6 +135,7 @@ impl Engine {
             requests: BTreeMap::new(),
             jobs: BTreeMap::new(),
             hooks: Vec::new(),
+            recovered_setups: BTreeMap::new(),
             retired_leaves: BTreeSet::new(),
             orphans: BTreeMap::new(),
             proposals: BTreeMap::new(),
@@ -160,9 +162,9 @@ impl Engine {
         (self.snapshot, self.pressure) = self.sampler.sample(&self.deps, self.time)?;
         self.expire_controls()?;
         self.poll_jobs()?;
+        self.poll_hooks()?;
         self.collect_retired_leaves()?;
         self.dispose_orphans()?;
-        self.poll_hooks()?;
         self.expire_requests()?;
         self.recheck_enforcement();
         let update = self
@@ -180,7 +182,10 @@ impl Engine {
     pub fn run_loop(&mut self, stop: &AtomicBool) -> Result<(), EngineError> {
         while !stop.load(Ordering::Acquire) {
             self.tick()?;
-            let interval = if self.jobs.is_empty() && self.hooks.is_empty() {
+            let interval = if self.jobs.is_empty()
+                && self.hooks.is_empty()
+                && self.recovered_setups.is_empty()
+            {
                 self.deps.config.memory.idle_sample_interval
             } else {
                 self.deps.config.memory.sample_interval
@@ -257,7 +262,12 @@ impl Engine {
     }
 
     fn admit(&mut self) -> Result<(), EngineError> {
-        let reconciling = self.time.ms < self.reconciling_until;
+        let reconciling = self.time.ms < self.reconciling_until
+            && (!self.recovered_setups.is_empty()
+                || self
+                    .jobs
+                    .values()
+                    .any(|job| job.running.as_ref().is_some_and(|running| running.adopted)));
         let mut deferred = BTreeMap::new();
         let mut positions = BTreeMap::new();
         let waits = loop {

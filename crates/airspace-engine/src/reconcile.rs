@@ -14,7 +14,7 @@ use jiff::Timestamp;
 
 use crate::control::STARTS;
 use crate::engine::{elapsed, millis};
-use crate::exec::{Finished, Job, LaunchRecord, Running};
+use crate::exec::{Finished, Job, LaunchRecord, Running, SetupRecord};
 use crate::requests::safe_component;
 use crate::{Engine, EngineError};
 
@@ -50,6 +50,7 @@ impl Engine {
         self.restore_instances(replay.instances)?;
         self.restore_pending(replay.ready)?;
         self.restore_running()?;
+        self.reconciling_until = self.time.ms.saturating_add(30_000);
         self.dispose_orphans()?;
         self.settle_requests()?;
         self.expire_requests()?;
@@ -217,7 +218,37 @@ impl Engine {
                 }
                 Err(error) => return Err(error),
             };
+            self.restore_setup(&name)?;
             self.orphans.insert(name, record);
+        }
+        Ok(())
+    }
+
+    fn restore_setup(&mut self, instance: &str) -> Result<(), EngineError> {
+        let record: SetupRecord = match fs::read(self.setup_path(instance)) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let process = Running {
+            pid: record.pid,
+            token: StartToken {
+                boot_id: record.token.boot_id,
+                starttime: record.token.starttime,
+            },
+            leaf: record.leaf.filter(|name| safe_component(name)),
+            exit: record.exit,
+            started: record.started,
+            resident: 0,
+            peak: 0,
+            stop: None,
+            adopted: true,
+            oom_kills: 0,
+        };
+        if self.deps.spawner.read_exit(&process.exit)?.is_none() && self.same_process(&process)? {
+            self.recovered_setups.insert(instance.to_owned(), process);
+        } else if let Some(leaf) = process.leaf {
+            self.retire_leaf(leaf);
         }
         Ok(())
     }
@@ -270,7 +301,6 @@ impl Engine {
             if exit.is_none() && self.same_process(process)? {
                 let estimate = self.job_estimate(&self.jobs[&id]);
                 self.memory.charge(&id, &estimate, self.time.ms);
-                self.reconciling_until = self.time.ms.saturating_add(30_000);
             } else {
                 let exit = match exit {
                     Some(exit) => Some(exit),
@@ -577,10 +607,11 @@ impl Engine {
     pub(crate) fn dispose_orphans(&mut self) -> Result<(), EngineError> {
         let mut pending = Vec::new();
         self.orphans.retain(|name, record| {
-            if self
-                .jobs
-                .values()
-                .any(|job| job.running.is_some() && job.has_instance(name))
+            if self.recovered_setups.contains_key(name)
+                || self
+                    .jobs
+                    .values()
+                    .any(|job| job.running.is_some() && job.has_instance(name))
             {
                 return true;
             }

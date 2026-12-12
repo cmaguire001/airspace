@@ -157,6 +157,15 @@ pub(crate) struct LaunchRecord {
     pub(crate) instances: Vec<String>,
 }
 
+#[derive(Serialize, Deserialize)]
+pub(crate) struct SetupRecord {
+    pub(crate) pid: u32,
+    pub(crate) token: JobStartToken,
+    pub(crate) leaf: Option<String>,
+    pub(crate) exit: PathBuf,
+    pub(crate) started: Timestamp,
+}
+
 impl Engine {
     pub(crate) fn job_estimate(&self, job: &Job) -> Estimate {
         let (class, _) = estimate_key(&job.spec, job.shard.as_ref());
@@ -220,13 +229,16 @@ impl Engine {
             let airspace_sched::ResourceKind::Pool(limit) = resource.kind else {
                 continue;
             };
-            let tearing = self.hooks.iter().filter(|process| matches!(&process.action, HookAction::Teardown(t) if t.repo == repo && t.resource == resource.name)).count();
-            let orphans = self
+            // The pool can reuse an orphan's name until the orphan is registered for teardown.
+            if self
                 .orphans
                 .values()
-                .filter(|instance| instance.repo == repo && instance.resource == resource.name)
-                .count();
-            if tearing + orphans == 0 {
+                .any(|instance| instance.repo == repo && instance.resource == resource.name)
+            {
+                return Some(resource.name.clone());
+            }
+            let tearing = self.hooks.iter().filter(|process| matches!(&process.action, HookAction::Teardown(t) if t.repo == repo && t.resource == resource.name)).count();
+            if tearing == 0 {
                 continue;
             }
             let key = airspace_sched::ResourceKey {
@@ -234,7 +246,7 @@ impl Engine {
                 name: resource.name.clone(),
             };
             let held = self.scheduler.resources().holders(&key).len();
-            if tearing + orphans + held >= limit as usize {
+            if tearing + held >= limit as usize {
                 return Some(resource.name.clone());
             }
         }
@@ -273,7 +285,7 @@ impl Engine {
                     job.instances.push(instance.clone());
                     let path = job.spec.repo.clone().unwrap();
                     self.record_instance(&instance)?;
-                    if let Err(error) = self.spawn_hook(
+                    match self.spawn_hook(
                         HookAction::Setup {
                             job: id.clone(),
                             instance: instance.clone(),
@@ -281,13 +293,19 @@ impl Engine {
                         &path,
                         setup,
                     ) {
-                        let output = HookOutput {
-                            exit_code: Some(125),
-                            stdout: String::new(),
-                        };
-                        self.finish_setup(id, &instance, output, Some(error.to_string()))?;
-                    } else {
-                        self.shard_event(id, ShardState::Provisioning, None, None, None);
+                        Ok(hook) => {
+                            let saved = self.record_setup(&instance, &hook.running);
+                            self.hooks.push(hook);
+                            saved?;
+                            self.shard_event(id, ShardState::Provisioning, None, None, None);
+                        }
+                        Err(error) => {
+                            let output = HookOutput {
+                                exit_code: Some(125),
+                                stdout: String::new(),
+                            };
+                            self.finish_setup(id, &instance, output, Some(error.to_string()))?;
+                        }
                     }
                     return Ok(());
                 }
@@ -324,6 +342,25 @@ impl Engine {
             .state_dir
             .join("instances")
             .join(format!("{name}.json"))
+    }
+
+    pub(crate) fn setup_path(&self, instance: &str) -> PathBuf {
+        self.instance_path(instance).with_extension("setup.json")
+    }
+
+    fn record_setup(&self, instance: &str, process: &Running) -> Result<(), EngineError> {
+        let record = SetupRecord {
+            pid: process.pid,
+            token: JobStartToken {
+                boot_id: process.token.boot_id.clone(),
+                starttime: process.token.starttime,
+            },
+            leaf: process.leaf.clone(),
+            exit: process.exit.clone(),
+            started: process.started,
+        };
+        atomic_write(&self.setup_path(instance), &serde_json::to_vec(&record)?)?;
+        Ok(())
     }
 
     fn launch_job(&mut self, id: &JobId) -> Result<(), EngineError> {
@@ -776,13 +813,6 @@ impl Engine {
                 self.finish_process(&id, exit.as_ref(), None)?;
             }
         }
-        if !self
-            .jobs
-            .values()
-            .any(|job| job.running.as_ref().is_some_and(|running| running.adopted))
-        {
-            self.reconciling_until = 0;
-        }
         Ok(())
     }
 
@@ -1220,7 +1250,7 @@ impl Engine {
         action: HookAction,
         cwd: &Path,
         command: String,
-    ) -> Result<(), EngineError> {
+    ) -> Result<HookProcess, EngineError> {
         let id = self.deps.ids.job_id(JobKind::Shard);
         if !safe_component(id.as_str()) {
             return Err(io::Error::other("invalid hook id").into());
@@ -1254,25 +1284,22 @@ impl Engine {
             cgroup_procs: leaf.as_ref().map(|leaf| leaf.procs.clone()),
         };
         match self.deps.spawner.spawn(request) {
-            Ok(spawn) => {
-                self.hooks.push(HookProcess {
-                    running: Running {
-                        pid: spawn.pid,
-                        token: spawn.start_token,
-                        leaf: leaf.map(|leaf| leaf.name),
-                        exit,
-                        started: self.time.wall,
-                        resident: 0,
-                        peak: 0,
-                        stop: None,
-                        adopted: false,
-                        oom_kills: 0,
-                    },
-                    action,
-                    log,
-                });
-                Ok(())
-            }
+            Ok(spawn) => Ok(HookProcess {
+                running: Running {
+                    pid: spawn.pid,
+                    token: spawn.start_token,
+                    leaf: leaf.map(|leaf| leaf.name),
+                    exit,
+                    started: self.time.wall,
+                    resident: 0,
+                    peak: 0,
+                    stop: None,
+                    adopted: false,
+                    oom_kills: 0,
+                },
+                action,
+                log,
+            }),
             Err(error) => {
                 if let Some(leaf) = leaf {
                     self.deps.cgroups.as_ref().unwrap().remove(&leaf.name)?;
@@ -1283,21 +1310,29 @@ impl Engine {
     }
 
     pub(crate) fn poll_hooks(&mut self) -> Result<(), EngineError> {
+        let instances: Vec<_> = self.recovered_setups.keys().cloned().collect();
+        for instance in instances {
+            let mut process = self.recovered_setups.remove(&instance).unwrap();
+            let state = self.poll_hook(&mut process, self.deps.config.resources.setup_timeout);
+            if matches!(state, Ok(ProcessState::Finished(_))) {
+                if let Some(leaf) = process.leaf {
+                    self.retire_leaf(leaf);
+                }
+            } else {
+                self.recovered_setups.insert(instance, process);
+            }
+            state?;
+        }
         for mut hook in std::mem::take(&mut self.hooks) {
             let process = &mut hook.running;
-            let exit = self.deps.spawner.read_exit(&process.exit)?;
-            if exit.is_none() && self.same_process(process)? {
-                let timeout = match hook.action {
-                    HookAction::Setup { .. } => self.deps.config.resources.setup_timeout,
-                    HookAction::Teardown(_) => self.deps.config.resources.teardown_timeout,
-                };
-                if elapsed(process.started, self.time.wall) >= millis(timeout) {
-                    self.signal_stop(process, StopReason::Timeout)?;
-                }
-                self.escalate(process)?;
+            let timeout = match hook.action {
+                HookAction::Setup { .. } => self.deps.config.resources.setup_timeout,
+                HookAction::Teardown(_) => self.deps.config.resources.teardown_timeout,
+            };
+            let ProcessState::Finished(exit) = self.poll_hook(process, timeout)? else {
                 self.hooks.push(hook);
                 continue;
-            }
+            };
             if let Some(leaf) = &process.leaf {
                 self.retire_leaf(leaf.clone());
             }
@@ -1320,6 +1355,22 @@ impl Engine {
             self.start_teardown(teardown)?;
         }
         Ok(())
+    }
+
+    fn poll_hook(
+        &self,
+        process: &mut Running,
+        timeout: std::time::Duration,
+    ) -> Result<ProcessState, EngineError> {
+        let exit = self.deps.spawner.read_exit(&process.exit)?;
+        if exit.is_some() || !self.same_process(process)? {
+            return Ok(ProcessState::Finished(exit));
+        }
+        if elapsed(process.started, self.time.wall) >= millis(timeout) {
+            self.signal_stop(process, StopReason::Timeout)?;
+        }
+        self.escalate(process)?;
+        Ok(ProcessState::Running)
     }
 
     fn finish_setup(
@@ -1361,7 +1412,9 @@ impl Engine {
     pub(crate) fn start_teardown(&mut self, teardown: Teardown) -> Result<(), EngineError> {
         let cwd = PathBuf::from(&teardown.repo);
         let command = teardown.command.clone();
-        self.spawn_hook(HookAction::Teardown(teardown), &cwd, command)
+        let hook = self.spawn_hook(HookAction::Teardown(teardown), &cwd, command)?;
+        self.hooks.push(hook);
+        Ok(())
     }
 
     pub(crate) fn destroy_instance(
@@ -1370,6 +1423,11 @@ impl Engine {
         repo: String,
         resource: String,
     ) -> Result<(), EngineError> {
+        match fs::remove_file(self.setup_path(name)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
         self.append(LedgerRecord::InstanceDestroyed {
             ts: self.time.wall,
             repo: repo.into(),

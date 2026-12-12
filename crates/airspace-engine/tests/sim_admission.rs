@@ -273,9 +273,9 @@ fn reattach_replays_the_log_then_relays_live_output_and_new_stdin() {
     use std::sync::{Arc, Mutex};
 
     use airspace_engine::Stdio;
-    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
     use airspace_host::fake::FakeSpawner;
     use airspace_host::{ExitRecord, HostError, JobStdio, Signal, SpawnRequest, Spawned, Spawner};
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 
     struct Capture {
         inner: Arc<FakeSpawner>,

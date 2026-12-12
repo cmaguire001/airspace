@@ -312,15 +312,31 @@ fn refused_setup_interrupts_only_its_shard_and_waits_for_teardown() {
     sim.tick(&mut engine, 1);
     let setup = &sim.spawner.spawns()[0];
     let name = setup.command.strip_prefix("make ").unwrap();
-    let basename = setup.exit_file.file_name().unwrap().to_str().unwrap().trim_end_matches(".exit.json");
-    fs::write(setup.exit_file.with_file_name(format!("{basename}.log")), "AIRSPACE_RESERVED=bad\n").unwrap();
+    let basename = setup
+        .exit_file
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .trim_end_matches(".exit.json");
+    fs::write(
+        setup.exit_file.with_file_name(format!("{basename}.log")),
+        "AIRSPACE_RESERVED=bad\n",
+    )
+    .unwrap();
     sim.finish(setup.pid, 0);
     sim.tick(&mut engine, 1);
     assert_eq!(outcome(&first_events), (Outcome::ResourceInterrupted, 71));
     let spawns = sim.spawner.spawns();
     assert_eq!(spawns.len(), 2);
     assert_eq!(spawns[1].command, format!("drop {name}"));
-    assert_eq!((engine.queue()[0].id.as_str(), engine.queue()[0].reason.as_str()), (next.as_str(), "resource:db"));
+    assert_eq!(
+        (
+            engine.queue()[0].id.as_str(),
+            engine.queue()[0].reason.as_str()
+        ),
+        (next.as_str(), "resource:db")
+    );
     sim.finish(spawns[1].pid, 0);
     sim.tick(&mut engine, 1);
     let setup = &sim.spawner.spawns()[2];
