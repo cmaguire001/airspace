@@ -39,6 +39,9 @@ dependencies = [
  "airspace-sched",
  "airspace-store",
  "jiff",
+ "rustix",
+ "serde",
+ "serde_json",
  "tempfile",
 ]
 
