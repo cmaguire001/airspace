@@ -1,0 +1,360 @@
+{
+  "server_version": "0.1.0",
+  "proto": 1,
+  "mode": "desk",
+  "enforcement": {
+    "state": "cgroup",
+    "reason": "delegated cgroup"
+  },
+  "memory_model": "shadow",
+  "pressure": "open",
+  "host": {
+    "name": "devbox",
+    "threads": 32,
+    "busy_threads": 21.0,
+    "mem_total": 64424509440,
+    "mem_available": 27809913242,
+    "mem_used": 36614596198,
+    "psi_mem_some_avg10": null,
+    "psi_mem_full_avg10": null
+  },
+  "running": [
+    {
+      "id": "g-91c0",
+      "job": "g-91c0/go/5",
+      "kind": "shard",
+      "repo": "/home/biruk/dev/cc-plugins",
+      "gate": "unit",
+      "step": "go",
+      "shard": 5,
+      "of": 9,
+      "threads": 4,
+      "started_at": "2026-12-11T14:49:29-06:00",
+      "mem_current": 1503238554,
+      "label": null,
+      "argv": []
+    },
+    {
+      "id": "g-7f3a",
+      "job": "g-7f3a/e2e/2",
+      "kind": "shard",
+      "repo": "/home/biruk/dev/reviewdesk",
+      "gate": "final",
+      "step": "e2e",
+      "shard": 2,
+      "of": 4,
+      "threads": 4,
+      "started_at": "2026-12-11T14:49:46-06:00",
+      "mem_current": 5690831667,
+      "label": null,
+      "argv": []
+    },
+    {
+      "id": "g-7f3a",
+      "job": "g-7f3a/system/1",
+      "kind": "shard",
+      "repo": "/home/biruk/dev/reviewdesk",
+      "gate": "final",
+      "step": "system",
+      "shard": 1,
+      "of": 2,
+      "threads": 2,
+      "started_at": "2026-12-11T14:49:46-06:00",
+      "mem_current": 5690831667,
+      "label": null,
+      "argv": []
+    },
+    {
+      "id": "r-0c22",
+      "job": "r-0c22",
+      "kind": "run",
+      "repo": "/home/biruk/dev/rucode",
+      "gate": null,
+      "step": null,
+      "shard": null,
+      "of": null,
+      "threads": 2,
+      "started_at": "2026-12-11T14:51:09-06:00",
+      "mem_current": 2791728742,
+      "label": null,
+      "argv": [
+        "vp",
+        "run",
+        "check:changed"
+      ]
+    }
+  ],
+  "queued": [
+    {
+      "position": 1,
+      "id": "g-91c0",
+      "job": "g-91c0/go/7",
+      "kind": "shard",
+      "repo": "/home/biruk/dev/cc-plugins",
+      "gate": "unit",
+      "step": "go",
+      "shard": 7,
+      "since": "2026-12-11T14:51:30-06:00",
+      "reason": "threads",
+      "detail": "Needs 2 threads, 1 free",
+      "need": {
+        "kind": "threads",
+        "name": "threads",
+        "need": 2,
+        "free": 1,
+        "total": 32,
+        "holder": null,
+        "eta_ms": 30000
+      }
+    },
+    {
+      "position": 2,
+      "id": "g-91c0",
+      "job": "g-91c0/go/8",
+      "kind": "shard",
+      "repo": "/home/biruk/dev/cc-plugins",
+      "gate": "unit",
+      "step": "go",
+      "shard": 8,
+      "since": "2026-12-11T14:51:30-06:00",
+      "reason": "threads",
+      "detail": "Needs 2 threads, 1 free",
+      "need": {
+        "kind": "threads",
+        "name": "threads",
+        "need": 2,
+        "free": 1,
+        "total": 32,
+        "holder": null,
+        "eta_ms": 30000
+      }
+    },
+    {
+      "position": 3,
+      "id": "g-91c0",
+      "job": "g-91c0/go/9",
+      "kind": "shard",
+      "repo": "/home/biruk/dev/cc-plugins",
+      "gate": "unit",
+      "step": "go",
+      "shard": 9,
+      "since": "2026-12-11T14:51:30-06:00",
+      "reason": "threads",
+      "detail": "Needs 2 threads, 1 free",
+      "need": {
+        "kind": "threads",
+        "name": "threads",
+        "need": 2,
+        "free": 1,
+        "total": 32,
+        "holder": null,
+        "eta_ms": 30000
+      }
+    },
+    {
+      "position": 4,
+      "id": "g-a210",
+      "job": "g-a210/e2e/1",
+      "kind": "shard",
+      "repo": "/home/biruk/dev/reviewdesk",
+      "gate": "check",
+      "step": "e2e",
+      "shard": 1,
+      "since": "2026-12-11T14:50:20-06:00",
+      "reason": "resource",
+      "detail": "All 4 MySQL instances held",
+      "need": {
+        "kind": "resource",
+        "name": "mysql",
+        "need": 1,
+        "free": 0,
+        "total": 4,
+        "holder": "g-7f3a",
+        "eta_ms": 120000
+      }
+    }
+  ],
+  "conflicts": [],
+  "sampled_at": "2026-12-11T14:52:00-06:00",
+  "free_threads": 1,
+  "kept_threads": 2,
+  "margin_bytes": 4509715661,
+  "profile": {
+    "name": "desk",
+    "source": "default",
+    "until": null
+  },
+  "holds": {
+    "starts": null,
+    "threads": [
+      {
+        "purpose": "build",
+        "threads": 8,
+        "until": "2026-12-11T15:40:00-06:00"
+      }
+    ]
+  },
+  "gates": [
+    {
+      "id": "g-91c0",
+      "repo": "/home/biruk/dev/cc-plugins",
+      "gate": "unit",
+      "label": null,
+      "client": null,
+      "state": "running",
+      "submitted_at": "2026-12-11T14:49:29-06:00",
+      "started_at": "2026-12-11T14:49:29-06:00",
+      "threads": 4,
+      "limit": 4,
+      "mem_current": 1503238554,
+      "steps": [
+        {
+          "step": "go",
+          "state": "running",
+          "threads_max": 4,
+          "shards": [
+            {
+              "shard": 1,
+              "state": "passed",
+              "progress": null
+            },
+            {
+              "shard": 2,
+              "state": "passed",
+              "progress": null
+            },
+            {
+              "shard": 3,
+              "state": "passed",
+              "progress": null
+            },
+            {
+              "shard": 4,
+              "state": "passed",
+              "progress": null
+            },
+            {
+              "shard": 5,
+              "state": "running",
+              "progress": 0.58
+            },
+            {
+              "shard": 6,
+              "state": "failed",
+              "progress": null
+            },
+            {
+              "shard": 7,
+              "state": "queued",
+              "progress": null
+            },
+            {
+              "shard": 8,
+              "state": "queued",
+              "progress": null
+            },
+            {
+              "shard": 9,
+              "state": "queued",
+              "progress": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "g-7f3a",
+      "repo": "/home/biruk/dev/reviewdesk",
+      "gate": "final",
+      "label": null,
+      "client": null,
+      "state": "running",
+      "submitted_at": "2026-12-11T14:49:46-06:00",
+      "started_at": "2026-12-11T14:49:46-06:00",
+      "threads": 4,
+      "limit": null,
+      "mem_current": 5690831667,
+      "steps": [
+        {
+          "step": "e2e",
+          "state": "running",
+          "threads_max": 4,
+          "shards": [
+            {
+              "shard": 1,
+              "state": "passed",
+              "progress": null
+            },
+            {
+              "shard": 2,
+              "state": "running",
+              "progress": 0.7
+            },
+            {
+              "shard": 3,
+              "state": "queued",
+              "progress": null
+            },
+            {
+              "shard": 4,
+              "state": "queued",
+              "progress": null
+            }
+          ]
+        },
+        {
+          "step": "system",
+          "state": "running",
+          "threads_max": 2,
+          "shards": [
+            {
+              "shard": 1,
+              "state": "running",
+              "progress": 0.35
+            },
+            {
+              "shard": 2,
+              "state": "queued",
+              "progress": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "g-a210",
+      "repo": "/home/biruk/dev/reviewdesk",
+      "gate": "check",
+      "label": null,
+      "client": null,
+      "state": "queued",
+      "submitted_at": "2026-12-11T14:50:20-06:00",
+      "started_at": null,
+      "threads": 0,
+      "limit": null,
+      "mem_current": 0,
+      "steps": []
+    }
+  ],
+  "serial": [
+    {
+      "repo": "/home/biruk/dev/cc-plugins",
+      "entries": 0,
+      "proposals": [
+        {
+          "step": "go",
+          "unit": "./internal/gatesvc",
+          "gate": "g-8b12",
+          "observed_at": "2026-12-11T09:12:00-06:00",
+          "failed_in_parallel": true,
+          "passed_alone": true
+        }
+      ]
+    },
+    {
+      "repo": "/home/biruk/dev/reviewdesk",
+      "entries": 2,
+      "proposals": []
+    }
+  ]
+}
