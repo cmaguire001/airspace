@@ -644,6 +644,11 @@ mod workspace {
         ),
         ("airspace-term", "airspace-proto", "insta"),
         (
+            "airspace-web",
+            "airspace-model airspace-proto airspace-server httparse jiff serde serde_json",
+            "tempfile",
+        ),
+        (
             "airspaced",
             "airspace-decl airspace-engine airspace-host airspace-model airspace-server jiff",
             "",
@@ -687,6 +692,7 @@ tempfile = "=3.27.0"
 insta = "=1.49.0"
 proptest = "=1.12.0"
 trycmd = "=1.2.1"
+httparse = "1.10"
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
