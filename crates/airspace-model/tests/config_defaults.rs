@@ -644,8 +644,14 @@ mod workspace {
         ),
         ("airspace-term", "airspace-proto", "insta"),
         (
+            "airspace-web",
+            "airspace-model airspace-proto airspace-server airspace-store httparse jiff rustix serde serde_json",
+            "airspace-decl airspace-engine airspace-host tempfile",
+        ),
+        (
             "airspaced",
-            "airspace-decl airspace-engine airspace-host airspace-model airspace-server jiff",
+            "airspace-decl airspace-engine airspace-host airspace-model airspace-server \
+             airspace-web jiff",
             "",
         ),
         (
@@ -689,6 +695,7 @@ tempfile = "=3.27.0"
 insta = "=1.49.0"
 proptest = "=1.12.0"
 trycmd = "=1.2.1"
+httparse = "1.10"
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
@@ -826,6 +833,7 @@ features = ["event", "fs", "net", "pipe", "process", "rand", "thread"]"#
                         "workspace = true\nfeatures = ['event', 'net', 'process']"
                     }
                     ("airspace-store", "rustix") => "workspace = true\nfeatures = ['fs', 'rand']",
+                    ("airspace-web", "rustix") => "workspace = true\nfeatures = ['net']",
                     ("aspc", "rustix") => {
                         "workspace = true\nfeatures = ['event', 'net', 'termios']"
                     }

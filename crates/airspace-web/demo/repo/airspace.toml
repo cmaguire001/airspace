@@ -1,0 +1,30 @@
+version = 1
+
+[defaults]
+threads = 1
+timeout = "4m30s"
+guard = "report"
+
+[resources.database]
+capacity = 1
+
+[steps.race]
+run = "bash units/race.sh {units}"
+units = ["units/*.sh"]
+shards = 2
+
+[steps.compile]
+run = "bash units/slow.sh 30 240 {units}"
+units = ["units/*.sh"]
+shards = 2
+
+[steps.integration]
+run = "bash units/slow.sh 90 150 {units}"
+units = ["units/*.sh"]
+shards = 2
+uses = ["database"]
+
+[gates]
+race = ["race"]
+compile = ["compile"]
+integration = ["integration"]

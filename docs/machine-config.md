@@ -74,6 +74,8 @@ enabled = true
 listen = "127.0.0.1:7461"
 lan = ""
 token_file = "$AIRSPACE_STATE_DIR/dashboard.token"
+session_absolute_timeout = "12h"
+session_idle_timeout = "1h"
 
 [ports]
 range = "20000-29999"
@@ -169,8 +171,12 @@ Each line gives the meaning of one key. Defaults are in the table above, not rep
 ### `[dashboard]`
 - `enabled`: whether the dashboard HTTP front end starts.
 - `listen`: the localhost address the dashboard listens on.
-- `lan`: a second address for LAN access; empty means off.
-- `token_file`: where the dashboard write token is stored; defaults to the state directory.
+- `lan`: a second address for LAN access. Empty means off. The LAN listener uses plain HTTP, so login tokens and session cookies travel in cleartext.
+- `token_file`: where the dashboard write token is stored. Defaults to the state directory. Rotating the token revokes browser sessions.
+- `session_absolute_timeout`: maximum browser session lifetime after sign-in. Defaults to `12h`.
+- `session_idle_timeout`: maximum time between authenticated browser requests. Defaults to `1h`. An open event stream or download does not extend the idle timeout.
+
+The dashboard keeps up to 64 sessions in memory and evicts the oldest on sign-in when full. A same-origin `POST /logout` revokes the session in its cookie.
 
 ### `[ports]`
 - `range`: TCP port range that port blocks are leased from.

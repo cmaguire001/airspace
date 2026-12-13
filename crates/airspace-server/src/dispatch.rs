@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::thread::{self, Thread};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::{self, JoinHandle, Thread};
+use std::time::{Duration, Instant};
 
-use airspace_engine::{CallerKind, Engine, EngineError, GateLint, Stdio};
+use airspace_engine::{CallerKind, Engine, EngineError, GateLint, HistorySource, Stdio};
 use airspace_model::RequestId;
 use airspace_proto::{Message, Request, Response, is_write, remote_allowed};
 use airspace_store::{read_or_mint_token, token_matches};
@@ -27,6 +28,8 @@ pub struct EngineHandle {
     stop: Arc<AtomicBool>,
     engine: Thread,
     token_file: Arc<Path>,
+    history: Arc<HistorySource>,
+    history_workers: Arc<Mutex<HistoryWorkers>>,
 }
 
 // Identifies one streaming attachment, so a stale disconnect cannot detach a newer client.
@@ -62,6 +65,7 @@ pub(crate) fn spawn_engine(
     token_file: PathBuf,
     exits: Sender<ServeError>,
 ) -> Result<EngineHandle, ServeError> {
+    let history = Arc::new(engine.history_source());
     let (commands, inbox) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = stop.clone();
@@ -76,6 +80,8 @@ pub(crate) fn spawn_engine(
         stop,
         engine: thread.thread().clone(),
         token_file: token_file.into(),
+        history,
+        history_workers: Arc::default(),
     })
 }
 
@@ -205,6 +211,30 @@ fn serve(
     Ok((events, Some(id)))
 }
 
+const HISTORY_WORKERS: usize = 2;
+const HISTORY_ABANDONED_LIMIT: usize = 4;
+const HISTORY_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct HistoryWorkers {
+    active: usize,
+    abandoned: Vec<JoinHandle<()>>,
+}
+
+impl HistoryWorkers {
+    fn acquire(&mut self) -> bool {
+        self.abandoned.retain(|thread| !thread.is_finished());
+        // Each admitted reader reserves room to be abandoned if its filesystem call stalls.
+        if self.active >= HISTORY_WORKERS
+            || self.active + self.abandoned.len() >= HISTORY_ABANDONED_LIMIT
+        {
+            return false;
+        }
+        self.active += 1;
+        true
+    }
+}
+
 impl EngineHandle {
     /// Applies the token rule to remote callers, then routes `request` to the engine; the
     /// receiver yields what a socket client would read, ending after the terminal or single reply.
@@ -213,7 +243,16 @@ impl EngineHandle {
         caller: Caller,
         request: Message,
     ) -> Result<Receiver<Message>, ServeError> {
-        let dispatched = self.dispatch_with(caller, request, None)?;
+        self.dispatch_before(caller, request, Instant::now() + Duration::from_secs(5))
+    }
+
+    pub fn dispatch_before(
+        &self,
+        caller: Caller,
+        request: Message,
+        deadline: Instant,
+    ) -> Result<Receiver<Message>, ServeError> {
+        let dispatched = self.dispatch_request(caller, request, None, Some(deadline))?;
         if let Some(attachment) = dispatched.attachment {
             self.done(attachment);
         }
@@ -225,6 +264,16 @@ impl EngineHandle {
         caller: Caller,
         request: Message,
         stdio: Option<Stdio>,
+    ) -> Result<Dispatched, ServeError> {
+        self.dispatch_request(caller, request, stdio, None)
+    }
+
+    fn dispatch_request(
+        &self,
+        caller: Caller,
+        request: Message,
+        stdio: Option<Stdio>,
+        deadline: Option<Instant>,
     ) -> Result<Dispatched, ServeError> {
         let refused = |code: &str, message: &str| {
             Ok(Dispatched {
@@ -262,6 +311,13 @@ impl EngineHandle {
                     "bad_request",
                     "only submit_run and attach carry descriptors",
                 );
+            }
+            Request::History { days } => {
+                let deadline = deadline.unwrap_or_else(|| Instant::now() + HISTORY_TIMEOUT);
+                return Ok(Dispatched {
+                    events: single(self.history_reply(*days, deadline)),
+                    attachment: None,
+                });
             }
             Request::DashboardToken { rotate } => {
                 let reply = match read_or_mint_token(&self.token_file, *rotate) {
@@ -301,6 +357,57 @@ impl EngineHandle {
         dispatched.recv().map_err(|_| ServeError::EngineStopped)
     }
 
+    fn history_reply(&self, days: u32, deadline: Instant) -> Message {
+        let timed_out = || error_message("history_timeout", "history scan timed out");
+        if Instant::now() >= deadline {
+            return timed_out();
+        }
+        if !self
+            .history_workers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .acquire()
+        {
+            return error_message("engine_busy", "history busy: reader capacity exhausted");
+        }
+
+        let source = Arc::clone(&self.history);
+        let (send, receive) = mpsc::channel();
+        let spawned = thread::Builder::new()
+            .name("airspace-history".into())
+            .spawn(move || {
+                let reply = match source.read(days, Some(deadline)) {
+                    Ok(history) => Message::Response(Response::History(Box::new(history))),
+                    Err(error) => error_message(error.code(), error.to_string()),
+                };
+                let _ = send.send(reply);
+            });
+        let (reply, abandoned) = match spawned {
+            Ok(thread) => {
+                match receive.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(reply) if Instant::now() < deadline => (reply, None),
+                    Ok(_) => (timed_out(), None),
+                    Err(RecvTimeoutError::Timeout) => (timed_out(), Some(thread)),
+                    Err(RecvTimeoutError::Disconnected) => {
+                        (error_message("internal", "history reader stopped"), None)
+                    }
+                }
+            }
+            Err(error) => (
+                error_message("internal", format!("cannot start history reader: {error}")),
+                None,
+            ),
+        };
+
+        let mut workers = self
+            .history_workers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        workers.active -= 1;
+        workers.abandoned.extend(abandoned);
+        reply
+    }
+
     fn has_submission(&self, token: Option<&str>) -> Result<bool, ServeError> {
         let Some(token) = token else {
             return Ok(false);
@@ -311,6 +418,10 @@ impl EngineHandle {
             reply,
         })?;
         known.recv().map_err(|_| ServeError::EngineStopped)
+    }
+
+    pub fn dashboard_token_matches(&self, token: &str) -> bool {
+        token_matches(&self.token_file, token)
     }
 
     fn refuse_remote(
@@ -329,7 +440,7 @@ impl EngineHandle {
                 "token_required",
                 "remote writes require the dashboard token",
             )),
-            Some(token) if token_matches(&self.token_file, token) => None,
+            Some(token) if self.dashboard_token_matches(token) => None,
             Some(_) => Some(("forbidden", "dashboard token does not match")),
         }
     }

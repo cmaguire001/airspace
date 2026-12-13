@@ -12,6 +12,7 @@ use airspace_engine::{Engine, EngineDeps, EngineError};
 use airspace_host::{CgroupFs, Cgroups, HostProbe as _, LinuxHost, SystemClock};
 use airspace_model::{MachineConfig, WallIds};
 use airspace_server::{ServerConfig, socket_path, start};
+use airspace_web::{WebConfig, WebError};
 use jiff::tz::TimeZone;
 
 const USAGE: &str =
@@ -142,6 +143,15 @@ fn run(flags: Flags) -> Result<(), Failure> {
         .socket
         .unwrap_or_else(|| socket_path(|name| std::env::var_os(name)));
     let server = ServerConfig::new(socket, &config, &state_dir);
+    let dashboard = config.dashboard.clone();
+    let web = WebConfig {
+        listen: dashboard.listen,
+        lan: dashboard.lan,
+        session_absolute_timeout: dashboard.session_absolute_timeout,
+        session_idle_timeout: dashboard.session_idle_timeout,
+        config_path: config_path.clone(),
+        zone: TimeZone::system(),
+    };
     let engine = Engine::open(EngineDeps {
         state_dir,
         config_path,
@@ -161,6 +171,24 @@ fn run(flags: Flags) -> Result<(), Failure> {
         error => internal(&error),
     })?;
     let running = start(server, engine).map_err(|error| internal(&error))?;
+    if dashboard.enabled {
+        match airspace_web::serve(web, running.handle.clone()) {
+            Ok(web) => {
+                if dashboard.lan.is_some() {
+                    eprintln!(
+                        "airspaced: warning: dashboard LAN listener uses plain HTTP; session cookies travel in cleartext"
+                    );
+                }
+                for addr in web.bound {
+                    eprintln!("airspaced: dashboard http://{addr}");
+                }
+            }
+            Err(WebError::Bind { addr, source }) => {
+                eprintln!("airspaced: dashboard off — {addr}: {source}");
+            }
+            Err(error) => eprintln!("airspaced: dashboard off — {error}"),
+        }
+    }
     Err(internal(&running.wait()))
 }
 
