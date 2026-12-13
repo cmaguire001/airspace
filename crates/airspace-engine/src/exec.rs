@@ -1300,7 +1300,7 @@ impl Engine {
                 let stdio = JobStdio::Handed {
                     stdin: File::open("/dev/null")?.into(),
                     stdout: file.try_clone()?.into(),
-                    stderr: file.try_clone()?.into(),
+                    stderr: io::stderr().as_fd().try_clone_to_owned()?,
                 };
                 (stdio, Some(file))
             }
@@ -1386,12 +1386,18 @@ impl Engine {
             match hook.action {
                 HookAction::Setup { job, instance } => {
                     let mut file = hook.output.expect("setup output");
-                    file.rewind()?;
+                    let mut stop = process.stop.map(|stop| stop_detail(stop.reason).into());
+                    let stdout = file
+                        .rewind()
+                        .and_then(|()| io::read_to_string(file))
+                        .unwrap_or_else(|_| {
+                            stop.get_or_insert_with(|| "unreadable setup output".into());
+                            String::new()
+                        });
                     let output = HookOutput {
                         exit_code: exit.as_ref().and_then(|exit| exit.exit_code),
-                        stdout: io::read_to_string(file).unwrap_or_default(),
+                        stdout,
                     };
-                    let stop = process.stop.map(|stop| stop_detail(stop.reason).into());
                     self.finish_setup(&job, &instance, output, stop)?;
                 }
                 HookAction::Teardown(teardown) => {

@@ -381,7 +381,10 @@ allow = ["fixed-tmp-path"]        # rules switched off for this repo
   gate's seed: random per gate, the prove seed under `serial prove`, the original under `repro`;
   a runner may use it to order or randomise tests), and every `KEY=VALUE`
   line printed by each used resource's `setup` hook. A hook key starting with `AIRSPACE_` is a
-  setup failure.
+  setup failure. Only standard output supplies variables. Unreadable output, including invalid
+  UTF-8, fails setup. Diagnostics on standard error go to the engine's stderr (the terminal for
+  local gates or the daemon's stderr). Invalid environment inputs are reported without the
+  rejected pair or setup key.
 - Process: its own session and process group; in cgroup enforcement its own leaf group with
   `cpu.weight = 100 × granted threads` (capped at 10000); when the active profile keeps CPUs, a CPU
   affinity excluding them; stdout and stderr to the shard log; stdin `/dev/null`. Under cgroup

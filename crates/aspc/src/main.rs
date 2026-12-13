@@ -900,8 +900,8 @@ fn gate_env(pairs: &[String], file: Option<&Path>) -> Result<BTreeMap<String, St
         }
     }
     for pair in pairs {
-        let (key, value) = split_pair(pair)
-            .ok_or_else(|| Failure::usage(format!("--env {pair}: expected KEY=VALUE")))?;
+        let (key, value) =
+            split_pair(pair).ok_or_else(|| Failure::usage("--env expects KEY=VALUE"))?;
         env.insert(key, value);
     }
     Ok(env)

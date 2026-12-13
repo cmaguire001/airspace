@@ -871,3 +871,54 @@ fn no_local_never_reconciles_unfinished_work_or_edits_files() {
     assert_eq!(fs::read(env.path("machine.toml")).unwrap(), config);
     assert!(!env.repo.join("airspace.serial.toml").exists());
 }
+
+fn setup_fixture(script: &str) -> Env {
+    let env = Env::new("");
+    env.declare("version = 1\n[resources.db]\nsetup = 'sh setup'\n[steps.unit]\nuses = ['db']\nrun = 'sh verify'\n[gates]\ndefault = ['unit']\n");
+    fs::write(env.repo.join("setup"), script).unwrap();
+    fs::write(env.repo.join("verify"), "touch ran").unwrap();
+    env
+}
+
+#[test]
+fn setup_stderr_cannot_corrupt_exports() {
+    let env = setup_fixture("echo TOKEN=private-732\nprintf 'progress\\377\\n' >&2\n");
+    fs::write(env.repo.join("verify"), "test \"$TOKEN\" = private-732").unwrap();
+    let output = env.aspc(&["gate"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(stderr(&output).contains("progress"));
+    for data in state_snapshot(&env.path("state")).values() {
+        assert!(!String::from_utf8_lossy(data).contains("private-732"));
+    }
+}
+
+#[test]
+fn invalid_setup_stdout_prevents_launch() {
+    let env = setup_fixture("printf 'TOKEN=private-732\\377\\n'");
+    let output = env.aspc(&["gate", "--json"]);
+    assert_eq!(output.status.code(), Some(71), "{output:?}");
+    assert!(!env.repo.join("ran").exists());
+    assert!(stdout(&output).contains("unreadable"));
+    assert!(!stdout(&output).contains("private-732"));
+}
+
+#[test]
+fn rejected_env_does_not_echo_the_pair() {
+    let output = Env::new("").aspc(&["gate", "--env", "=secret-735", "--", "true"]);
+    assert_eq!(output.status.code(), Some(64));
+    assert!(!stderr(&output).contains("secret-735"));
+}
+
+#[test]
+fn reserved_setup_key_is_never_recorded_or_echoed() {
+    let env = setup_fixture("echo AIRSPACE_PRIVATE_752=secret-736");
+    let output = env.aspc(&["gate", "--json"]);
+    assert_eq!(output.status.code(), Some(71));
+    for data in state_snapshot(&env.path("state"))
+        .values()
+        .chain([&output.stdout, &output.stderr])
+    {
+        let text = String::from_utf8_lossy(data);
+        assert!(!text.contains("AIRSPACE_PRIVATE_752") && !text.contains("secret-736"));
+    }
+}
