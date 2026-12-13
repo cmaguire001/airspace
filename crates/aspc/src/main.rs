@@ -391,6 +391,9 @@ impl Stream<'_> {
                 ..
             } => {
                 if let Ok(Some(message)) = conn.recv() {
+                    if !matches!(message, Message::Response(Response::Accepted { .. })) {
+                        recovery.progressed();
+                    }
                     return Ok(Some(message));
                 }
                 interrupt::check()?;

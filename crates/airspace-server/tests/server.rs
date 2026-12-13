@@ -1006,9 +1006,7 @@ fn conflicting_token_cannot_follow_or_cancel_the_original_submission() {
     assert_eq!(owner.recv_until("run_finished")["outcome"], "passed");
 }
 
-#[test]
-fn oversized_gate_result_fits_socket_and_keeps_full_ledger_record() {
-    let fixture = Fixture::new();
+fn write_oversized_lint_repo(fixture: &Fixture) {
     fs::write(
         fixture.repo.join("airspace.toml"),
         "version = 1\n[steps.unit]\nrun = 'true'\n[gates]\ndefault = ['unit']\n[lint]\ngate = 'fail'\n",
@@ -1044,6 +1042,12 @@ fn oversized_gate_result_fits_socket_and_keeps_full_ledger_record() {
         ),
     )
     .unwrap();
+}
+
+#[test]
+fn oversized_gate_result_fits_socket_and_keeps_full_ledger_record() {
+    let fixture = Fixture::new();
+    write_oversized_lint_repo(&fixture);
 
     let _running = fixture.start();
     let mut owner = fixture.client();
@@ -1084,4 +1088,23 @@ fn oversized_gate_result_fits_socket_and_keeps_full_ledger_record() {
         10_000
     );
     assert!(full["rec"]["result"].get("ledger_record").is_none());
+}
+
+#[test]
+fn oversized_read_only_reply_is_a_truncation_not_an_unknown_outcome() {
+    let fixture = Fixture::new();
+    write_oversized_lint_repo(&fixture);
+    let _running = fixture.start();
+    let mut owner = fixture.client();
+    owner.send(&json!({
+        "type":"submit_gate", "submission_token":"large-detail", "repo":fixture.repo,
+        "gate":"default", "steps":[], "base":"HEAD", "env":{},
+        "fail_fast":false, "guard":"off"
+    }));
+    let id = owner.recv_until("accepted")["id"].clone();
+    owner.recv_until("gate_finished");
+
+    let reply = fixture.ask(&json!({"type":"gate_detail", "id":id}));
+    assert_eq!(reply["type"], "error");
+    assert_eq!(reply["code"], "result_truncated");
 }

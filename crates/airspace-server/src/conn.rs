@@ -144,7 +144,7 @@ impl Conn {
                     if write_line(&mut line, &message).is_err() {
                         let Some(summary) = summarize(message, ledger) else {
                             let _ = self.send(&error_message(
-                                "outcome_unknown",
+                                "result_truncated",
                                 "daemon reply exceeds the 1 MiB frame limit",
                             ));
                             return false;

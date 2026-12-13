@@ -1093,6 +1093,45 @@ fn cancel_reads_a_buffered_completion_after_acceptance_with_zero_grace() {
 }
 
 #[test]
+fn cancel_waits_for_a_completion_still_in_flight() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    fs::write(path.join("machine.toml"), "[queue]\nclient_grace = '0s'\n").unwrap();
+    let socket = UnixListener::bind(path.join("sock")).unwrap();
+    let child = launch(path, &["run", "--report", "report", "--", "true"]);
+    let (mut original, _) = accept(&socket);
+    write_line(&mut original, &accepted_run()).unwrap();
+    kill_process(Pid::from_child(&child), Signal::TERM).unwrap();
+    let (mut control, cancel) = accept(&socket);
+    assert!(matches!(cancel, Request::CancelSubmission { .. }));
+    write_line(
+        &mut control,
+        &Message::Response(Response::Error {
+            code: "unknown_id".into(),
+            message: "result expired".into(),
+        }),
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    write_line(
+        &mut original,
+        &Message::Response(Response::RunFinished {
+            id: "r-recovery".into(),
+            reason: None,
+            outcome: airspace_proto::Outcome::Passed,
+            exit_code: 0,
+            waited_ms: 0,
+            wall_ms: 1,
+            peak_bytes: 0,
+        }),
+    )
+    .unwrap();
+
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+#[test]
 fn cancel_error_after_acceptance_returns_unknown_and_the_token() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
@@ -1172,6 +1211,54 @@ fn repeated_acceptance_followed_by_disconnect_uses_one_recovery_budget() {
             .all(|(_, attempts, _)| (1..=4).contains(attempts)),
         "{attempts_by_verb:?}"
     );
+}
+
+#[test]
+fn each_disconnect_after_progress_gets_a_fresh_reattach_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    fs::write(
+        path.join("machine.toml"),
+        "[queue]\nclient_grace = '300ms'\n",
+    )
+    .unwrap();
+    let socket = UnixListener::bind(path.join("sock")).unwrap();
+    let child = launch(path, &["run", "--report", "report", "--", "true"]);
+    let started = Message::Response(Response::Started {
+        id: "r-recovery".into(),
+        job: "job".into(),
+        pid: 1,
+    });
+    let (mut original, _) = accept(&socket);
+    write_line(&mut original, &accepted_run()).unwrap();
+    write_line(&mut original, &started).unwrap();
+    drop(original);
+
+    let (mut first, request) = accept(&socket);
+    assert!(matches!(request, Request::AttachSubmission { .. }));
+    write_line(&mut first, &accepted_run()).unwrap();
+    write_line(&mut first, &started).unwrap();
+    std::thread::sleep(Duration::from_millis(700));
+    drop(first);
+
+    let (mut second, request) = accept(&socket);
+    assert!(matches!(request, Request::AttachSubmission { .. }));
+    write_line(&mut second, &accepted_run()).unwrap();
+    write_line(
+        &mut second,
+        &Message::Response(Response::RunFinished {
+            id: "r-recovery".into(),
+            reason: None,
+            outcome: airspace_proto::Outcome::Passed,
+            exit_code: 0,
+            waited_ms: 0,
+            wall_ms: 1,
+            peak_bytes: 0,
+        }),
+    )
+    .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
 }
 
 #[cfg(target_os = "linux")]

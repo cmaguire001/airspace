@@ -312,10 +312,10 @@ impl Conn {
     }
 
     fn pending_terminal(&mut self) -> Option<Response> {
+        let until = Instant::now() + DRAIN_BUDGET;
         let stream = self.reader.get_mut();
         stream.interruptible = false;
-        stream.stream.set_nonblocking(true).ok()?;
-        let until = Instant::now() + DRAIN_BUDGET;
+        stream.deadline = Some(until);
         while Instant::now() < until {
             match self.recv() {
                 Ok(Some(Message::Response(Response::Error { code, message })))
@@ -394,6 +394,15 @@ impl Recovery {
             retry_after: None,
             backoff: INITIAL_BACKOFF,
         }
+    }
+
+    /// A replacement connection that has delivered anything beyond `accepted` proves the daemon
+    /// is serving the stream; a later disconnect starts a fresh budget. Until then the budget
+    /// stays spent so a daemon that accepts and drops cannot hold the client in a loop.
+    pub fn progressed(&mut self) {
+        self.started = None;
+        self.retry_after = None;
+        self.backoff = INITIAL_BACKOFF;
     }
 
     fn next_deadline(&mut self) -> Option<Instant> {
