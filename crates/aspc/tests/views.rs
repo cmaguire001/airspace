@@ -746,3 +746,36 @@ fn no_local_uses_the_normal_daemon_exchange() {
         );
     }
 }
+
+fn unreachable(output: &Output) {
+    assert_eq!(output.status.code(), Some(69), "{output:?}");
+    assert_eq!(output.stdout, b"");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("ERROR_CODE=daemon_unreachable"));
+}
+
+#[test]
+fn no_local_bounds_silent_hello_and_status_reply() {
+    for (verb, after_hello) in [("status", false), ("version", false), ("status", true)] {
+        let output = scripted(&[verb, "--json", "--no-local"], |mut peer| {
+            if after_hello {
+                peer.request();
+            }
+            peer.stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            assert!(
+                matches!(read_line(&mut peer.reader), Ok(None)),
+                "unbounded {verb} exchange"
+            );
+        });
+        unreachable(&output);
+    }
+}
+
+#[test]
+fn no_local_returns_unreachable_when_the_daemon_closes_after_hello() {
+    unreachable(&scripted(
+        &["status", "--json", "--no-local"],
+        |mut peer| peer.request(),
+    ));
+}

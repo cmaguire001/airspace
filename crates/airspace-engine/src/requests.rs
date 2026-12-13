@@ -254,7 +254,18 @@ impl Engine {
 
     fn submit_planned(&mut self, request: Request) -> Result<RequestId, EngineError> {
         self.refresh_time();
-        let id = self.request_id(RequestKind::Gate);
+        let id = if let Request::SubmitGate { id: Some(id), .. } = &request {
+            if !id.starts_with("g-") || !safe_component(id) {
+                return Err(bad("invalid gate request id"));
+            }
+            let id = RequestId(id.clone());
+            if self.used_ids.contains(&id) {
+                return Err(bad("request id already used"));
+            }
+            id
+        } else {
+            self.request_id(RequestKind::Gate)
+        };
         let seed = SplitMix64::new(fingerprint(id.as_str(), &[])).next_u64();
         let gate = self.build_gate(&id, &request, seed, self.time.wall)?;
         gate.manifest.write(&self.deps.state_dir)?;

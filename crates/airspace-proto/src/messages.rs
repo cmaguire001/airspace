@@ -74,6 +74,8 @@ pub enum Request {
         id: Option<String>,
     },
     SubmitGate {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
         repo: String,
         gate: String,
         steps: Vec<String>,

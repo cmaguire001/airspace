@@ -1,7 +1,6 @@
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Write as _};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc;
@@ -16,10 +15,9 @@ use airspace_proto::{
 };
 use airspace_term::{Level, LineInput, Role, paint, render_line};
 use rustix::fs::{Mode, OFlags};
-use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 use serde::Serialize;
 
-use crate::client::{self, CLIENT_VERSION, Connect};
+use crate::client::{self, CLIENT_VERSION, Connect, DeadlineStream};
 use crate::{Ctx, Done, Failure, decl_failure, local};
 
 #[allow(clippy::cast_precision_loss)]
@@ -146,52 +144,6 @@ fn status_error(message: Option<Message>) -> StatusError {
             StatusError::Skew
         }
         _ => StatusError::Off,
-    }
-}
-
-struct DeadlineStream {
-    stream: UnixStream,
-    deadline: Instant,
-}
-
-impl DeadlineStream {
-    fn connect(path: &Path, deadline: Instant) -> io::Result<Self> {
-        // A Linux Unix socket with a full listen queue would block a normal connect.
-        let socket = rustix::net::socket_with(
-            AddressFamily::UNIX,
-            SocketType::STREAM,
-            SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
-            None,
-        )?;
-        rustix::net::connect(&socket, &SocketAddrUnix::new(path)?)?;
-        let stream = UnixStream::from(socket);
-        stream.set_nonblocking(false)?;
-        Ok(Self { stream, deadline })
-    }
-
-    fn remaining(&self) -> io::Result<Duration> {
-        self.deadline
-            .checked_duration_since(Instant::now())
-            .filter(|remaining| !remaining.is_zero())
-            .ok_or_else(|| io::ErrorKind::TimedOut.into())
-    }
-}
-
-impl Read for DeadlineStream {
-    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        self.stream.set_read_timeout(Some(self.remaining()?))?;
-        self.stream.read(bytes)
-    }
-}
-
-impl io::Write for DeadlineStream {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.stream.set_write_timeout(Some(self.remaining()?))?;
-        self.stream.write(bytes)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.stream.flush()
     }
 }
 

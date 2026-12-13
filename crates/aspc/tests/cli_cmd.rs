@@ -283,8 +283,18 @@ fn gate_through_the_daemon_streams_events_and_writes_proposals() {
     let (tx, rx) = std::sync::mpsc::channel::<std::path::PathBuf>();
     let daemon = Daemon::start(vec![script(move |peer| {
         let repo = rx.recv().unwrap();
-        let (request, fds) = peer.request();
+        let (mut request, fds) = peer.request();
         assert_eq!(fds.len(), 0);
+        assert!(
+            request
+                .as_object_mut()
+                .unwrap()
+                .remove("id")
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .starts_with("g-")
+        );
         assert_eq!(
             request,
             json!({"type": "submit_gate", "repo": repo.to_str().unwrap(), "gate": "default",

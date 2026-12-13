@@ -114,8 +114,12 @@ waits `ready_hold` (2 min) for `aspc attach ID` to supply stdio before it expire
 re-attached within `client_grace` (30 s) is cancelled.
 
 SIGINT and SIGTERM cancel the request submitted by `aspc run` or `aspc gate`, even while
-queued or provisioning. If acceptance is pending, the client waits for the assigned id and
-sends cancel on a separate connection. In-process gates drive cleanup before exiting.
+queued or provisioning. A signal during hello stops the client before submission or fallback.
+The client supplies a request id so it can cancel even if the acceptance reply is lost. If
+the daemon replies with a different id, the accepted id takes precedence. Cancellation uses
+a separate connection and retries transport failures for up to `queue.client_grace` (30 s by
+default). Zero grace gives one bounded attempt. An unconfirmed cancellation names the
+request on stderr. In-process gates drive cleanup before exiting.
 Direct runs keep interactive input available to the foreground command. Ctrl-C cancels the run
 even when the command ignores SIGINT or catches it and exits successfully. The report records
 `cancelled`. The entire child process group gets up to `stop.grace` to exit before SIGKILL,
@@ -193,7 +197,17 @@ Human progress goes to stderr as `aspc: <id> queued — position N of M, waiting
 full log of each failed shard follows on stderr under a line
 `=== airspace <step> shard i/n (<k> units) ===`.
 
+An interrupted gate also replaces `--report` and prints a terminal `gate_result` with `--json`.
+The process exits 130 or 143 according to the signal. The gate result uses the scheduler's
+cancellation code 130. If the terminal event is unavailable a second after cancellation,
+the client warns and reports client-observed times, zero wait and no step details. This
+summary says `cancelled` only for acknowledged cancellation, otherwise `error` (69).
+
 ## Socket protocol (JSON lines, protocol 1)
+- The CLI allows one second each for hello and a request with its reply or acceptance.
+  Following an accepted job has no transport deadline. With `--no-local` a timeout or lost
+  reply returns 69 (`daemon_unreachable`) with empty stdout. Status-line and board queries
+  retain their shorter budget.
 - Framing: UTF-8, one JSON object per line ending in `\n`, at most 1 MiB per line. Every message has
   `"type"`. A connection carries one hello exchange and then exactly one request; the server
   answers, streams events for streaming requests until a terminal event, then closes.
@@ -206,7 +220,10 @@ full log of each failed shard follows on stderr under a line
   - `{"type":"submit_run","argv":["cargo","test"],"cwd":"/abs","env":{"K":"V"},"threads":{"min":1,"max":8},"mem_bytes":null,"label":null,"fail_fast":false,"preemptible":true,"id":null}`
     sent with exactly three file descriptors (stdin, stdout, stderr) as SCM_RIGHTS ancillary data on
     the same `sendmsg` (SCM_RIGHTS is the Unix mechanism for passing open file descriptors over a socket).
-  - `{"type":"submit_gate","repo":"/abs","gate":"unit","steps":[],"base":null,"env":{},"fallback_argv":null,"fail_fast":false,"deadline_ms":null,"guard":"write","label":null,"client":"dp"}`
+  - `{"type":"submit_gate","id":"g-20261210T175305-0001-500","repo":"/abs","gate":"unit","steps":[],"base":null,"env":{},"fallback_argv":null,"fail_fast":false,"deadline_ms":null,"guard":"write","label":null,"client":"dp"}`
+    The optional `id` on gate submissions must be an unused `g-` id. Omitting it lets the daemon
+    assign one. Upgrade the daemon before using a new CLI with older daemons that reject
+    unknown fields.
   - `{"type":"attach","id":"…"}` (with three descriptors when the id is a `run` request),
     `{"type":"cancel","id":"…"}`, `{"type":"status"}`, `{"type":"queue"}`, `{"type":"why","id":"…"}`,
     `{"type":"doctor"}`.

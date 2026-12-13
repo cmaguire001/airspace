@@ -237,6 +237,7 @@ impl Fixture {
                 id: None,
             },
             Request::SubmitGate {
+                id: None,
                 repo: self.repo(),
                 gate: "default".into(),
                 steps: vec![],

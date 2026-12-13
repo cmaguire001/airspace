@@ -191,6 +191,7 @@ impl Sim {
 
     pub fn gate(&self, guard: Guard) -> Request {
         Request::SubmitGate {
+            id: None,
             repo: self.repo.display().to_string(),
             gate: "default".into(),
             steps: vec![],

@@ -1,5 +1,5 @@
 use std::ffi::OsString;
-use std::io::{self, BufReader, ErrorKind, IoSlice, Write as _};
+use std::io::{self, BufReader, ErrorKind, IoSlice, Read, Write};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::MetadataExt as _;
@@ -10,7 +10,10 @@ use std::time::{Duration, Instant};
 use airspace_proto::{
     ExitCode, MIN_PROTOCOL, Message, PROTOCOL, Request, Response, read_line, write_line,
 };
-use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
+use rustix::net::{
+    AddressFamily, SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketAddrUnix,
+    SocketFlags, SocketType,
+};
 
 use crate::Failure;
 
@@ -34,41 +37,79 @@ pub fn socket_path(explicit: Option<&Path>, get: impl Fn(&str) -> Option<OsStrin
     runtime.join("airspace/aspc.sock")
 }
 
-struct Reader {
+const EXCHANGE: Duration = Duration::from_secs(1);
+
+pub struct DeadlineStream {
     stream: UnixStream,
+    deadline: Option<Instant>,
     interruptible: bool,
 }
 
-impl io::Read for Reader {
+impl DeadlineStream {
+    pub fn connect(path: &Path, deadline: Instant) -> io::Result<Self> {
+        // A Linux Unix socket with a full listen queue would block a normal connect.
+        let socket = rustix::net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+            None,
+        )?;
+        rustix::net::connect(&socket, &SocketAddrUnix::new(path)?)?;
+        let stream = UnixStream::from(socket);
+        stream.set_nonblocking(false)?;
+        Ok(Self {
+            stream,
+            deadline: Some(deadline),
+            interruptible: false,
+        })
+    }
+
+    fn remaining(&self) -> io::Result<Option<Duration>> {
+        let Some(deadline) = self.deadline else {
+            return Ok(None);
+        };
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .map(Some)
+            .ok_or_else(|| ErrorKind::TimedOut.into())
+    }
+}
+
+impl Read for DeadlineStream {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        if !self.interruptible {
-            return self.stream.read(bytes);
-        }
         loop {
-            if crate::interrupt::pending().is_some() {
-                return Err(io::Error::other("interrupted"));
+            let mut timeout = self.remaining()?;
+            if self.interruptible {
+                if crate::interrupt::pending().is_some() {
+                    return Err(io::Error::other("interrupted"));
+                }
+                let poll = Duration::from_millis(50);
+                timeout = Some(timeout.unwrap_or(poll).min(poll));
             }
-            let timeout = rustix::event::Timespec {
-                tv_sec: 0,
-                tv_nsec: 50_000_000,
-            };
-            let mut fds = [rustix::event::PollFd::new(
-                &self.stream,
-                rustix::event::PollFlags::IN,
-            )];
-            match rustix::event::poll(&mut fds, Some(&timeout)) {
-                Ok(0) | Err(rustix::io::Errno::INTR) => {}
-                Ok(_) => break,
-                Err(error) => return Err(error.into()),
+            self.stream.set_read_timeout(timeout)?;
+            match self.stream.read(bytes) {
+                Err(error)
+                    if self.interruptible
+                        && matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                result => return result,
             }
         }
-        self.stream.read(bytes)
+    }
+}
+
+impl Write for DeadlineStream {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.stream.set_write_timeout(self.remaining()?)?;
+        self.stream.write(bytes)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
     }
 }
 
 pub struct Conn {
-    stream: UnixStream,
-    reader: BufReader<Reader>,
+    reader: BufReader<DeadlineStream>,
     pub server_version: String,
     pub pid: u32,
 }
@@ -81,19 +122,16 @@ pub enum Connect {
 /// Connects and completes the hello exchange; a protocol range that excludes this client
 /// is a version-skew failure, any other refusal counts as no daemon.
 pub fn connect(path: &Path) -> Result<Connect, Failure> {
-    let Ok(stream) = UnixStream::connect(path) else {
+    connect_until(path, Instant::now() + EXCHANGE, true)
+}
+
+fn connect_until(path: &Path, deadline: Instant, interruptible: bool) -> Result<Connect, Failure> {
+    let Ok(mut stream) = DeadlineStream::connect(path, deadline) else {
         return Ok(Connect::Unreachable);
     };
-    let reader = match stream.try_clone() {
-        Ok(stream) => BufReader::new(Reader {
-            stream,
-            interruptible: false,
-        }),
-        Err(_) => return Ok(Connect::Unreachable),
-    };
+    stream.interruptible = interruptible;
     let mut conn = Conn {
-        stream,
-        reader,
+        reader: BufReader::new(stream),
         server_version: String::new(),
         pid: 0,
     };
@@ -102,7 +140,7 @@ pub fn connect(path: &Path) -> Result<Connect, Failure> {
         client: "aspc".into(),
         client_version: CLIENT_VERSION.into(),
     });
-    if conn.send(&hello).is_err() {
+    if write_line(conn.reader.get_mut(), &hello).is_err() {
         return Ok(Connect::Unreachable);
     }
     match conn.recv() {
@@ -148,7 +186,8 @@ impl Conn {
     }
 
     pub fn send(&mut self, message: &Message) -> io::Result<()> {
-        write_line(&mut self.stream, message)
+        self.reader.get_mut().deadline = Some(Instant::now() + EXCHANGE);
+        write_line(self.reader.get_mut(), message)
     }
 
     /// Sends one request with the three descriptors attached to the same `sendmsg`, as the
@@ -165,9 +204,12 @@ impl Conn {
         if !control.push(SendAncillaryMessage::ScmRights(&stdio)) {
             return Err(io::Error::other("descriptor buffer too small"));
         }
+        let socket = self.reader.get_mut();
+        socket.deadline = Some(Instant::now() + EXCHANGE);
         let sent = loop {
+            socket.stream.set_write_timeout(socket.remaining()?)?;
             match rustix::net::sendmsg(
-                self.stream.as_fd(),
+                socket.stream.as_fd(),
                 &[IoSlice::new(&line)],
                 &mut control,
                 SendFlags::NOSIGNAL,
@@ -177,23 +219,43 @@ impl Conn {
                 Err(error) => return Err(error.into()),
             }
         };
-        self.stream.write_all(&line[sent..])
+        socket.write_all(&line[sent..])
     }
 
-    pub fn recv_event(&mut self, interruptible: bool) -> io::Result<Option<Message>> {
-        self.reader.get_mut().interruptible = interruptible;
+    pub fn recv_event(&mut self, accepted: bool, observer: bool) -> io::Result<Option<Message>> {
+        let socket = self.reader.get_mut();
+        if accepted {
+            socket.deadline = None;
+        }
+        socket.interruptible = accepted || observer;
         self.recv()
     }
 
-    pub fn recv(&mut self) -> io::Result<Option<Message>> {
+    pub fn cancelled_gate(&mut self) -> Option<airspace_proto::GateResult> {
+        let socket = self.reader.get_mut();
+        socket.deadline = Some(Instant::now() + EXCHANGE);
+        socket.interruptible = false;
+        while let Ok(Some(message)) = self.recv() {
+            if let Message::Response(Response::GateFinished { result, .. }) = message {
+                return Some(*result);
+            }
+        }
+        None
+    }
+
+    fn recv(&mut self) -> io::Result<Option<Message>> {
         read_line(&mut self.reader)
     }
 }
 
 /// Sends one non-streaming request and returns its single reply.
 pub fn round_trip(conn: &mut Conn, request: Request) -> Result<Response, Failure> {
-    conn.send(&Message::Request(request))
-        .map_err(|error| lost(&error))?;
+    conn.reader.get_mut().deadline = Some(Instant::now() + EXCHANGE);
+    exchange(conn, request)
+}
+
+fn exchange(conn: &mut Conn, request: Request) -> Result<Response, Failure> {
+    write_line(conn.reader.get_mut(), &Message::Request(request)).map_err(|error| lost(&error))?;
     match conn.recv() {
         Ok(Some(Message::Response(response))) => Ok(response),
         Ok(Some(Message::Request(_))) => Err(Failure::new(
@@ -201,15 +263,18 @@ pub fn round_trip(conn: &mut Conn, request: Request) -> Result<Response, Failure
             "daemon sent a request instead of a reply",
         )),
         Ok(None) => Err(Failure::new(
-            ExitCode::Internal,
+            ExitCode::DaemonUnreachable,
             "daemon closed the connection without a reply",
         )),
         Err(error) => Err(lost(&error)),
     }
 }
 
-fn lost(error: &io::Error) -> Failure {
-    Failure::new(ExitCode::Internal, format!("daemon connection: {error}"))
+pub fn lost(error: &io::Error) -> Failure {
+    Failure::new(
+        ExitCode::DaemonUnreachable,
+        format!("daemon connection: {error}"),
+    )
 }
 
 pub fn error_failure(code: &str, message: &str) -> Failure {
@@ -224,6 +289,35 @@ pub fn check(response: Response) -> Result<Response, Failure> {
     }
 }
 
+pub fn cancel(path: &Path, id: &str, grace: Duration) -> Result<(), Failure> {
+    let started = Instant::now();
+    loop {
+        let budget = if grace.is_zero() {
+            EXCHANGE
+        } else {
+            grace.saturating_sub(started.elapsed()).min(EXCHANGE)
+        };
+        let deadline = Instant::now() + budget;
+        if let Connect::Ready(mut conn) = connect_until(path, deadline, false)? {
+            match exchange(&mut conn, Request::Cancel { id: id.into() }) {
+                Ok(Response::Applied { .. }) => return Ok(()),
+                Ok(Response::Error { code, message }) if code != "unknown_id" => {
+                    return Err(error_failure(&code, &message));
+                }
+                _ => {}
+            }
+        }
+        let remaining = grace.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(Failure::new(
+                ExitCode::DaemonUnreachable,
+                "daemon did not confirm cancellation within client_grace",
+            ));
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(100)));
+    }
+}
+
 /// Reconnects and re-attaches to `id` after the daemon dropped a streaming connection,
 /// retrying for at most `grace`.
 pub fn reattach(
@@ -234,7 +328,9 @@ pub fn reattach(
 ) -> Result<Conn, Failure> {
     let started = Instant::now();
     loop {
+        crate::interrupt::check()?;
         if let Connect::Ready(mut conn) = connect(path)? {
+            crate::interrupt::check()?;
             let message = Message::Request(Request::Attach { id: id.to_owned() });
             let sent = match stdio {
                 Some(stdio) => conn.send_with_stdio(&message, stdio),

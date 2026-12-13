@@ -30,6 +30,16 @@ pub fn install() -> io::Result<()> {
     Ok(())
 }
 
+pub fn check() -> Result<(), crate::Failure> {
+    if pending().is_some() {
+        return Err(crate::Failure::new(
+            crate::ExitCode::Cancelled,
+            "interrupted",
+        ));
+    }
+    Ok(())
+}
+
 pub fn pending() -> Option<Signal> {
     match SIGNAL.load(Ordering::Relaxed) {
         libc::SIGINT => Some(Signal::INT),
