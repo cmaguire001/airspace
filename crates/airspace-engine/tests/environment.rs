@@ -162,3 +162,24 @@ fn interrupted_prove_does_not_change_serial_evidence() {
     assert_eq!(fs::read(serial).unwrap(), original);
     assert_eq!(sim.spawner.spawns().len(), 1);
 }
+
+#[test]
+fn rotated_and_archived_ledgers_omit_nested_environments() {
+    let sim = Sim::new("", None);
+    let mut request = sim.run(1, 1, false, true);
+    let Request::SubmitRun { env, .. } = &mut request else {
+        unreachable!()
+    };
+    for (key, value) in VARIABLES {
+        env.insert(key.into(), value.into());
+    }
+    let row = airspace_store::LedgerRecord::RequestSubmitted {
+        ts: jiff::Timestamp::UNIX_EPOCH,
+        id: airspace_model::RequestId("r-explicit".into()),
+        request: Box::new(request),
+    };
+    let (mut ledger, _) = airspace_store::Ledger::open(&sim.state).unwrap();
+    ledger.append(&row).unwrap();
+    assert!(ledger.rotate_if_over(0, &[row]).unwrap().is_some());
+    check_files(&sim.state);
+}

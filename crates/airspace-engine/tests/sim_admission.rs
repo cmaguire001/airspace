@@ -110,10 +110,6 @@ fn wait_leave_admit_and_measurements_survive_reopen() {
         (WaitEvent::Wait, "cpu", 1, 1, 8, 7 * GIB, None)
     );
     assert!((row.busy_threads - 8.0).abs() < f64::EPSILON);
-    drop(engine);
-    let mut engine = sim.open();
-    assert_eq!(engine.why(id.clone()).unwrap(), waits);
-    engine.attach(id.clone(), Some(sim.stdio())).unwrap();
     control(
         &mut engine,
         Request::HoldStarts {
@@ -126,7 +122,9 @@ fn wait_leave_admit_and_measurements_survive_reopen() {
     sim.host.set_snapshot(Sim::snapshot(0, 16 * GIB));
     sim.tick(&mut engine, 1);
     sim.tick(&mut engine, 1);
-    let rows = engine.why(id).unwrap();
+    drop(engine);
+    let rows = sim.open().why(id).unwrap();
+    assert_eq!(rows[0], waits[0]);
     assert_eq!(
         rows.iter()
             .map(|r| (r.event, r.reason.as_str(), r.waited_ms))

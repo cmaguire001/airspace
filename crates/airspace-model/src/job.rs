@@ -73,7 +73,7 @@ pub struct ManifestShard {
     pub of: u32,
     pub units: Vec<String>,
     pub env: BTreeMap<String, String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub generated_env_only: bool,
     pub port_blocks: BTreeMap<String, u16>,
     pub threads: ThreadRange,
