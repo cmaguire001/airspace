@@ -89,8 +89,10 @@ impl Peer {
     }
 
     fn request(&mut self) {
-        self.send(json!({"type":"hello","proto":1,"min_proto":1,
-            "server_version":env!("CARGO_PKG_VERSION"),"pid":1}));
+        self.send(
+            json!({"type":"hello","proto":1,"min_proto":1,"submission_tokens":true,"submission_fingerprints":true,
+            "server_version":env!("CARGO_PKG_VERSION"),"pid":1}),
+        );
         self.expect(&json!({"type":"status"}));
     }
 }
@@ -708,4 +710,107 @@ fn report_json_accepts_the_largest_day_count() {
         "hourly":[],"held_windows":[],"waiting_per_day":[],"slowest_units":[],
         "memory":{"mode":"shadow","days_recorded":0,"days_required":7,"paused_starts":0,"waited_starts":0,"stops":[]}})
     );
+}
+
+#[test]
+fn no_local_uses_the_normal_daemon_exchange() {
+    for (args, request, reply) in [
+        (
+            vec!["status", "--json", "--no-local"],
+            json!({"type":"status"}),
+            status(),
+        ),
+        (
+            vec!["--no-local", "queue", "--json"],
+            json!({"type":"queue"}),
+            json!({"type":"queue","entries":[]}),
+        ),
+        (
+            vec!["why", "r-owner", "--no-local", "--json"],
+            json!({"type":"why","id":"r-owner"}),
+            json!({"type":"why","id":"r-owner","waits":[]}),
+        ),
+        (
+            vec!["cancel", "r-owner", "--json", "--no-local"],
+            json!({"type":"cancel","id":"r-owner"}),
+            json!({"type":"applied","op":"cancel","detail":"request cancelled"}),
+        ),
+    ] {
+        let output = scripted(&args, |mut peer| {
+            peer.send(json!({"type":"hello","proto":1,"min_proto":1,"submission_tokens":true,"submission_fingerprints":true,"server_version":env!("CARGO_PKG_VERSION"),"pid":1}));
+            peer.expect(&request);
+            peer.send(reply.clone());
+        });
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            reply
+        );
+    }
+}
+
+fn unreachable(output: &Output) {
+    assert_eq!(output.status.code(), Some(69), "{output:?}");
+    assert_eq!(output.stdout, b"");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("ERROR_CODE=daemon_unreachable"));
+}
+
+#[test]
+fn no_local_bounds_silent_hello() {
+    for verb in ["status", "version"] {
+        let output = scripted(&[verb, "--json", "--no-local"], |mut peer| {
+            peer.stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            assert!(
+                matches!(read_line(&mut peer.reader), Ok(None)),
+                "unbounded {verb} exchange"
+            );
+        });
+        unreachable(&output);
+    }
+}
+
+#[test]
+fn lost_reply_after_hello_is_unknown() {
+    for args in [
+        &["status", "--json", "--no-local"][..],
+        &["status", "--line", "--no-local"],
+        &["top", "--once", "--no-local"],
+    ] {
+        let output = scripted(args, |mut peer| {
+            peer.request();
+        });
+        assert_eq!(output.status.code(), Some(72), "{args:?}");
+        assert_eq!(output.stdout, b"");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("ERROR_CODE=outcome_unknown"));
+    }
+}
+
+#[test]
+fn busy_local_engine_rechecks_the_daemon_socket() {
+    let fixture = Fixture::new();
+    let _lock = airspace_store::lock_state_dir(&fixture.path("state")).unwrap();
+    let mut child = Process(
+        fixture
+            .command(&["status", "--json"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut wait = String::new();
+    std::io::BufRead::read_line(
+        &mut BufReader::new(child.0.stderr.take().unwrap()),
+        &mut wait,
+    )
+    .unwrap();
+    assert!(wait.contains("engine_busy"));
+    let listener = fixture.listen();
+    let mut peer = Peer::accept(&listener);
+    peer.request();
+    peer.send(status());
+    let doc: Value = serde_json::from_reader(child.0.stdout.take().unwrap()).unwrap();
+    assert_eq!(doc, status());
+    assert!(child.0.wait().unwrap().success());
 }

@@ -208,6 +208,7 @@ impl Fixture {
                 unit: "a".into(),
             },
             Request::SerialProve {
+                submission_token: None,
                 repo,
                 step: "unit".into(),
                 unit: "a".into(),
@@ -226,6 +227,7 @@ impl Fixture {
     fn never_remote(&self) -> Vec<Request> {
         vec![
             Request::SubmitRun {
+                submission_token: None,
                 argv: vec!["true".into()],
                 cwd: self.repo(),
                 env: BTreeMap::new(),
@@ -237,6 +239,8 @@ impl Fixture {
                 id: None,
             },
             Request::SubmitGate {
+                submission_token: None,
+                id: None,
                 repo: self.repo(),
                 gate: "default".into(),
                 steps: vec![],
@@ -250,6 +254,7 @@ impl Fixture {
                 client: None,
             },
             Request::SubmitRepro {
+                submission_token: None,
                 id: "g-1".into(),
                 step: None,
                 shard: 1,

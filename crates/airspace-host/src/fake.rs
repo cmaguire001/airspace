@@ -352,6 +352,7 @@ struct FakeSpawnState {
     exits: BTreeMap<PathBuf, ExitRecord>,
     signals: Vec<(u32, Signal)>,
     fail_next: Option<String>,
+    next_stdout: Option<String>,
 }
 
 pub const FAKE_FIRST_PID: u32 = 1000;
@@ -366,6 +367,7 @@ impl Default for FakeSpawner {
                 exits: BTreeMap::new(),
                 signals: Vec::new(),
                 fail_next: None,
+                next_stdout: None,
             }),
         }
     }
@@ -386,6 +388,10 @@ impl FakeSpawner {
 
     pub fn signals(&self) -> Vec<(u32, Signal)> {
         locked(&self.state).signals.clone()
+    }
+
+    pub fn set_next_stdout(&self, output: &str) {
+        locked(&self.state).next_stdout = Some(output.into());
     }
 
     pub fn fail_next_spawn(&self, message: impl Into<String>) {
@@ -423,6 +429,14 @@ impl Spawner for FakeSpawner {
         let mut state = locked(&self.state);
         if let Some(message) = state.fail_next.take() {
             return Err(HostError::InvalidRequest(message));
+        }
+        if let Some(output) = state.next_stdout.take()
+            && let crate::JobStdio::Handed { stdout, .. } = request.stdio
+        {
+            use std::io::Write as _;
+            std::fs::File::from(stdout)
+                .write_all(output.as_bytes())
+                .unwrap();
         }
         let pid = state.next_pid;
         state.next_pid += 1;

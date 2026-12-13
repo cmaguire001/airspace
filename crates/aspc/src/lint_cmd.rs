@@ -84,16 +84,6 @@ fn allowed_rules(decl: Option<&RepoDecl>) -> Vec<String> {
     decl.map(|decl| decl.lint.allow.clone()).unwrap_or_default()
 }
 
-/// Findings in untracked test files, which `git diff` against a base never lists.
-pub fn untracked_findings(repo: &Path, decl: Option<&RepoDecl>) -> Result<Vec<Finding>, Failure> {
-    let allowed = allowed_rules(decl);
-    let mut findings = Vec::new();
-    for file in git_paths(repo, &["ls-files", "--others", "--exclude-standard", "-z"])? {
-        findings.extend(lint_path(repo, &file, &allowed)?);
-    }
-    Ok(findings)
-}
-
 fn lint_path(repo: &Path, file: &str, allowed: &[String]) -> Result<Vec<Finding>, Failure> {
     if !airspace_lint::is_test_file(file)
         || !Path::new(file)

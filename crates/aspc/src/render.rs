@@ -1,7 +1,6 @@
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Write as _};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc;
@@ -16,10 +15,9 @@ use airspace_proto::{
 };
 use airspace_term::{Level, LineInput, Role, paint, render_line};
 use rustix::fs::{Mode, OFlags};
-use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 use serde::Serialize;
 
-use crate::client::{self, CLIENT_VERSION, Connect};
+use crate::client::{self, CLIENT_VERSION, Connect, DeadlineStream};
 use crate::{Ctx, Done, Failure, decl_failure, local};
 
 #[allow(clippy::cast_precision_loss)]
@@ -34,7 +32,39 @@ fn unexpected(verb: &str) -> Failure {
 // Leave room in the status-bar deadline to render and write the reply.
 pub const STATUS_BUDGET: Duration = Duration::from_millis(475);
 
-pub fn status_line(ctx: &Ctx) -> ExitCode {
+pub fn required_status(ctx: &Ctx) -> Result<Box<StatusDoc>, Failure> {
+    match ctx.request(Request::Status {})? {
+        Response::Status(status) => Ok(status),
+        _ => Err(unexpected("status")),
+    }
+}
+
+fn status_segment(paths: &local::Paths, status: &StatusDoc, level: Level) -> String {
+    let config = (status.profile.source == ProfileSource::Set)
+        .then(|| status_config(paths, status))
+        .flatten();
+    let default_profile = config.as_ref().map_or_else(
+        || match status.profile.source {
+            ProfileSource::Default => status.profile.name.as_str(),
+            ProfileSource::Set => "desk",
+        },
+        |config| config.profile.default.as_str(),
+    );
+    render_line(
+        LineInput::Status {
+            status,
+            default_profile,
+        },
+        level,
+    )
+}
+
+pub fn status_line(ctx: &Ctx) -> Done {
+    if ctx.no_local {
+        let status = required_status(ctx)?;
+        println!("{}", status_segment(&ctx.paths, &status, ctx.out_level));
+        return Ok(ExitCode::Success);
+    }
     let deadline = Instant::now() + STATUS_BUDGET;
     let socket = ctx.socket.clone();
     let paths = local::Paths {
@@ -45,35 +75,18 @@ pub fn status_line(ctx: &Ctx) -> ExitCode {
     let (send, receive) = mpsc::sync_channel(1);
     let _ = std::thread::Builder::new().spawn(move || {
         let line = match read_status(&socket, deadline) {
-            Ok(status) => {
-                let config = (status.profile.source == ProfileSource::Set)
-                    .then(|| status_config(&paths, &status))
-                    .flatten();
-                let default_profile = config.as_ref().map_or_else(
-                    || match status.profile.source {
-                        ProfileSource::Default => status.profile.name.as_str(),
-                        ProfileSource::Set => "desk",
-                    },
-                    |config| config.profile.default.as_str(),
-                );
-                render_line(
-                    LineInput::Status {
-                        status: &status,
-                        default_profile,
-                    },
-                    level,
-                )
-            }
-            Err(StatusError::Off) => render_line(LineInput::Off, level),
+            Ok(status) => status_segment(&paths, &status, level),
+            Err(StatusError::Off) => return,
             Err(StatusError::Skew) => render_line(LineInput::Skew, level),
         };
         let _ = send.send(line);
     });
-    let line = receive
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .unwrap_or_else(|_| render_line(LineInput::Off, level));
+    let line = match receive.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(line) => line,
+        Err(_) => render_line(LineInput::Off, level),
+    };
     let _ = writeln!(io::stdout().lock(), "{line}");
-    ExitCode::Success
+    Ok(ExitCode::Success)
 }
 
 pub fn status_config(paths: &local::Paths, status: &StatusDoc) -> Option<MachineConfig> {
@@ -115,9 +128,16 @@ pub fn read_status(path: &Path, deadline: Instant) -> Result<Box<StatusDoc>, Sta
     };
     match status_exchange(&mut socket, hello)? {
         Some(Message::Response(Response::Hello {
-            proto, min_proto, ..
+            proto,
+            min_proto,
+            submission_tokens,
+            submission_fingerprints,
+            ..
         })) => {
-            if !(min_proto..=proto).contains(&PROTOCOL) {
+            if !submission_tokens
+                || !submission_fingerprints
+                || !(min_proto..=proto).contains(&PROTOCOL)
+            {
                 return Err(StatusError::Skew);
             }
         }
@@ -144,52 +164,6 @@ fn status_error(message: Option<Message>) -> StatusError {
             StatusError::Skew
         }
         _ => StatusError::Off,
-    }
-}
-
-struct DeadlineStream {
-    stream: UnixStream,
-    deadline: Instant,
-}
-
-impl DeadlineStream {
-    fn connect(path: &Path, deadline: Instant) -> io::Result<Self> {
-        // A Linux Unix socket with a full listen queue would block a normal connect.
-        let socket = rustix::net::socket_with(
-            AddressFamily::UNIX,
-            SocketType::STREAM,
-            SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
-            None,
-        )?;
-        rustix::net::connect(&socket, &SocketAddrUnix::new(path)?)?;
-        let stream = UnixStream::from(socket);
-        stream.set_nonblocking(false)?;
-        Ok(Self { stream, deadline })
-    }
-
-    fn remaining(&self) -> io::Result<Duration> {
-        self.deadline
-            .checked_duration_since(Instant::now())
-            .filter(|remaining| !remaining.is_zero())
-            .ok_or_else(|| io::ErrorKind::TimedOut.into())
-    }
-}
-
-impl Read for DeadlineStream {
-    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        self.stream.set_read_timeout(Some(self.remaining()?))?;
-        self.stream.read(bytes)
-    }
-}
-
-impl io::Write for DeadlineStream {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.stream.set_write_timeout(Some(self.remaining()?))?;
-        self.stream.write(bytes)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.stream.flush()
     }
 }
 
@@ -634,25 +608,18 @@ pub fn doctor(ctx: &Ctx) -> Done {
         detail,
     };
     let mut checks = Vec::new();
-    let (facts, daemon) = match ctx.connect()? {
-        Connect::Ready(mut conn) => {
-            let version = conn.server_version.clone();
-            let response = client::check(client::round_trip(&mut conn, Request::Doctor {})?)?;
-            let Response::Doctor(doc) = response else {
-                return Err(unexpected("doctor"));
-            };
-            (Ok(doc), Some(version))
+    let (facts, daemon) = match local::backend(ctx) {
+        Ok(local::Backend::Daemon(mut conn)) => {
+            let reply = client::check(client::round_trip(&mut conn, Request::Doctor {})?)?;
+            (Ok(reply), Some(conn.server_version))
         }
-        Connect::Unreachable => {
-            let facts =
-                local::open_engine(&ctx.paths).and_then(|mut engine| {
-                    match local::control(&mut engine, Request::Doctor {})? {
-                        Response::Doctor(doc) => Ok(doc),
-                        _ => Err(unexpected("doctor")),
-                    }
-                });
-            (facts, None)
+        Ok(local::Backend::Local(mut engine)) => {
+            (local::control(&mut engine, Request::Doctor {}), None)
         }
+        Err(error) if matches!(error.code, ExitCode::DeclInvalid | ExitCode::Internal) => {
+            (Err(error), None)
+        }
+        Err(error) => return Err(error),
     };
     checks.push(check(
         "socket",
@@ -670,11 +637,12 @@ pub fn doctor(ctx: &Ctx) -> Done {
         },
     ));
     match facts {
-        Ok(doc) => checks.extend(
+        Ok(Response::Doctor(doc)) => checks.extend(
             doc.checks
                 .into_iter()
                 .filter(|item| item.name != "versions"),
         ),
+        Ok(_) => return Err(unexpected("doctor")),
         Err(failure) => checks.push(check("state-dir", false, failure.message)),
     }
     checks.push(check("systemd-oomd", true, oomd_state()));
@@ -738,7 +706,8 @@ struct VersionDoc {
 pub fn version(ctx: &Ctx) -> Done {
     let daemon = match client::connect(&ctx.socket)? {
         Connect::Ready(conn) => Some((conn.server_version, conn.pid)),
-        Connect::Unreachable => None,
+        Connect::Absent if ctx.no_local => return Err(ctx.local_refused()),
+        Connect::Absent => None,
     };
     if ctx.json {
         ctx.print_json(&VersionDoc {

@@ -10,13 +10,18 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 
+use crate::LinuxHost;
 use crate::procfs::ProcFs;
-use crate::traits::ExitRecord;
+use crate::traits::{ExitRecord, Signal, Spawner as _};
 
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 const EXIT_SPAWN_FAILED: i32 = 125;
 const EXIT_USAGE: i32 = 64;
 const EXIT_INTERNAL: i32 = 70;
+
+pub fn stop_marker(exit_file: &Path) -> PathBuf {
+    exit_file.with_extension("stop")
+}
 
 /// Body of the hidden `__shim EXIT_FILE COMMAND` subcommand; `args` follow `__shim`. Runs
 /// `COMMAND` under `/bin/sh -c`, waits for it, writes its [`ExitRecord`] to `EXIT_FILE` and
@@ -63,6 +68,13 @@ where
             return EXIT_INTERNAL;
         }
     };
+    // The scheduler can verify session ownership only while the shim lives.
+    if rustix::process::getsid(None) == Ok(rustix::process::getpid())
+        && (fs::remove_file(stop_marker(&exit_file)).is_ok() || status.signal().is_some())
+        && let Ok(host) = LinuxHost::new()
+    {
+        let _ = host.signal_session(std::process::id(), Signal::KILL);
+    }
     let record = ExitRecord {
         exit_code: status.code(),
         signal: if status.code().is_some() {

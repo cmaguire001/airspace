@@ -706,6 +706,7 @@ fn the_manifest_lists_every_shard_with_its_seed() {
             of: shard.of,
             units: shard.units.clone(),
             env: BTreeMap::new(),
+            generated_env_only: false,
             port_blocks: BTreeMap::new(),
             threads: shard.threads,
             seed: 77,

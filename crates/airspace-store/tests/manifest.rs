@@ -20,6 +20,7 @@ fn manifest_round_trips_and_replaces_an_existing_run() {
             of: 1,
             units: vec!["a".into()],
             env: BTreeMap::from([("MODE".into(), "test".into())]),
+            generated_env_only: false,
             port_blocks: BTreeMap::from([("web".into(), 20_000)]),
             threads: ThreadRange { min: 1, max: 2 },
             seed: 7,
@@ -30,6 +31,7 @@ fn manifest_round_trips_and_replaces_an_existing_run() {
     let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     assert_eq!(saved["seed"], 7);
     assert_eq!(saved["shards"][0]["port_blocks"]["web"], 20_000);
+    manifest.shards[0].env.clear();
     assert_eq!(
         RunManifest::read(state.path(), &id).unwrap(),
         Some(manifest.clone())

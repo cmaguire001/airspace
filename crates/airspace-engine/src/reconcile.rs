@@ -15,7 +15,7 @@ use jiff::Timestamp;
 use crate::control::STARTS;
 use crate::engine::{elapsed, millis};
 use crate::exec::{Finished, Job, LaunchRecord, Running, SetupRecord};
-use crate::requests::safe_component;
+use crate::requests::{MISSING_ENV, safe_component};
 use crate::{Engine, EngineError};
 
 pub(crate) const WAIT_LOG: &str = "waits.jsonl";
@@ -97,7 +97,12 @@ impl Engine {
         replay: &mut Replay,
     ) -> Result<(), EngineError> {
         match record {
-            LedgerRecord::RequestSubmitted { ts, id, request } => {
+            LedgerRecord::RequestSubmitted {
+                ts,
+                id,
+                request,
+                fingerprint,
+            } => {
                 let retained = replay.completed.get(&id).is_none_or(|finished| {
                     elapsed(*finished, self.time.wall)
                         < millis(self.deps.config.queue.result_retention)
@@ -108,7 +113,7 @@ impl Engine {
                     } else {
                         self.restore_gate(&id, &request, ts, replay.completed.contains_key(&id))?
                     };
-                self.insert_request(id.clone(), *request, gate, None, ts)?;
+                self.insert_request(id.clone(), fingerprint, *request, gate, None, ts)?;
                 if !retained {
                     self.requests.get_mut(&id).unwrap().expired = true;
                 }
@@ -138,6 +143,7 @@ impl Engine {
             }
             LedgerRecord::JobFinished {
                 ts,
+                reason,
                 job,
                 outcome,
                 exit_code,
@@ -146,6 +152,7 @@ impl Engine {
             } => {
                 if self.jobs.contains_key(&job) {
                     let finish = Finished {
+                        reason,
                         at: ts,
                         code: exit_code,
                         outcome,
@@ -333,6 +340,8 @@ impl Engine {
             };
             if let Some(reason) = cancel {
                 self.cancel_request(&id, reason)?;
+            } else {
+                self.fail_pending_jobs(&id)?;
             }
         }
         Ok(())
@@ -372,13 +381,14 @@ impl Engine {
                 .find(|job| job.spec.request == id && job.finished.is_some())
             {
                 let finish = job.finished.as_ref().unwrap();
-                let result = self.run_result(
+                let mut result = self.run_result(
                     &id,
                     finish.outcome,
                     finish.code,
                     finish.duration,
                     finish.peak,
                 );
+                result.reason.clone_from(&finish.reason);
                 self.finish_request(&id, RequestResult::Run(result))?;
             }
         }
@@ -407,8 +417,8 @@ impl Engine {
             return Ok(Some(gate));
         }
         let seed = saved.as_ref().map_or(0, |manifest| manifest.seed);
-        match self.build_gate(id, request, seed, submitted) {
-            Ok((mut gate, _)) => {
+        match self.build_gate(id, request, seed, submitted, None) {
+            Ok(mut gate) => {
                 if let Some(manifest) = saved {
                     gate.manifest = manifest;
                 }
@@ -556,6 +566,7 @@ impl Engine {
         let request = job.spec.request.clone();
         let code = finish.code;
         let outcome = finish.outcome;
+        let missing = finish.reason.as_deref() == Some(MISSING_ENV);
         job.finished = Some(finish);
         job.running = None;
         job.reservation = None;
@@ -583,6 +594,10 @@ impl Engine {
                 (Outcome::Error, Some("lost")) => ShardOutcome::Interrupted {
                     kind: InterruptKind::Lost,
                     detail: "shim disappeared without an exit record".into(),
+                },
+                (Outcome::ResourceInterrupted, _) if missing => ShardOutcome::Interrupted {
+                    kind: InterruptKind::Environment,
+                    detail: MISSING_ENV.into(),
                 },
                 (Outcome::ResourceInterrupted, _) => ShardOutcome::Interrupted {
                     kind: if reason == Some("memory_cap") {
@@ -675,12 +690,38 @@ fn result_id(result: &RequestResult) -> RequestId {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct StoredGate {
+    #[serde(skip_serializing)]
     declaration: Option<String>,
+    #[serde(default)]
+    resources: BTreeMap<String, StoredResource>,
     plan: StoredPlan,
     prove: Option<StoredProve>,
     lint: Vec<airspace_proto::LintFinding>,
     lint_failed: bool,
+    #[serde(default)]
+    lint_complete: bool,
     max_requeues: u32,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredResource(#[serde(with = "ResourceFields")] airspace_decl::ResourceDecl);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(remote = "airspace_decl::ResourceDecl")]
+enum ResourceFields {
+    Hooked {
+        #[serde(skip)]
+        setup: String,
+        #[serde(skip)]
+        teardown: Option<String>,
+        pool: u32,
+    },
+    Ports {
+        count: u16,
+    },
+    Capacity {
+        limit: u32,
+    },
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -731,7 +772,7 @@ struct ShardFields {
     #[serde(with = "ProgramFields")]
     program: airspace_gate::Program,
     dir: PathBuf,
-    #[serde(with = "EnvFields")]
+    #[serde(skip, default = "empty_env")]
     env: airspace_gate::ShardEnv,
     #[serde(with = "PortsFields")]
     ports: airspace_gate::PortLease,
@@ -756,11 +797,8 @@ enum ProgramFields {
     Argv(Vec<String>),
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(remote = "airspace_gate::ShardEnv")]
-enum EnvFields {
-    Declared(BTreeMap<String, String>),
-    Recorded(BTreeMap<String, String>),
+fn empty_env() -> airspace_gate::ShardEnv {
+    airspace_gate::ShardEnv::Declared(BTreeMap::new())
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -815,10 +853,14 @@ impl Engine {
         &self,
         id: &RequestId,
         gate: &crate::requests::Gate,
-        declaration: Option<String>,
     ) -> Result<(), EngineError> {
         let plan = StoredGate {
-            declaration,
+            declaration: None,
+            resources: gate
+                .resources
+                .iter()
+                .map(|(name, resource)| (name.clone(), StoredResource(resource.clone())))
+                .collect(),
             plan: StoredPlan::from(&gate.plan),
             prove: gate.prove.as_ref().map(|prove| StoredProve {
                 step: prove.step.clone(),
@@ -827,11 +869,12 @@ impl Engine {
             }),
             lint: gate.lint.clone(),
             lint_failed: gate.lint_failed,
+            lint_complete: gate.lint_complete,
             max_requeues: gate.max_requeues,
         };
         crate::exec::atomic_write(
             &self.run_dir(id).join("plan.json"),
-            &serde_json::to_vec(&plan)?,
+            &airspace_store::record_bytes(&plan)?,
         )?;
         Ok(())
     }
@@ -865,13 +908,22 @@ impl Engine {
         });
         Ok(Some(crate::requests::Gate {
             repo: manifest.repo.clone(),
-            declaration,
+            resources: declaration.map_or_else(
+                || {
+                    plan.resources
+                        .into_iter()
+                        .map(|(name, resource)| (name, resource.0))
+                        .collect()
+                },
+                |decl| decl.resources,
+            ),
             run: self.gate_run(&gate_plan, id, submitted, plan.max_requeues),
             plan: gate_plan,
             manifest,
             attempts: BTreeMap::new(),
             lint: plan.lint,
             lint_failed: plan.lint_failed,
+            lint_complete: plan.lint_complete,
             prove,
             max_requeues: plan.max_requeues,
         }))

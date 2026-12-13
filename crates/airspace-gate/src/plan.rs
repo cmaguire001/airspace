@@ -131,6 +131,7 @@ impl ShardSpec {
             of: self.of,
             units: self.units.clone(),
             env,
+            generated_env_only: false,
             port_blocks,
             threads: self.threads,
             seed: self.seed,
