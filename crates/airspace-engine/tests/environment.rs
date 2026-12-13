@@ -68,6 +68,7 @@ fn gate_and_repro_keep_inputs_only_in_memory() {
     }
     let id = engine.submit_gate(request).unwrap();
     let repro = Request::SubmitRepro {
+        submission_token: None,
         id: id.to_string(),
         step: None,
         shard: 1,
@@ -141,6 +142,7 @@ fn interrupted_prove_does_not_change_serial_evidence() {
     let original = fs::read(&serial).unwrap();
     let id = engine
         .submit_prove(Request::SerialProve {
+            submission_token: None,
             repo,
             step: "unit".into(),
             unit: "one.case".into(),
@@ -181,5 +183,35 @@ fn rotated_and_archived_ledgers_omit_nested_environments() {
     let (mut ledger, _) = airspace_store::Ledger::open(&sim.state).unwrap();
     ledger.append(&row).unwrap();
     assert!(ledger.rotate_if_over(0, &[row]).unwrap().is_some());
+    check_files(&sim.state);
+}
+
+#[test]
+fn submission_tokens_survive_restart_without_the_environment() {
+    let sim = Sim::new("", None);
+    sim.declaration("version = 1\n[steps.unit]\nrun = 'true'\n[gates]\ndefault = ['unit']\n");
+    let mut request = sim.gate(Guard::Off);
+    let Request::SubmitGate {
+        submission_token,
+        env,
+        ..
+    } = &mut request
+    else {
+        unreachable!()
+    };
+    *submission_token = Some("durable".into());
+    env.insert(VARIABLES[0].0.into(), VARIABLES[0].1.into());
+    let mut engine = sim.open();
+    let id = engine.submit_gate(request.clone()).unwrap();
+    sim.tick(&mut engine, 1);
+    sim.finish(sim.spawner.spawns()[0].pid, 0);
+    sim.tick(&mut engine, 1);
+    drop(engine);
+    let mut engine = sim.open();
+    assert_eq!(engine.submit_gate(request).unwrap(), id);
+    let events = engine.attach(id, None).unwrap();
+    assert_eq!(outcome(&events), (Outcome::Passed, 0));
+    sim.tick(&mut engine, 1);
+    assert_eq!(sim.spawner.spawns().len(), 1);
     check_files(&sim.state);
 }

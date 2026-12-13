@@ -212,7 +212,7 @@ pub fn dashboard_token(ctx: &Ctx, rotate: bool) -> Done {
             };
             (token, "")
         }
-        Connect::Unreachable => {
+        Connect::Absent => {
             let config = ctx.config()?;
             let path = token_path(&config.dashboard, &ctx.paths.state_dir);
             let token = read_or_mint_token(&path, rotate).map_err(|error| {

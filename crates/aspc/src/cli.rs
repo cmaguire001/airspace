@@ -93,7 +93,19 @@ pub enum Command {
 }
 
 #[derive(Debug, Args)]
+pub struct SubmissionArgs {
+    #[arg(
+        long = "submission-token",
+        value_name = "TOKEN",
+        help = "Reuse a unique submission token across retries (requires a daemon)"
+    )]
+    pub token: Option<String>,
+}
+
+#[derive(Debug, Args)]
 pub struct RunArgs {
+    #[command(flatten)]
+    pub submission: SubmissionArgs,
     /// Threads as N or A..B.
     #[arg(long, value_name = "N|A..B")]
     pub threads: Option<String>,
@@ -134,6 +146,8 @@ pub enum PrintLogs {
 
 #[derive(Debug, Args)]
 pub struct GateArgs {
+    #[command(flatten)]
+    pub submission: SubmissionArgs,
     pub name: Option<String>,
     #[arg(long, value_name = "DIR")]
     pub repo: Option<PathBuf>,
@@ -166,7 +180,13 @@ pub struct GateArgs {
 
 #[derive(Debug, Args)]
 pub struct AttachArgs {
-    pub id: String,
+    #[arg(
+        required_unless_present = "submission_token",
+        conflicts_with = "submission_token"
+    )]
+    pub id: Option<String>,
+    #[arg(long, value_name = "TOKEN")]
+    pub submission_token: Option<String>,
     #[arg(long, value_name = "FILE")]
     pub report: Option<PathBuf>,
 }
@@ -223,6 +243,8 @@ pub enum SerialCommand {
     },
     /// Run the unit among the parallel shards and remove it if every run passes.
     Prove {
+        #[command(flatten)]
+        submission: SubmissionArgs,
         #[arg(long)]
         step: String,
         #[arg(long)]
@@ -309,6 +331,8 @@ pub enum DashboardCommand {
 
 #[derive(Debug, Args)]
 pub struct ReproArgs {
+    #[command(flatten)]
+    pub submission: SubmissionArgs,
     pub id: String,
     #[arg(long)]
     pub shard: u32,

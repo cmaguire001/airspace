@@ -45,6 +45,18 @@ const REQUESTS: &[RequestCase] = request_cases![
         true,
         false,
     ),
+    (
+        AttachSubmission,
+        r#"{"type":"attach_submission","submission_token":"abc"}"#,
+        false,
+        false
+    ),
+    (
+        CancelSubmission,
+        r#"{"type":"cancel_submission","submission_token":"abc"}"#,
+        true,
+        false
+    ),
     (Attach, r#"{"type":"attach","id":"r-1"}"#, false, false),
     (Cancel, r#"{"type":"cancel","id":"r-1"}"#, true, true),
     (Status, r#"{"type":"status"}"#, false, true),
@@ -708,7 +720,7 @@ fn hello_accepts_current_protocol_and_rejects_both_sides_of_the_range() {
     assert_eq!(
         serde_json::to_value(hello).unwrap(),
         json!({
-            "type":"hello","proto":1,"min_proto":1,"server_version":"0.1.0","pid":1234
+            "type":"hello","proto":1,"min_proto":1,"submission_tokens":true,"server_version":"0.1.0","pid":1234
         })
     );
     for proto in [0, 2, u32::MAX] {
@@ -791,6 +803,7 @@ fn exit_codes_match_the_contract() {
         ("unknown_profile", 64),
         ("decl_invalid", 65),
         ("daemon_unreachable", 69),
+        ("outcome_unknown", 72),
         ("internal", 70),
         ("resource_interrupted", 71),
         ("queued", 75),

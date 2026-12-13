@@ -12,7 +12,7 @@ use airspace_model::{EnforcementMode, HostFacts, MachineConfig, RequestId, WallI
 use airspace_proto::{ExitCode, Message, Request, Response};
 use jiff::tz::TimeZone;
 
-use crate::Failure;
+use crate::{Conn, Connect, Ctx, Failure};
 
 const POLL: Duration = Duration::from_millis(20);
 const BUSY_RETRY: Duration = Duration::from_millis(200);
@@ -74,9 +74,16 @@ pub fn load_config(paths: &Paths, facts: &HostFacts) -> Result<MachineConfig, Fa
     )
 }
 
-/// Opens the engine on the state directory, waiting while another in-process engine
-/// holds its lock.
-pub fn open_engine(paths: &Paths) -> Result<Engine, Failure> {
+pub enum Backend {
+    Local(Box<Engine>),
+    Daemon(Conn),
+}
+
+pub fn backend(ctx: &Ctx) -> Result<Backend, Failure> {
+    if let Connect::Ready(conn) = ctx.connect()? {
+        return Ok(Backend::Daemon(conn));
+    }
+    let paths = &ctx.paths;
     let host = Arc::new(
         LinuxHost::new()
             .map_err(|error| Failure::new(ExitCode::Internal, format!("host: {error}")))?,
@@ -106,7 +113,7 @@ pub fn open_engine(paths: &Paths) -> Result<Engine, Failure> {
             zone: TimeZone::system(),
         };
         match Engine::open(deps) {
-            Ok(engine) => return Ok(engine),
+            Ok(engine) => return Ok(Backend::Local(Box::new(engine))),
             Err(EngineError::EngineBusy) => {
                 if !announced {
                     eprintln!(
@@ -116,6 +123,9 @@ pub fn open_engine(paths: &Paths) -> Result<Engine, Failure> {
                     announced = true;
                 }
                 std::thread::sleep(BUSY_RETRY);
+                if let Connect::Ready(conn) = ctx.connect()? {
+                    return Ok(Backend::Daemon(conn));
+                }
             }
             Err(error) => return Err(engine_failure(&error)),
         }

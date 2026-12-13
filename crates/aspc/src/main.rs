@@ -40,7 +40,7 @@ use serde::Serialize;
 
 use crate::cli::{Cli, Command as Verb, GateArgs, GuardArg, HookCommand, PrintLogs, RunArgs};
 use crate::client::{Conn, Connect};
-use crate::local::{LocalEvents, Paths};
+use crate::local::{Backend, LocalEvents, Paths};
 
 #[derive(Debug)]
 pub struct Failure {
@@ -79,12 +79,13 @@ fn env_var(name: &str) -> Option<OsString> {
 
 impl Ctx {
     pub fn connect(&self) -> Result<Connect, Failure> {
-        let connect = client::connect(&self.socket)?;
+        let connect = client::connect(&self.socket);
         interrupt::check()?;
+        let connect = connect?;
         match &connect {
             Connect::Ready(conn) => conn.warn_version(),
-            Connect::Unreachable if self.no_local => return Err(self.local_refused()),
-            Connect::Unreachable => {}
+            Connect::Absent if self.no_local => return Err(self.local_refused()),
+            Connect::Absent => {}
         }
         Ok(connect)
     }
@@ -110,13 +111,12 @@ impl Ctx {
     /// in-process engine answered.
     pub fn request_from(&self, request: Request) -> Result<(Response, Option<String>), Failure> {
         let write = airspace_proto::is_write(&Message::Request(request.clone()));
-        match self.connect()? {
-            Connect::Ready(mut conn) => {
+        match local::backend(self)? {
+            Backend::Daemon(mut conn) => {
                 let response = client::check(client::round_trip(&mut conn, request)?)?;
                 Ok((response, Some(conn.server_version)))
             }
-            Connect::Unreachable => {
-                let mut engine = local::open_engine(&self.paths)?;
+            Backend::Local(mut engine) => {
                 let response = client::check(local::control(&mut engine, request)?)?;
                 if write {
                     eprintln!(
@@ -212,16 +212,24 @@ fn main() {
             format!("working directory: {error}"),
         )),
     };
+    let submission = match &cli.command {
+        Verb::Run(args) => Some(&args.submission.token),
+        Verb::Gate(args) => Some(&args.submission.token),
+        Verb::Repro(args) => Some(&args.submission.token),
+        Verb::Serial(cli::SerialCommand::Prove { submission, .. }) => Some(&submission.token),
+        _ => None,
+    };
+    let submitting = submission.is_some();
     let ctx = Ctx {
         json: cli.json,
-        no_local: cli.no_local,
+        no_local: cli.no_local || submission.is_some_and(Option::is_some),
         socket: client::socket_path(cli.socket.as_deref(), env_var),
         paths: Paths::from_env(env_var),
         cwd,
         out_level: level(io::stdout().is_terminal()),
         err_level: level(io::stderr().is_terminal()),
     };
-    if matches!(cli.command, Verb::Run(_) | Verb::Gate(_) | Verb::Attach(_))
+    if (submitting || matches!(cli.command, Verb::Attach(_)))
         && let Err(error) = interrupt::install()
     {
         fail(&Failure::new(
@@ -231,12 +239,20 @@ fn main() {
     }
     let result = dispatch(&ctx, cli.command);
     if let Some(signal) = interrupt::pending() {
-        if let Err(failure) = &result
-            && failure.code != ExitCode::Cancelled
-        {
-            eprintln!("aspc: {}", failure.message);
+        let code = ExitCode::Command(128 + signal.as_raw());
+        match &result {
+            Ok(ExitCode::Cancelled) => {
+                eprintln!("ERROR_CODE=cancelled");
+                exit(code);
+            }
+            Err(failure) if failure.code == ExitCode::Cancelled => {
+                if submitting {
+                    eprintln!("ERROR_CODE=not_submitted");
+                }
+                exit(code);
+            }
+            _ => {}
         }
-        exit(ExitCode::Command(128 + signal.as_raw()));
     }
     match result {
         Ok(code) => exit(code),
@@ -263,7 +279,7 @@ fn dispatch(ctx: &Ctx, command: Verb) -> Done {
     match command {
         Verb::Run(args) => run(ctx, args),
         Verb::Gate(args) => gate(ctx, args),
-        Verb::Attach(args) => attach(ctx, &args.id, args.report),
+        Verb::Attach(args) => attach(ctx, args),
         Verb::Cancel { id } => cancel(ctx, id),
         Verb::Status { line: true } => render::status_line(ctx),
         Verb::Status { line: false } => render::status(ctx),
@@ -296,6 +312,12 @@ fn cancel(ctx: &Ctx, id: String) -> Done {
         return Err(ctx.unreachable("cancel needs a running daemon"));
     };
     let response = client::check(client::round_trip(&mut conn, Request::Cancel { id })?)?;
+    if !matches!(&response, Response::Applied { op, .. } if op == "cancel") {
+        return Err(Failure::new(
+            ExitCode::OutcomeUnknown,
+            "unexpected reply to cancel",
+        ));
+    }
     if ctx.json {
         ctx.print_json(&response)?;
     } else if let Response::Applied { detail, .. } = &response {
@@ -347,7 +369,7 @@ impl Stream<'_> {
         }
     }
 
-    fn next(&mut self, id: Option<&str>, observer: bool) -> Result<Option<Message>, Failure> {
+    fn next(&mut self, id: Option<&str>, token: Option<&str>) -> Result<Option<Message>, Failure> {
         match self {
             Self::Local(events) => events.next(),
             Self::Daemon {
@@ -355,24 +377,70 @@ impl Stream<'_> {
                 socket,
                 grace,
                 stdio,
-            } => loop {
-                match conn.recv_event(id.is_some(), observer) {
-                    Ok(Some(message)) => return Ok(Some(message)),
-                    Ok(None) => {}
-                    Err(error) if client::is_disconnect(&error) => {}
-                    Err(error) => {
-                        return Err(client::lost(&error));
+            } => {
+                if let Ok(Some(message)) = conn.recv() {
+                    return Ok(Some(message));
+                }
+                interrupt::check()?;
+                let request = match (token, id) {
+                    (Some(token), _) => Request::AttachSubmission {
+                        submission_token: token.to_owned(),
+                    },
+                    (None, Some(id)) => Request::Attach { id: id.to_owned() },
+                    _ => {
+                        return Err(Failure::new(
+                            ExitCode::OutcomeUnknown,
+                            "lost the daemon during attach",
+                        ));
+                    }
+                };
+                eprintln!(
+                    "aspc: {} lost the daemon; reattaching",
+                    id.unwrap_or("submission")
+                );
+                client::recover(
+                    conn,
+                    socket,
+                    request,
+                    *grace,
+                    stdio.as_ref().map(StdHandles::fds),
+                )
+                .map(Some)
+            }
+        }
+    }
+
+    fn cancel(
+        &mut self,
+        id: Option<&str>,
+        token: Option<&str>,
+    ) -> Result<Option<Message>, Failure> {
+        match self {
+            Self::Local(events) => {
+                let id =
+                    id.ok_or_else(|| Failure::new(ExitCode::Internal, "missing local request id"))?;
+                events.cancel(id.to_owned())?;
+                while let Some(message) = events.next()? {
+                    if matches!(message, Message::Response(Response::GateFinished { .. })) {
+                        return Ok(Some(message));
                     }
                 }
-                let Some(id) = id else {
-                    return Err(Failure::new(
-                        ExitCode::DaemonUnreachable,
-                        "daemon closed the connection before accepting the request",
-                    ));
+                Err(Failure::new(ExitCode::Internal, "missing local result"))
+            }
+            Self::Daemon {
+                conn,
+                socket,
+                grace,
+                ..
+            } => {
+                let token = token.ok_or_else(|| {
+                    Failure::new(ExitCode::OutcomeUnknown, "missing submission token")
+                })?;
+                let request = Request::CancelSubmission {
+                    submission_token: token.to_owned(),
                 };
-                eprintln!("aspc: {id} lost the daemon; reattaching");
-                *conn = client::reattach(socket, id, *grace, stdio.as_ref().map(StdHandles::fds))?;
-            },
+                client::recover(conn, socket, request, *grace, None).map(Some)
+            }
         }
     }
 
@@ -381,7 +449,7 @@ impl Stream<'_> {
             Self::Local(events) => client::check(local::control(events.engine, request)?),
             Self::Daemon { socket, .. } => match client::connect(socket)? {
                 Connect::Ready(mut conn) => client::check(client::round_trip(&mut conn, request)?),
-                Connect::Unreachable => Err(Failure::new(
+                Connect::Absent => Err(Failure::new(
                     ExitCode::DaemonUnreachable,
                     "daemon stopped answering",
                 )),
@@ -430,47 +498,25 @@ fn follow(
     stream: &mut Stream<'_>,
     options: &Follow,
     observer: bool,
-    submission: Option<&Message>,
+    token: Option<&str>,
 ) -> Done {
-    let submitted = match submission {
-        Some(Message::Request(Request::SubmitGate { id, .. } | Request::SubmitRun { id, .. })) => {
-            id.as_deref()
-        }
-        _ => None,
-    };
-    let started = jiff::Timestamp::now();
     let mut id: Option<String> = None;
     loop {
-        let next = stream.next(id.as_deref(), observer);
+        let mut next = stream.next(id.as_deref(), token);
         if let Some(signal) = interrupt::pending() {
             if observer {
                 return Ok(ExitCode::Command(128 + signal.as_raw()));
             }
-            let target = match &next {
-                Ok(Some(Message::Response(Response::Accepted { id, .. }))) => Some(id.as_str()),
-                Ok(Some(Message::Response(Response::Error { .. }))) => None,
-                _ => id.as_deref().or(submitted),
-            };
-            if let Some(target) = target {
-                let result = match stream {
-                    Stream::Local(events) => events.cancel(target.to_owned()),
-                    Stream::Daemon { socket, grace, .. } => client::cancel(socket, target, *grace),
-                };
-                if let Err(error) = &result {
-                    eprintln!("aspc: could not cancel {target}: {}", error.message);
+            match &next {
+                Ok(Some(Message::Response(
+                    Response::Error { .. }
+                    | Response::GateFinished { .. }
+                    | Response::RunFinished { .. },
+                ))) => {}
+                Ok(Some(Message::Response(Response::Accepted { id: accepted, .. }))) => {
+                    next = stream.cancel(Some(accepted), token);
                 }
-                if options.json_events && (ctx.json || options.report.is_some()) {
-                    let terminal = match &next {
-                        Ok(Some(Message::Response(Response::GateFinished { result, .. }))) => {
-                            Some((**result).clone())
-                        }
-                        _ => interrupted_gate(stream, target, submission, started, result.is_ok()),
-                    };
-                    if let Some(terminal) = terminal {
-                        return finish_gate(ctx, stream, terminal, options);
-                    }
-                }
-                return Ok(ExitCode::Command(128 + signal.as_raw()));
+                _ => next = stream.cancel(id.as_deref(), token),
             }
         }
         let Some(message) = next? else {
@@ -492,6 +538,17 @@ fn follow(
                 id = Some(accepted);
             }
             Response::Error { code, message } => {
+                if token.is_some()
+                    && (id.is_some()
+                        || (observer && code == "unknown_id")
+                        || matches!(
+                            code.as_str(),
+                            "internal" | "daemon_unreachable" | "outcome_unknown"
+                        ))
+                {
+                    return Err(Failure::new(ExitCode::OutcomeUnknown, message));
+                }
+                interrupt::check()?;
                 return Err(client::error_failure(&code, &message));
             }
             Response::GateFinished { result, .. } => {
@@ -526,57 +583,6 @@ fn follow(
                     eprintln!("{line}");
                 }
             }
-        }
-    }
-}
-
-fn interrupted_gate(
-    stream: &mut Stream<'_>,
-    id: &str,
-    submission: Option<&Message>,
-    started: jiff::Timestamp,
-    confirmed: bool,
-) -> Option<GateResult> {
-    match stream {
-        Stream::Local(events) => {
-            while let Ok(Some(message)) = events.next() {
-                if let Message::Response(Response::GateFinished { result, .. }) = message {
-                    return Some(*result);
-                }
-            }
-            None
-        }
-        Stream::Daemon { conn, .. } => {
-            if let Some(result) = conn.cancelled_gate() {
-                return Some(result);
-            }
-            let Message::Request(Request::SubmitGate { repo, gate, .. }) = submission? else {
-                return None;
-            };
-            eprintln!("aspc: no terminal event for {id}, reporting without step details");
-            let finished = jiff::Timestamp::now();
-            Some(GateResult {
-                proto: PROTOCOL,
-                id: id.to_owned(),
-                repo: repo.clone(),
-                gate: gate.clone(),
-                outcome: if confirmed {
-                    Outcome::Cancelled
-                } else {
-                    Outcome::Error
-                },
-                exit_code: if confirmed { 130 } else { 69 },
-                submitted_at: started.to_string(),
-                finished_at: finished.to_string(),
-                wall_ms: u64::try_from(finished.as_millisecond() - started.as_millisecond())
-                    .unwrap_or_default(),
-                waited_ms: 0,
-                steps: Vec::new(),
-                serial_proposals: Vec::new(),
-                serial_written: false,
-                lint: Vec::new(),
-                resource_interruptions: Vec::new(),
-            })
         }
     }
 }
@@ -862,8 +868,13 @@ pub fn decl_failure(error: &airspace_decl::DeclError) -> Failure {
     Failure::new(ExitCode::DeclInvalid, error.to_string())
 }
 
-fn submission_id(kind: RequestKind) -> String {
-    format!("{}-{}", WallIds.request_id(kind), std::process::id())
+fn submission_token(supplied: Option<String>) -> Result<String, Failure> {
+    if let Some(token) = supplied {
+        return Ok(token);
+    }
+    fs::read_to_string("/proc/sys/kernel/random/uuid")
+        .map(|uuid| uuid.trim().to_owned())
+        .map_err(|error| Failure::new(ExitCode::Internal, format!("submission token: {error}")))
 }
 
 fn gate(ctx: &Ctx, args: GateArgs) -> Done {
@@ -899,7 +910,8 @@ fn gate(ctx: &Ctx, args: GateArgs) -> Done {
         None => Vec::new(),
     };
     let request = Request::SubmitGate {
-        id: Some(submission_id(RequestKind::Gate)),
+        submission_token: Some(submission_token(args.submission.token)?),
+        id: None,
         repo: repo.to_string_lossy().into_owned(),
         gate: name,
         steps: args.steps,
@@ -931,16 +943,9 @@ fn gate(ctx: &Ctx, args: GateArgs) -> Done {
 }
 
 pub fn submit_streaming(ctx: &Ctx, request: Request, options: &Follow) -> Done {
-    match ctx.connect()? {
-        Connect::Ready(mut conn) => {
-            interrupt::check()?;
-            let message = Message::Request(request);
-            conn.send(&message).map_err(|error| client::lost(&error))?;
-            let mut stream = Stream::daemon(ctx, conn, None);
-            follow(ctx, &mut stream, options, false, Some(&message))
-        }
-        Connect::Unreachable => {
-            let mut engine = local::open_engine(&ctx.paths)?;
+    match local::backend(ctx)? {
+        Backend::Daemon(conn) => follow_daemon(ctx, conn, request, options, None),
+        Backend::Local(mut engine) => {
             interrupt::check()?;
             let mut stream = Stream::Local(local::submit(&mut engine, request)?);
             follow(ctx, &mut stream, options, false, None)
@@ -1030,7 +1035,9 @@ fn run(ctx: &Ctx, args: RunArgs) -> Done {
             parse_size(text).map_err(|error| Failure::usage(format!("--mem {text}: {error}")))
         })
         .transpose()?;
-    if env_var("AIRSPACE_JOB_ID").is_some_and(|value| !value.is_empty()) {
+    if args.submission.token.is_none()
+        && env_var("AIRSPACE_JOB_ID").is_some_and(|value| !value.is_empty())
+    {
         if ctx.no_local {
             ctx.connect()?;
         }
@@ -1038,10 +1045,10 @@ fn run(ctx: &Ctx, args: RunArgs) -> Done {
     }
     let conn = match ctx.connect()? {
         Connect::Ready(conn) => conn,
-        Connect::Unreachable if args.no_fallback => {
+        Connect::Absent if args.no_fallback => {
             return Err(ctx.unreachable("--no-fallback refuses to run the command unmanaged"));
         }
-        Connect::Unreachable => {
+        Connect::Absent => {
             eprintln!(
                 "aspc: no daemon at {}; running the command directly, unmanaged",
                 ctx.socket.display()
@@ -1068,33 +1075,64 @@ fn run(ctx: &Ctx, args: RunArgs) -> Done {
         label: args.label,
         fail_fast: args.fail_fast,
         preemptible: !args.no_preempt,
-        id: Some(args.id.unwrap_or_else(|| submission_id(RequestKind::Run))),
+        id: args.id,
+        submission_token: Some(submission_token(args.submission.token)?),
     };
-    follow_with_stdio(ctx, conn, &Message::Request(request), args.report)
-}
-
-fn follow_with_stdio(
-    ctx: &Ctx,
-    mut conn: Conn,
-    message: &Message,
-    report: Option<PathBuf>,
-) -> Done {
-    let stdio = StdHandles::new();
-    interrupt::check()?;
-    conn.send_with_stdio(message, stdio.fds())
-        .map_err(|error| client::lost(&error))?;
-    let mut stream = Stream::daemon(ctx, conn, Some(stdio));
     let options = Follow {
         json_events: false,
-        ..Follow::plain(PrintLogs::Failed, report)
+        ..Follow::plain(PrintLogs::Failed, args.report)
     };
-    follow(
-        ctx,
-        &mut stream,
-        &options,
-        matches!(message, Message::Request(Request::Attach { .. })),
-        Some(message),
-    )
+    follow_daemon(ctx, conn, request, &options, Some(StdHandles::new()))
+}
+
+fn follow_daemon(
+    ctx: &Ctx,
+    mut conn: Conn,
+    request: Request,
+    options: &Follow,
+    stdio: Option<StdHandles>,
+) -> Done {
+    let observer = matches!(
+        request,
+        Request::Attach { .. } | Request::AttachSubmission { .. }
+    );
+    let token = match &request {
+        Request::AttachSubmission { submission_token } => Some(submission_token.clone()),
+        _ => request.submission_token().map(str::to_owned),
+    };
+    request.validate().map_err(Failure::usage)?;
+    let message = Message::Request(request);
+    interrupt::check()?;
+    let sent = match &stdio {
+        Some(handles) => conn.send_with_stdio(&message, handles.fds()),
+        None => conn.send(&message),
+    };
+    let result = match sent {
+        Ok(()) => {
+            let mut stream = Stream::daemon(ctx, conn, stdio);
+            follow(ctx, &mut stream, options, observer, token.as_deref())
+        }
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            Err(Failure::usage(error.to_string()))
+        }
+        Err(error) => Err(client::lost(&error)),
+    };
+    if let Err(error) = &result
+        && error.code == ExitCode::OutcomeUnknown
+        && let Some(token) = token
+    {
+        eprintln!("SUBMISSION_TOKEN={token}");
+        if let Some(path) = &options.report {
+            let unknown = serde_json::json!({
+                "type": "outcome_unknown", "proto": PROTOCOL,
+                "submission_token": token, "exit_code": ExitCode::OutcomeUnknown.code(),
+            });
+            if let Err(error) = write_report(path, &unknown) {
+                eprintln!("aspc: {}", error.message);
+            }
+        }
+    }
+    result
 }
 
 fn run_direct(ctx: &Ctx, command: &[String], report: Option<&Path>) -> Done {
@@ -1138,7 +1176,9 @@ fn run_direct(ctx: &Ctx, command: &[String], report: Option<&Path>) -> Done {
     if let Some(report) = report {
         write_report(report, &result)?;
     }
-    Ok(if exit_code == 0 {
+    Ok(if interrupted.is_some() {
+        ExitCode::Cancelled
+    } else if exit_code == 0 {
         ExitCode::Success
     } else {
         ExitCode::Command(exit_code)
@@ -1154,19 +1194,25 @@ fn spawn_failure(program: &str, error: &io::Error) -> Failure {
     Failure::new(code, format!("{program}: {error}"))
 }
 
-fn attach(ctx: &Ctx, id: &str, report: Option<PathBuf>) -> Done {
-    let Connect::Ready(mut conn) = ctx.connect()? else {
+fn attach(ctx: &Ctx, args: cli::AttachArgs) -> Done {
+    let Connect::Ready(conn) = ctx.connect()? else {
         return Err(ctx.unreachable("attach needs a running daemon"));
     };
-    let message = Message::Request(Request::Attach { id: id.to_owned() });
-    if id.starts_with("r-") {
-        return follow_with_stdio(ctx, conn, &message, report);
-    }
-    conn.send(&message).map_err(|error| client::lost(&error))?;
-    let mut stream = Stream::daemon(ctx, conn, None);
+    let (request, stdio, json_events) = if let Some(submission_token) = args.submission_token {
+        (
+            Request::AttachSubmission { submission_token },
+            Some(StdHandles::new()),
+            true,
+        )
+    } else {
+        let id = args.id.unwrap();
+        let run = id.starts_with("r-");
+        (Request::Attach { id }, run.then(StdHandles::new), !run)
+    };
     let options = Follow {
         serial: SerialWrite::Unclaimed,
-        ..Follow::plain(PrintLogs::Failed, report)
+        json_events,
+        ..Follow::plain(PrintLogs::Failed, args.report)
     };
-    follow(ctx, &mut stream, &options, true, None)
+    follow_daemon(ctx, conn, request, &options, stdio)
 }

@@ -56,6 +56,7 @@ pub fn serial(ctx: &Ctx, command: SerialCommand) -> Done {
             unit,
         },
         SerialCommand::Prove {
+            submission,
             step,
             unit,
             runs,
@@ -70,6 +71,7 @@ pub fn serial(ctx: &Ctx, command: SerialCommand) -> Done {
                 return Err(Failure::usage("--runs must be at least 1"));
             }
             let request = Request::SerialProve {
+                submission_token: Some(crate::submission_token(submission.token)?),
                 repo: repo_text(&repo)?,
                 step,
                 unit,

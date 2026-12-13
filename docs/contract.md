@@ -60,7 +60,7 @@ RFC 3339 timestamp.
 Use `--no-local` before or after the verb, ahead of any `-- CMD`, to require a daemon.
 It applies to `status` (including `--line`), `queue`, `why`, `doctor`, `profile`, `serial`,
 `cancel`, `attach`, `hold`, `release`, `limit`, `config set`, `dashboard token`, `top`, `version`,
-`run`, `gate` and `repro`, including all subcommands. If no daemon answers, stdout stays
+`run`, `gate` and `repro`, including all subcommands. If the socket is absent or refuses the connection, stdout stays
 empty and the command exits 69 with these two lines on stderr, even with `--json`.
 
 ```text
@@ -76,7 +76,7 @@ running a command directly. The state directory stays unchanged. Local-only comm
 |---|---|---|
 | run | `aspc run [--threads N or A..B] [--mem SIZE] [--label TEXT] [--fail-fast] [--id ID] [--no-preempt] [--no-fallback] [--report FILE] -- CMD ARGS...` | Queues CMD as one job, runs it with the caller's cwd, environment and stdio when admitted, exits with its status. |
 | gate | `aspc gate [NAME] [--repo DIR] [--step ID]... [--base REV] [--env K=V]... [--env-file FILE] [--fail-fast] [--deadline DUR] [--guard write or report or off] [--print-logs failed or all or none] [--label TEXT] [--client NAME] [--no-local] [--report FILE] [-- CMD ARGS...]` | Runs gate NAME of the repo's `airspace.toml`. CMD is the fallback single step used when the repo has no `airspace.toml` or does not declare NAME. |
-| attach | `aspc attach ID [--report FILE]` | Re-attaches to a queued, running or finished request; same output and exit codes as the original verb. A `run` request re-attaches with the new caller's stdio. |
+| attach | `aspc attach (ID or --submission-token TOKEN) [--report FILE]` | Re-attaches to a queued, running or finished request; same output and exit codes as the original verb. A `run` request re-attaches with the new caller's stdio. |
 | cancel | `aspc cancel ID` | Cancels a request; running jobs are stopped. |
 | status | `aspc status [--line]` | Host use, active profile, holds, enforcement, memory-model mode, running jobs, queue summary, serial-lane entries of the repo at cwd, daemon and client versions. `--line` prints the one-line segment (see Terminal output). |
 | queue | `aspc queue` | Ordered queue: position, id, kind, repo, step, shard, waiting since, reason. |
@@ -99,11 +99,20 @@ running a command directly. The state directory stays unchanged. Local-only comm
 
 `aspc gate` with no NAME uses the gate named `default`, else the only declared gate, else exits 64.
 A gate runs its listed steps plus every step they transitively `need`; `--step` narrows to those
-steps and their needs. When the daemon is unreachable, `aspc gate` runs the engine in-process
-(advisory enforcement, same state directory); if another in-process engine holds the lock it waits
-and reports the wait reason `engine_busy`. `--no-local` exits 69 instead. When the daemon is
-unreachable, `aspc run` runs CMD directly and unmanaged with a one-line stderr note; `--no-fallback`
-exits 69 instead.
+steps and their needs. Only a missing socket or a refused connection permits fallback.
+In that case, `aspc gate` runs the engine in-process (advisory enforcement, same state directory).
+If the lock is busy it reports `engine_busy` and retries the daemon before each local attempt.
+`aspc run` runs CMD directly and unmanaged with a one-line stderr note.
+`--no-local` and the run option `--no-fallback` refuse fallback with exit 69.
+
+Every `run`, `gate`, `repro` and `serial prove` submission gets a fresh UUID by default.
+To make retries safe across client restarts, supply `--submission-token TOKEN` on the first
+attempt and reuse it for that same submission only. This option requires a daemon.
+Use 1–128 ASCII letters, digits, underscores or hyphens. The token identifies the original
+request in that state directory even after daemon restart. A repeat follows the existing
+request, including its retained result. Expiry does not free the token for a new job.
+Use `aspc attach --submission-token TOKEN` to follow without submitting anything.
+A run's `--id` is independent of the token. A fresh token cannot claim an existing id.
 
 `--fail-fast`: if the request cannot start at once, print its id and exit 75. The request stays
 queued in that engine. A gate keeps running in the daemon when admitted and its result is kept for
@@ -113,18 +122,18 @@ waits `ready_hold` (2 min) for `aspc attach ID` to supply stdio before it expire
 (for example killed by its own timeout) leaves its request detached; a detached waiting request not
 re-attached within `client_grace` (30 s) is cancelled.
 
-SIGINT and SIGTERM cancel the request submitted by `aspc run` or `aspc gate`, even while
-queued or provisioning. A signal during hello stops the client before submission or fallback.
-The client supplies a request id so it can cancel even if the acceptance reply is lost. If
-the daemon replies with a different id, the accepted id takes precedence. Cancellation uses
-a separate connection and retries transport failures for up to `queue.client_grace` (30 s by
-default). Zero grace gives one bounded attempt. An unconfirmed cancellation names the
-request on stderr. In-process gates drive cleanup before exiting.
+SIGINT and SIGTERM cancel a submission even while queued or provisioning. A signal during
+hello stops the client before submission or fallback. The client cancels by submission
+token on a separate connection and waits for the terminal result. A rejected request
+cannot cancel the owner of a reused `--id`. In-process gates drive cleanup before exiting.
+After a disconnect the client retries attachment or cancellation for `queue.client_grace`
+(30 s by default). Zero grace allows one attempt. A connected daemon
+can take longer to answer. A lost acceptance never triggers resubmission.
 Direct runs keep interactive input available to the foreground command. Ctrl-C cancels the run
 even when the command ignores SIGINT or catches it and exits successfully. The report records
 `cancelled`. The entire child process group gets up to `stop.grace` to exit before SIGKILL,
 including descendants still running after their group leader exits. An interrupted `aspc attach` only disconnects.
-The client exits 130 for SIGINT or 143 for SIGTERM. A normal `--fail-fast` exit of 75 does
+A confirmed cancellation exits 130 for SIGINT or 143 for SIGTERM. A normal `--fail-fast` exit of 75 does
 not send a cancellation.
 
 After an engine restart, adopted jobs finish normally. Work that would require a fresh launch
@@ -132,10 +141,10 @@ After an engine restart, adopted jobs finish normally. Work that would require a
 reason asking the caller to resubmit. A run reports `error` (70) with an optional `reason` field.
 A gate records an `environment` resource interruption (71 when no test failed). An interrupted
 prove leaves the serial entry unchanged. Attach returns the recorded result. Resubmit with a
-fresh id. A later in-process invocation also counts as a restart. Repro can reconstruct a
+fresh id and token. A later in-process invocation also counts as a restart. Repro can reconstruct a
 shard that used only scheduler-generated variables.
 
-By default when no daemon answers, `profile`, `config set`, `dashboard token` and the `serial` edits act on
+When fallback is permitted, `profile`, `config set`, `dashboard token` and the `serial` edits act on
 the files directly (machine.toml, the state directory, `airspace.serial.toml`) and say so in one
 stderr line; `serial prove` and `repro` run in-process like `gate`; `hold`, `release` and `limit`
 exit 69 because they need a running daemon. With no daemon, `aspc status --line` prints
@@ -148,16 +157,18 @@ exit 69 because they need a running daemon. With no daemon, `aspc status --line`
 | 1 | `gate_failed`, `lint_failed`, `prove_failed`, `doctor_failed`, `too_late` | A test or build failure, lint errors, a failed prove, a failed doctor check, or a cancel or limit that arrived after the request finished. |
 | 64 | `usage`, `unknown_id`, `unknown_profile` | Bad arguments, unknown gate or step, an id the daemon does not know, or a profile machine.toml does not define. The daemon error code `bad_request` maps to `usage`. |
 | 65 | `decl_invalid` | `airspace.toml`, `airspace.serial.toml` or `machine.toml` failed validation. |
-| 69 | `daemon_unreachable` | No daemon and the fallback was refused. |
+| 69 | `daemon_unreachable` | Connection or hello failed before the operation was sent. No local work ran. |
 | 70 | `internal` | An airspace bug, an unreadable state directory, or a daemon error code with no explicit CLI mapping, including `forbidden` and `token_required` (see the note below). |
 | 71 | `resource_interrupted` | The gate failed only through resource interruptions (a memory cap hit twice, a setup hook failure), never through a test failure. |
+| 72 | `outcome_unknown` | Connection lost after hello. The operation may have taken effect. |
 | 75 | `queued` | `--fail-fast` and the request could not start; the id is on stdout. |
 | 76 | `preempted` | A `run` job was stopped for host pressure; it is not re-run. |
-| 78 | `version_skew` | The daemon speaks a protocol range that excludes the client's. |
+| 78 | `version_skew` | Incompatible protocol or missing submission token capability. Upgrade airspace and restart airspaced. |
 | 124 | `deadline` | `--deadline` passed; the gate was cancelled. |
 | 125, 126, 127 | `spawn_failed`, `not_executable`, `not_found` | `run` could not start CMD. |
-| 128+N | — | CMD died from signal N, or SIGINT or SIGTERM interrupted run, gate or attach. |
-| 130 | `cancelled` | Cancelled by SIGINT or `aspc cancel`. |
+| 128+N | — | CMD died from signal N, or a signal interrupted an observer. |
+| 130, 143 | `not_submitted` | SIGINT or SIGTERM before submission or on confirmed rejection. |
+| 130, 143 | `cancelled` | The job ended cancelled. SIGTERM to the submitting CLI gives 143. |
 
 For `aspc run`, any other code is CMD's own status; a caller that must tell CMD's 75 from airspace's
 75 passes `--report FILE` and reads `outcome`.
@@ -197,33 +208,49 @@ Human progress goes to stderr as `aspc: <id> queued — position N of M, waiting
 full log of each failed shard follows on stderr under a line
 `=== airspace <step> shard i/n (<k> units) ===`.
 
-An interrupted gate also replaces `--report` and prints a terminal `gate_result` with `--json`.
-The process exits 130 or 143 according to the signal. The gate result uses the scheduler's
-cancellation code 130. If the terminal event is unavailable a second after cancellation,
-the client warns and reports client-observed times, zero wait and no step details. This
-summary says `cancelled` only for acknowledged cancellation, otherwise `error` (69).
+After confirmed cancellation the usual terminal report replaces `--report`. A daemon
+cancellation records `outcome: "cancelled"` and `exit_code: 130` for either signal.
+A gate with `--json` prints the same terminal document. If the job finished before
+cancellation, the actual result wins.
+
+On exit 72, check the final stderr line `ERROR_CODE=outcome_unknown` to distinguish a
+transport failure from CMD exiting 72. For a submission, stderr also carries a separate
+`SUBMISSION_TOKEN=<token>` line. No terminal result or token is printed on stdout.
+Earlier progress events or CMD output may already have been written. A requested report
+is replaced with `{"type":"outcome_unknown","proto":1,"submission_token":"…","exit_code":72}`.
+Use the token to reattach. An unresolved token lookup also returns 72. A control such as `cancel ID` has no submission token.
+Exit 69 and `not_submitted` leave any existing report untouched. They describe only
+the current attempt. A prior attempt with the same token could still be running.
 
 ## Socket protocol (JSON lines, protocol 1)
-- The CLI allows one second each for hello and a request with its reply or acceptance.
-  Following an accepted job has no transport deadline. With `--no-local` a timeout or lost
-  reply returns 69 (`daemon_unreachable`) with empty stdout. Status-line and board queries
-  retain their shorter budget.
+- The CLI allows one second total for connect and hello. Once connected it never falls
+  back locally. An unanswered hello returns 69 with empty stdout. After hello it waits
+  for the operation's reply, including acceptance and terminal events. The optional
+  status segment and live board keep their short refresh budget when rendering offline.
 - Framing: UTF-8, one JSON object per line ending in `\n`, at most 1 MiB per line. Every message has
   `"type"`. A connection carries one hello exchange and then exactly one request; the server
   answers, streams events for streaming requests until a terminal event, then closes.
 - Hello: client sends `{"type":"hello","proto":1,"client":"aspc","client_version":"0.1.0"}`; server
-  answers `{"type":"hello","proto":1,"min_proto":1,"server_version":"0.1.0","pid":1234}`. If the
+  answers `{"type":"hello","proto":1,"min_proto":1,"submission_tokens":true,"server_version":"0.1.0","pid":1234}`. If the
   client's `proto` is outside `[min_proto, proto]` the server sends
   `{"type":"error","code":"version_skew","message":"…"}` and closes; `aspc` exits 78. Equal protocols
-  with different versions are allowed; `status` and `doctor` report the difference.
+  with different versions are allowed. The CLI requires `submission_tokens: true` before
+  sending an operation. Older protocol 1 clients ignore the capability and may omit tokens.
 - Requests:
-  - `{"type":"submit_run","argv":["cargo","test"],"cwd":"/abs","env":{"K":"V"},"threads":{"min":1,"max":8},"mem_bytes":null,"label":null,"fail_fast":false,"preemptible":true,"id":null}`
+  - Each of `submit_run`, `submit_gate`, `submit_repro` and `serial_prove` takes a
+    `submission_token` string. The ledger stores it alongside the request id.
+    `{"type":"attach_submission","submission_token":"…"}` streams the existing request.
+    It can carry three descriptors for run stdio. Gates ignore those descriptors.
+    `{"type":"cancel_submission","submission_token":"…"}` returns the terminal
+    `run_finished` or `gate_finished` event, or an error. Both operations are socket-only.
+    An unknown token returns `unknown_id`. A racing submission may still be pending.
+    Remote `serial_prove` requests must omit the socket-only submission token.
+  - `{"type":"submit_run","submission_token":"…","argv":["cargo","test"],"cwd":"/abs","env":{"K":"V"},"threads":{"min":1,"max":8},"mem_bytes":null,"label":null,"fail_fast":false,"preemptible":true,"id":null}`
     sent with exactly three file descriptors (stdin, stdout, stderr) as SCM_RIGHTS ancillary data on
     the same `sendmsg` (SCM_RIGHTS is the Unix mechanism for passing open file descriptors over a socket).
-  - `{"type":"submit_gate","id":"g-20261210T175305-0001-500","repo":"/abs","gate":"unit","steps":[],"base":null,"env":{},"fallback_argv":null,"fail_fast":false,"deadline_ms":null,"guard":"write","label":null,"client":"dp"}`
+  - `{"type":"submit_gate","submission_token":"…","repo":"/abs","gate":"unit","steps":[],"base":null,"env":{},"fallback_argv":null,"fail_fast":false,"deadline_ms":null,"guard":"write","label":null,"client":"dp"}`
     The optional `id` on gate submissions must be an unused `g-` id. Omitting it lets the daemon
-    assign one. Upgrade the daemon before using a new CLI with older daemons that reject
-    unknown fields.
+    assign one.
   - `{"type":"attach","id":"…"}` (with three descriptors when the id is a `run` request),
     `{"type":"cancel","id":"…"}`, `{"type":"status"}`, `{"type":"queue"}`, `{"type":"why","id":"…"}`,
     `{"type":"doctor"}`.

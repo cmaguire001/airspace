@@ -381,6 +381,7 @@ fn serial_prove_requires_all_runs_and_names_only_failed_seeds() {
         );
         let id = engine
             .submit_prove(Request::SerialProve {
+                submission_token: None,
                 repo: repo.clone(),
                 step: "unit".into(),
                 unit: "one.case".into(),

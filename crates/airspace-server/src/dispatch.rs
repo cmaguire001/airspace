@@ -136,11 +136,24 @@ fn serve(
     stdio: Option<Stdio>,
 ) -> Result<(Receiver<Message>, Option<RequestId>), EngineError> {
     let (id, stdio) = match request {
+        Request::Cancel { .. } | Request::CancelSubmission { .. } => {
+            return Ok((engine.cancel_and_wait(request, caller)?, None));
+        }
+        Request::AttachSubmission { submission_token } => {
+            let id = engine
+                .submission_id(&submission_token)
+                .ok_or(EngineError::UnknownId(RequestId(submission_token)))?;
+            let stdio = stdio.filter(|_| engine.is_run(&id));
+            (id, stdio)
+        }
         Request::SubmitRun { .. } => {
             let stdio = stdio.ok_or_else(|| {
                 EngineError::BadRequest("submit_run requires three descriptors".into())
             })?;
-            (engine.submit_run(request, stdio)?, None)
+            match engine.existing_submission(&request) {
+                Some(id) => (id, Some(stdio)),
+                None => (engine.submit_run(request, stdio)?, None),
+            }
         }
         Request::SubmitGate { .. } => (engine.submit_gate(request)?, None),
         Request::SerialProve { .. } => (engine.submit_prove_as(request, caller)?, None),
@@ -204,7 +217,9 @@ impl EngineHandle {
                     "hello is only valid as a connection's first line",
                 );
             }
-            Request::SubmitRun { .. } | Request::Attach { .. } => {}
+            Request::SubmitRun { .. }
+            | Request::Attach { .. }
+            | Request::AttachSubmission { .. } => {}
             _ if stdio.is_some() => {
                 return refused(
                     "bad_request",

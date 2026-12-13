@@ -49,6 +49,7 @@ pub(crate) struct RequestState {
     pub(crate) result: Option<RequestResult>,
     pub(crate) gate: Option<Box<Gate>>,
     pub(crate) cancellation: Option<StopReason>,
+    cancel_waiters: Vec<(Sender<Message>, Option<Response>)>,
     pub(crate) expired: bool,
     proposals: ProposalState,
 }
@@ -170,12 +171,31 @@ fn terminal(result: &RequestResult) -> Response {
 }
 
 impl Engine {
+    pub fn submission_id(&self, token: &str) -> Option<RequestId> {
+        self.submissions.get(token).cloned()
+    }
+
+    pub fn existing_submission(&self, request: &Request) -> Option<RequestId> {
+        request
+            .submission_token()
+            .and_then(|token| self.submission_id(token))
+    }
+
+    pub fn is_run(&self, id: &RequestId) -> bool {
+        self.requests
+            .get(id)
+            .is_some_and(|state| matches!(state.request, Request::SubmitRun { .. }))
+    }
+
     pub fn submit_run(&mut self, request: Request, stdio: Stdio) -> Result<RequestId, EngineError> {
         self.refresh_time();
         request.validate().map_err(bad)?;
         let Request::SubmitRun { id, argv, cwd, .. } = &request else {
             return Err(bad("expected submit_run"));
         };
+        if let Some(id) = self.existing_submission(&request) {
+            return Ok(id);
+        }
         if argv.first().is_none_or(String::is_empty)
             || argv.iter().any(|arg| arg.contains('\0'))
             || !Path::new(cwd).is_absolute()
@@ -240,6 +260,9 @@ impl Engine {
         if runs > MAX_PROVE_RUNS {
             return Err(bad(format!("prove allows at most {MAX_PROVE_RUNS} runs")));
         }
+        if let Some(id) = self.existing_submission(&request) {
+            return Ok(id);
+        }
         let id = self.submit_planned(request)?;
         self.audit("serial_prove", caller)?;
         Ok(id)
@@ -254,6 +277,10 @@ impl Engine {
 
     fn submit_planned(&mut self, request: Request) -> Result<RequestId, EngineError> {
         self.refresh_time();
+        request.validate().map_err(bad)?;
+        if let Some(id) = self.existing_submission(&request) {
+            return Ok(id);
+        }
         let id = if let Request::SubmitGate { id: Some(id), .. } = &request {
             if !id.starts_with("g-") || !safe_component(id) {
                 return Err(bad("invalid gate request id"));
@@ -328,6 +355,9 @@ impl Engine {
             self.recent_repos
                 .insert(gate.repo.to_string_lossy().into_owned(), submitted);
         }
+        if let Some(token) = request.submission_token() {
+            self.submissions.insert(token.to_owned(), id.clone());
+        }
         self.used_ids.insert(id.clone());
         self.requests.insert(
             id,
@@ -351,6 +381,7 @@ impl Engine {
                 result: None,
                 gate: gate.map(Box::new),
                 cancellation: None,
+                cancel_waiters: Vec::new(),
                 expired: false,
                 proposals: ProposalState::AwaitingClient,
             },
@@ -918,6 +949,42 @@ impl Engine {
         Ok(())
     }
 
+    pub fn cancel_and_wait(
+        &mut self,
+        request: Request,
+        caller: CallerKind,
+    ) -> Result<Receiver<Message>, EngineError> {
+        let (id, reply) = match request {
+            Request::Cancel { ref id } => {
+                let id = RequestId(id.clone());
+                let Message::Response(reply) = self.control(Message::Request(request), caller)?
+                else {
+                    unreachable!()
+                };
+                (id, Some(reply))
+            }
+            Request::CancelSubmission { submission_token } if caller == CallerKind::Local => {
+                let id = self
+                    .submission_id(&submission_token)
+                    .ok_or(EngineError::UnknownId(RequestId(submission_token)))?;
+                match self.cancel_as(&id, caller) {
+                    Ok(()) | Err(EngineError::TooLate(_)) => {}
+                    Err(error) => return Err(error),
+                }
+                (id, None)
+            }
+            _ => return Err(bad("expected a cancellation")),
+        };
+        let (send, receive) = mpsc::channel();
+        let state = self.requests.get_mut(&id).unwrap();
+        if let Some(result) = &state.result {
+            let _ = send.send(Message::Response(reply.unwrap_or_else(|| terminal(result))));
+        } else {
+            state.cancel_waiters.push((send, reply));
+        }
+        Ok(receive)
+    }
+
     pub fn cancelling(&self, id: &RequestId) -> bool {
         self.requests.get(id).is_some_and(|request| {
             request.cancellation.is_some() && (request.result.is_none() || !self.hooks.is_empty())
@@ -1203,6 +1270,11 @@ impl Engine {
             result: result.clone(),
         })?;
         let request = self.requests.get_mut(id).unwrap();
+        for (sender, reply) in request.cancel_waiters.drain(..) {
+            let _ = sender.send(Message::Response(
+                reply.unwrap_or_else(|| terminal(&result)),
+            ));
+        }
         request.result = Some(result);
         request.finished = Some(self.time.wall);
         request.stdio = None;

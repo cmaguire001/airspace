@@ -99,11 +99,7 @@ default = ["unit"]
     assert_eq!(original.env["LITERAL"], "value");
     assert_eq!(original.env["AIRSPACE_PORT_BASE_WEB"], "21001");
     assert_eq!(original.env["AIRSPACE_PORT_COUNT"], "2");
-    let manifest = sim
-        .state
-        .join("runs")
-        .join(id.as_str())
-        .join("manifest.json");
+    let manifest = sim.state.join(format!("runs/{id}/manifest.json"));
     let json: serde_json::Value = serde_json::from_slice(&fs::read(manifest).unwrap()).unwrap();
     assert_eq!(
         json["shards"][0]["units"],
@@ -120,6 +116,7 @@ default = ["unit"]
     sim.ports.release(21000);
     sim.ports.occupy(21002);
     let request = |id: &RequestId, shard| Request::SubmitRepro {
+        submission_token: None,
         id: id.to_string(),
         step: None,
         shard,

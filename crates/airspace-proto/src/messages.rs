@@ -62,6 +62,8 @@ pub enum Request {
         client_version: String,
     },
     SubmitRun {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        submission_token: Option<String>,
         argv: Vec<String>,
         cwd: String,
         env: BTreeMap<String, String>,
@@ -75,6 +77,8 @@ pub enum Request {
     },
     SubmitGate {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        submission_token: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
         repo: String,
         gate: String,
@@ -87,6 +91,12 @@ pub enum Request {
         guard: Guard,
         label: Option<String>,
         client: Option<String>,
+    },
+    AttachSubmission {
+        submission_token: String,
+    },
+    CancelSubmission {
+        submission_token: String,
     },
     Attach {
         id: String,
@@ -146,6 +156,8 @@ pub enum Request {
         unit: String,
     },
     SerialProve {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        submission_token: Option<String>,
         repo: String,
         step: String,
         unit: String,
@@ -155,6 +167,8 @@ pub enum Request {
         client: Option<String>,
     },
     SubmitRepro {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        submission_token: Option<String>,
         id: String,
         step: Option<String>,
         shard: u32,
@@ -185,7 +199,39 @@ pub enum Request {
 pub const MAX_LOG_BYTES: u32 = 524_288;
 
 impl Request {
+    pub fn submission_token(&self) -> Option<&str> {
+        match self {
+            Self::SubmitRun {
+                submission_token, ..
+            }
+            | Self::SubmitGate {
+                submission_token, ..
+            }
+            | Self::SerialProve {
+                submission_token, ..
+            }
+            | Self::SubmitRepro {
+                submission_token, ..
+            } => submission_token.as_deref(),
+            _ => None,
+        }
+    }
+
     pub fn validate(&self) -> Result<(), &'static str> {
+        let token = match self {
+            Self::AttachSubmission { submission_token }
+            | Self::CancelSubmission { submission_token } => Some(submission_token.as_str()),
+            _ => self.submission_token(),
+        };
+        if let Some(token) = token
+            && (token.is_empty()
+                || token.len() > 128
+                || !token
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c)))
+        {
+            return Err("invalid submission token");
+        }
         match self {
             Self::SubmitRun { threads, .. } if threads.min == 0 || threads.min > threads.max => {
                 Err("thread range requires 1 <= min <= max")
@@ -219,6 +265,7 @@ pub fn is_write(message: &Message) -> bool {
         Message::Request(
             Request::SubmitRun { .. }
                 | Request::SubmitGate { .. }
+                | Request::CancelSubmission { .. }
                 | Request::Cancel { .. }
                 | Request::ProfileUse { .. }
                 | Request::HoldStarts { .. }
@@ -246,6 +293,12 @@ pub fn remote_allowed(message: &Message) -> bool {
         | Request::SubmitRun { .. }
         | Request::SubmitGate { .. }
         | Request::SubmitRepro { .. }
+        | Request::SerialProve {
+            submission_token: Some(_),
+            ..
+        }
+        | Request::AttachSubmission { .. }
+        | Request::CancelSubmission { .. }
         | Request::Attach { .. }
         | Request::DashboardToken { .. } => false,
         Request::ConfigSet { key, .. } => {
@@ -286,6 +339,8 @@ pub enum Response {
     Hello {
         proto: u32,
         min_proto: u32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        submission_tokens: bool,
         server_version: String,
         pid: u32,
     },

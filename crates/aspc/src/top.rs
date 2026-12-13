@@ -8,7 +8,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::{Errno, read};
 use rustix::termios::{OptionalActions, Termios, tcgetattr, tcgetwinsize, tcsetattr};
 
-use crate::render::{STATUS_BUDGET, read_status, status_config};
+use crate::render::{STATUS_BUDGET, read_status, required_status, status_config};
 use crate::{Ctx, Done, Failure};
 
 const DEFAULT_WIDTH: usize = 120;
@@ -23,10 +23,7 @@ pub fn top(ctx: &Ctx, interval: &str, once: bool) -> Done {
     }
     let stdout = io::stdout();
     let first = if ctx.no_local {
-        Some(
-            read_status(&ctx.socket, Instant::now() + STATUS_BUDGET)
-                .map_err(|_| ctx.local_refused())?,
-        )
+        Some(required_status(ctx)?)
     } else {
         None
     };

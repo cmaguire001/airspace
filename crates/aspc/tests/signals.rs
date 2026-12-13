@@ -52,12 +52,7 @@ fn accept(listener: &UnixListener) -> (UnixStream, Request) {
     ));
     write_line(
         &mut stream,
-        &Message::Response(Response::Hello {
-            proto: 1,
-            min_proto: 1,
-            server_version: env!("CARGO_PKG_VERSION").into(),
-            pid: 1,
-        }),
+        &airspace_proto::server_hello(1, env!("CARGO_PKG_VERSION"), 1),
     )
     .unwrap();
     let Some(Message::Request(request)) = read_line(&mut reader).unwrap() else {
@@ -93,7 +88,7 @@ fn interrupt_stream(verb: &str, state: AcceptedState, signal: Signal, before_acc
     let mut child = launch(dir.path(), &args);
     let (mut stream, request) = accept(&socket);
     assert!(matches!(
-        (verb, request),
+        (verb, &request),
         ("run", Request::SubmitRun { .. })
             | ("gate", Request::SubmitGate { .. })
             | ("attach", Request::Attach { .. })
@@ -113,16 +108,7 @@ fn interrupt_stream(verb: &str, state: AcceptedState, signal: Signal, before_acc
         write_line(&mut stream, &accepted).unwrap();
     }
     if verb != "attach" {
-        let (mut control, cancel) = accept(&socket);
-        assert_eq!(cancel, Request::Cancel { id: id.into() });
-        write_line(
-            &mut control,
-            &Message::Response(Response::Applied {
-                op: "cancel".into(),
-                detail: "cancelled".into(),
-            }),
-        )
-        .unwrap();
+        cancellation(&socket, &request, id);
     }
     wait(&mut child, signal);
     socket.set_nonblocking(true).unwrap();
@@ -144,7 +130,7 @@ fn both_signals_cancel_queued_and_running_submissions() {
 }
 
 #[test]
-fn interruption_before_acceptance_waits_for_the_assigned_id() {
+fn interruption_before_acceptance_uses_the_submission_token() {
     for verb in ["run", "gate"] {
         interrupt_stream(verb, AcceptedState::Queued, Signal::TERM, true);
     }
@@ -400,43 +386,54 @@ fn signal_during_hello_never_submits_or_falls_back() {
         assert!(matches!(read_line(&mut reader), Ok(None)));
         wait(&mut child, Signal::TERM);
         assert!(!path.join("unwanted").exists() && !path.join("state").exists());
+        let output = child.wait_with_output().unwrap();
+        assert!(String::from_utf8_lossy(&output.stderr).contains("ERROR_CODE=not_submitted"));
     }
 }
 
-fn cancellation(listener: &UnixListener, expected: &str) {
+fn cancellation(listener: &UnixListener, submitted: &Request, id: &str) {
     let (mut stream, request) = accept(listener);
     assert_eq!(
         request,
-        Request::Cancel {
-            id: expected.into()
+        Request::CancelSubmission {
+            submission_token: submitted.submission_token().unwrap().to_owned(),
         }
     );
-    write_line(
-        &mut stream,
-        &Message::Response(Response::Applied {
-            op: "cancel".into(),
-            detail: "cancelled".into(),
-        }),
-    )
-    .unwrap();
+    let response = if id.starts_with("g-") {
+        Response::GateFinished {
+            id: id.into(),
+            result: serde_json::from_value(serde_json::json!({
+                "type":"gate_result", "id":id, "repo":"/repo", "gate":"default", "proto":1,
+                "outcome":"cancelled","exit_code":130,"submitted_at":"2026-01-01T00:00:00Z","finished_at":"2026-01-01T00:00:01Z",
+                "wall_ms":1000,"waited_ms":0,"steps":[],"lint":[],"serial_proposals":[],"serial_written":false,"resource_interruptions":[]
+            })).unwrap(),
+        }
+    } else {
+        Response::RunFinished {
+            id: id.into(),
+            reason: None,
+            outcome: airspace_proto::Outcome::Cancelled,
+            exit_code: 130,
+            waited_ms: 0,
+            wall_ms: 1,
+            peak_bytes: 0,
+        }
+    };
+    write_line(&mut stream, &Message::Response(response)).unwrap();
 }
 
 #[test]
-fn lost_acceptance_still_cancels_the_submission_id() {
-    for verb in ["run", "gate"] {
+fn lost_acceptance_still_cancels_the_submission_token() {
+    for (verb, id) in [("run", "r-owner"), ("gate", "g-owner")] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path();
         let socket = UnixListener::bind(path.join("sock")).unwrap();
         let mut child = launch(path, &[verb, "--", "true"]);
         let (stream, request) = accept(&socket);
-        let json = serde_json::to_value(request).unwrap();
         kill_process(Pid::from_child(&child), Signal::TERM).unwrap();
         std::thread::sleep(Duration::from_millis(40));
         drop(stream);
-        cancellation(
-            &socket,
-            json["id"].as_str().expect("submission must have an id"),
-        );
+        cancellation(&socket, &request, id);
         wait(&mut child, Signal::TERM);
     }
 }
@@ -451,8 +448,9 @@ fn interrupted_restart(recover: bool) {
     )
     .unwrap();
     let socket = UnixListener::bind(path.join("sock")).unwrap();
-    let mut child = launch(path, &["run", "--", "true"]);
-    let (mut stream, _) = accept(&socket);
+    fs::write(path.join("report"), "{}").unwrap();
+    let mut child = launch(path, &["run", "--report", "report", "--", "true"]);
+    let (mut stream, request) = accept(&socket);
     write_line(
         &mut stream,
         &Message::Response(Response::Accepted {
@@ -469,17 +467,32 @@ fn interrupted_restart(recover: bool) {
     if recover {
         std::thread::sleep(Duration::from_millis(480));
         let socket = UnixListener::bind(path.join("sock")).unwrap();
-        cancellation(&socket, "r-adopted");
-    }
-    wait(&mut child, Signal::TERM);
-    if !recover {
+        cancellation(&socket, &request, "r-adopted");
+        wait(&mut child, Signal::TERM);
         let output = child.wait_with_output().unwrap();
-        let text = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            text.lines()
-                .any(|line| line.contains("cancel") && line.contains("r-adopted")),
-            "{text}"
+        assert!(String::from_utf8_lossy(&output.stderr).contains("ERROR_CODE=cancelled"));
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(path.join("report")).unwrap()).unwrap();
+        assert_eq!(report["outcome"], "cancelled");
+        assert_eq!(report["exit_code"], 130);
+    } else {
+        let output = child.wait_with_output().unwrap();
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(path.join("report")).unwrap()).unwrap();
+        assert_eq!(
+            report,
+            serde_json::json!({
+                "type":"outcome_unknown","proto":1,"exit_code":72,"submission_token":request.submission_token().unwrap()
+            })
         );
+        assert_eq!(output.stdout, b"");
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(72), "{text}");
+        assert!(text.contains("ERROR_CODE=outcome_unknown"));
+        assert!(text.contains(&format!(
+            "SUBMISSION_TOKEN={}",
+            request.submission_token().unwrap()
+        )));
     }
 }
 
@@ -489,7 +502,7 @@ fn cancel_reconnects_during_restart() {
 }
 
 #[test]
-fn undelivered_cancel_names_the_request() {
+fn undelivered_cancel_returns_unknown_with_the_token() {
     interrupted_restart(false);
 }
 
@@ -545,7 +558,7 @@ fn daemon_gate_interruption_replaces_report_and_finishes_json() {
         path,
         &["gate", "--json", "--report", "report", "--", "true"],
     );
-    let (mut stream, _) = accept(&socket);
+    let (mut stream, request) = accept(&socket);
     write_line(
         &mut stream,
         &Message::Response(Response::Accepted {
@@ -555,19 +568,7 @@ fn daemon_gate_interruption_replaces_report_and_finishes_json() {
     )
     .unwrap();
     kill_process(Pid::from_child(&child), Signal::TERM).unwrap();
-    cancellation(&socket, "g-running");
-    let result = serde_json::json!({
-        "type":"gate_result", "id":"g-running", "repo":path, "gate":"default", "proto":1,
-        "outcome":"cancelled","exit_code":130,"submitted_at":"2026-01-01T00:00:00Z","finished_at":"2026-01-01T00:00:01Z",
-        "wall_ms":1000,"waited_ms":0,"steps":[],"lint":[],"serial_proposals":[],"serial_written":false,"resource_interruptions":[]
-    });
-    let _ = write_line(
-        &mut stream,
-        &Message::Response(Response::GateFinished {
-            id: "g-running".into(),
-            result: serde_json::from_value(result).unwrap(),
-        }),
-    );
+    cancellation(&socket, &request, "g-running");
     wait(&mut child, Signal::TERM);
     assert_cancelled_report(path, child);
 }
@@ -582,7 +583,7 @@ fn confirmed_gate_cancel_reports_even_if_the_event_stream_closes() {
         path,
         &["gate", "--json", "--report", "report", "--", "true"],
     );
-    let (mut stream, _) = accept(&socket);
+    let (mut stream, request) = accept(&socket);
     write_line(
         &mut stream,
         &Message::Response(Response::Accepted {
@@ -592,8 +593,8 @@ fn confirmed_gate_cancel_reports_even_if_the_event_stream_closes() {
     )
     .unwrap();
     kill_process(Pid::from_child(&child), Signal::TERM).unwrap();
-    cancellation(&socket, "g-running");
     drop(stream);
+    cancellation(&socket, &request, "g-running");
     wait(&mut child, Signal::TERM);
     assert_cancelled_report(path, child);
 }
@@ -605,7 +606,7 @@ fn quiet_accepted_job_can_be_cancelled_with_zero_retry_grace() {
     fs::write(path.join("machine.toml"), "[queue]\nclient_grace = '0s'\n").unwrap();
     let socket = UnixListener::bind(path.join("sock")).unwrap();
     let mut child = launch(path, &["run", "--", "true"]);
-    let (mut stream, _) = accept(&socket);
+    let (mut stream, request) = accept(&socket);
     write_line(
         &mut stream,
         &Message::Response(Response::Accepted {
@@ -617,6 +618,266 @@ fn quiet_accepted_job_can_be_cancelled_with_zero_retry_grace() {
     std::thread::sleep(Duration::from_millis(1200));
     assert!(child.try_wait().unwrap().is_none());
     kill_process(Pid::from_child(&child), Signal::TERM).unwrap();
-    cancellation(&socket, "r-quiet");
+    cancellation(&socket, &request, "r-quiet");
     wait(&mut child, Signal::TERM);
+}
+
+#[test]
+fn slow_gate_acceptance_waits_for_the_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = UnixListener::bind(dir.path().join("sock")).unwrap();
+    let child = launch(dir.path(), &["gate", "--json", "--", "true"]);
+    let (mut stream, request) = accept(&socket);
+    assert!(matches!(request, Request::SubmitGate { .. }));
+    std::thread::sleep(Duration::from_millis(1250));
+    let _ = write_line(
+        &mut stream,
+        &Message::Response(Response::Accepted {
+            id: "g-slow".into(),
+            state: AcceptedState::Queued,
+        }),
+    );
+    let result = serde_json::json!({
+        "type":"gate_result", "id":"g-slow", "repo":dir.path(), "gate":"default", "proto":1,
+        "outcome":"passed","exit_code":0,"submitted_at":"2026-01-01T00:00:00Z","finished_at":"2026-01-01T00:00:02Z",
+        "wall_ms":2000,"waited_ms":0,"steps":[],"lint":[],"serial_proposals":[],"serial_written":false,"resource_interruptions":[]
+    });
+    let _ = write_line(
+        &mut stream,
+        &Message::Response(Response::GateFinished {
+            id: "g-slow".into(),
+            result: serde_json::from_value(result).unwrap(),
+        }),
+    );
+    drop(stream);
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["id"],
+        "g-slow"
+    );
+}
+
+#[test]
+fn slow_cancel_waits_for_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = UnixListener::bind(dir.path().join("sock")).unwrap();
+    let child = launch(dir.path(), &["cancel", "r-slow"]);
+    let (mut stream, request) = accept(&socket);
+    assert_eq!(
+        request,
+        Request::Cancel {
+            id: "r-slow".into()
+        }
+    );
+    std::thread::sleep(Duration::from_millis(1250));
+    let _ = write_line(
+        &mut stream,
+        &Message::Response(Response::Applied {
+            op: "cancel".into(),
+            detail: "cancelled".into(),
+        }),
+    );
+    drop(stream);
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+#[test]
+fn interrupted_rejection_never_cancels_a_reused_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = UnixListener::bind(dir.path().join("sock")).unwrap();
+    let mut child = launch(dir.path(), &["run", "--id", "r-reused", "--", "false"]);
+    let (mut stream, request) = accept(&socket);
+    let submitted = serde_json::to_value(request).unwrap();
+    kill_process(Pid::from_child(&child), Signal::TERM).unwrap();
+    let (mut control, cancel) = accept(&socket);
+    let _ = write_line(
+        &mut stream,
+        &Message::Response(Response::Error {
+            code: "bad_request".into(),
+            message: "request id already used".into(),
+        }),
+    );
+    write_line(
+        &mut control,
+        &Message::Response(Response::Error {
+            code: "unknown_id".into(),
+            message: "no such submission".into(),
+        }),
+    )
+    .unwrap();
+    drop(control);
+    drop(stream);
+    let cancellation = serde_json::to_value(cancel).unwrap();
+    assert_eq!(cancellation["type"], "cancel_submission");
+    assert!(submitted["submission_token"].is_string());
+    assert_eq!(
+        cancellation["submission_token"],
+        submitted["submission_token"]
+    );
+    assert!(cancellation.get("id").is_none());
+    wait(&mut child, Signal::TERM);
+    let output = child.wait_with_output().unwrap();
+    assert!(String::from_utf8_lossy(&output.stderr).contains("ERROR_CODE=not_submitted"));
+}
+
+#[test]
+fn slow_hello_never_falls_back() {
+    for args in [
+        vec!["run", "--", "touch", "unmanaged"],
+        vec!["status"],
+        vec!["gate", "--", "true"],
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = UnixListener::bind(dir.path().join("sock")).unwrap();
+        let child = launch(dir.path(), &args);
+        let (stream, _) = socket.accept().unwrap();
+        let mut reader = BufReader::new(stream);
+        assert!(matches!(
+            read_line(&mut reader),
+            Ok(Some(Message::Request(Request::Hello { .. })))
+        ));
+        std::thread::sleep(Duration::from_millis(1350));
+        drop(reader);
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(69), "{output:?}");
+        assert_eq!(output.stdout, b"");
+        assert!(!dir.path().join("unmanaged").exists() && !dir.path().join("state").exists());
+    }
+}
+
+#[test]
+fn daemon_without_submission_tokens_requires_upgrade() {
+    use std::io::Write as _;
+    let dir = tempfile::tempdir().unwrap();
+    let socket = UnixListener::bind(dir.path().join("sock")).unwrap();
+    let child = launch(dir.path(), &["gate", "--", "true"]);
+    let (stream, _) = socket.accept().unwrap();
+    let mut reader = BufReader::new(stream);
+    assert!(matches!(
+        read_line(&mut reader),
+        Ok(Some(Message::Request(Request::Hello { .. })))
+    ));
+    writeln!(
+        reader.get_mut(),
+        "{}",
+        serde_json::json!({"type":"hello","proto":1,"min_proto":1,"server_version":"0.1.0","pid":1})
+    )
+    .unwrap();
+    let submitted = read_line(&mut reader).unwrap().is_some();
+    if submitted {
+        write_line(
+            reader.get_mut(),
+            &Message::Response(Response::Error {
+                code: "bad_request".into(),
+                message: "data did not match any variant of untagged enum Wire".into(),
+            }),
+        )
+        .unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(78), "{output:?}");
+    assert!(!submitted);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("upgrade airspace") && stderr.contains("ERROR_CODE=version_skew"));
+}
+
+#[test]
+fn lost_acceptance_reattaches_by_token_without_resubmitting() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = UnixListener::bind(dir.path().join("sock")).unwrap();
+    let child = launch(
+        dir.path(),
+        &[
+            "run", "--id", "r-reused", "--report", "report", "--", "true",
+        ],
+    );
+    let (stream, request) = accept(&socket);
+    drop(stream);
+    let (mut retry, attach) = accept(&socket);
+    assert_eq!(
+        attach,
+        Request::AttachSubmission {
+            submission_token: request.submission_token().unwrap().to_owned()
+        }
+    );
+    write_line(
+        &mut retry,
+        &Message::Response(Response::Accepted {
+            id: "r-reused".into(),
+            state: AcceptedState::Finished,
+        }),
+    )
+    .unwrap();
+    write_line(
+        &mut retry,
+        &Message::Response(Response::RunFinished {
+            id: "r-reused".into(),
+            reason: None,
+            outcome: airspace_proto::Outcome::Passed,
+            exit_code: 0,
+            wall_ms: 1,
+            waited_ms: 0,
+            peak_bytes: 0,
+        }),
+    )
+    .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.path().join("report")).unwrap()).unwrap();
+    assert_eq!(report["outcome"], "passed");
+}
+
+#[test]
+fn unresolved_gate_acceptance_never_claims_the_gate_did_not_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    fs::write(path.join("machine.toml"), "[queue]\nclient_grace = '0s'\n").unwrap();
+    let socket = UnixListener::bind(path.join("sock")).unwrap();
+    let child = launch(
+        path,
+        &[
+            "gate",
+            "--submission-token",
+            "stable",
+            "--json",
+            "--report",
+            "result",
+            "--",
+            "true",
+        ],
+    );
+    let (stream, request) = accept(&socket);
+    assert_eq!(request.submission_token(), Some("stable"));
+    drop(stream);
+    let (mut stream, attach) = accept(&socket);
+    assert_eq!(
+        attach,
+        Request::AttachSubmission {
+            submission_token: "stable".into()
+        }
+    );
+    write_line(
+        &mut stream,
+        &Message::Response(Response::Error {
+            code: "unknown_id".into(),
+            message: "unknown submission".into(),
+        }),
+    )
+    .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(72));
+    assert_eq!(output.stdout, b"");
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert!(text.contains("SUBMISSION_TOKEN=stable\n"));
+    assert!(text.ends_with("ERROR_CODE=outcome_unknown\n"));
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(path.join("result")).unwrap()).unwrap();
+    assert_eq!(
+        report,
+        serde_json::json!({"type":"outcome_unknown","proto":1,"submission_token":"stable","exit_code":72})
+    );
+    assert!(!path.join("state").exists());
 }

@@ -76,8 +76,10 @@ mod fake_daemon {
             assert_eq!(hello["type"], "hello");
             assert_eq!(hello["proto"], 1);
             assert_eq!(hello["client"], "aspc");
-            self.send(&json!({"type": "hello", "proto": 1, "min_proto": 1,
-                "server_version": server_version, "pid": 4242}));
+            self.send(
+                &json!({"type": "hello", "proto": 1, "min_proto": 1, "submission_tokens": true,
+                "server_version": server_version, "pid": 4242}),
+            );
         }
 
         /// Completes the hello exchange and returns the single request that follows it.
@@ -289,11 +291,9 @@ fn gate_through_the_daemon_streams_events_and_writes_proposals() {
             request
                 .as_object_mut()
                 .unwrap()
-                .remove("id")
+                .remove("submission_token")
                 .unwrap()
-                .as_str()
-                .unwrap()
-                .starts_with("g-")
+                .is_string()
         );
         assert_eq!(
             request,
@@ -396,14 +396,19 @@ fn gate_outcomes_map_to_their_exit_codes() {
 
 #[test]
 fn gate_reattaches_when_the_daemon_drops_mid_request() {
+    let (tx, rx) = std::sync::mpsc::channel();
     let daemon = Daemon::start(vec![
-        script(|peer| {
-            peer.request();
+        script(move |peer| {
+            let (request, _) = peer.request();
+            tx.send(request["submission_token"].clone()).unwrap();
             peer.send(&json!({"type": "accepted", "id": "g-9", "state": "queued"}));
         }),
-        script(|peer| {
+        script(move |peer| {
             let (request, _) = peer.request();
-            assert_eq!(request, json!({"type": "attach", "id": "g-9"}));
+            assert_eq!(
+                request,
+                json!({"type": "attach_submission", "submission_token": rx.recv().unwrap()})
+            );
             peer.send(&json!({"type": "accepted", "id": "g-9", "state": "running"}));
             peer.send(&json!({"type": "gate_finished", "id": "g-9",
                 "result": gate_result("g-9", "passed", 0, &json!([]))}));
@@ -553,6 +558,7 @@ fn daemon_errors_map_to_exit_codes() {
         (&["attach", "g-404"][..], "unknown_id", "unknown_id", 64),
         (&["cancel", "g-1"][..], "too_late", "too_late", 1),
         (&["why", "g-1"][..], "internal", "internal", 70),
+        (&["doctor"][..], "internal", "internal", 70),
     ] {
         let daemon = Daemon::start(vec![script(move |peer| {
             peer.request();

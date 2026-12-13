@@ -435,7 +435,7 @@ fn controls_send_exact_wire_requests_and_use_the_applied_detail() {
                 let hello = read_line(&mut reader).unwrap().unwrap();
                 assert_eq!(serde_json::to_value(hello).unwrap(),
                     json!({"type":"hello","proto":1,"client":"aspc","client_version":env!("CARGO_PKG_VERSION")}));
-                send(&mut stream, json!({"type":"hello","proto":1,"min_proto":1,"pid":1,
+                send(&mut stream, json!({"type":"hello","proto":1,"min_proto":1,"submission_tokens":true,"pid":1,
                     "server_version":env!("CARGO_PKG_VERSION")}));
                 let received = read_line(&mut reader).unwrap().unwrap();
                 assert_eq!(serde_json::to_value(received).unwrap(), request);
