@@ -25,15 +25,26 @@ pub(crate) fn clean_run_artifacts(state_dir: &Path) -> BTreeSet<RequestId> {
             }
         }
         for (name, clean) in [
-            ("plan.json", clean_legacy_plan as fn(&Path, &[u8]) -> _),
+            (
+                "plan.json",
+                clean_legacy_plan as fn(&Path, &[u8]) -> Result<Option<Vec<u8>>, EngineError>,
+            ),
             ("manifest.json", clean_manifest),
         ] {
             let path = dir.join(name);
-            let result = artifact_bytes(&path)
-                .and_then(|bytes| bytes.map_or(Ok(()), |bytes| clean(&path, &bytes)));
-            if result.is_err() {
-                warn(&path);
-                unreadable.insert(RequestId(entry.file_name().to_string_lossy().into_owned()));
+            let cleaned = artifact_bytes(&path)
+                .and_then(|bytes| bytes.map_or(Ok(None), |bytes| clean(&path, &bytes)));
+            match cleaned {
+                Ok(Some(bytes)) => {
+                    if atomic_write(&path, &bytes).is_err() {
+                        warn(&path);
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    warn(&path);
+                    unreadable.insert(RequestId(entry.file_name().to_string_lossy().into_owned()));
+                }
             }
         }
     }
@@ -73,15 +84,15 @@ fn artifact_bytes(path: &Path) -> Result<Option<Vec<u8>>, EngineError> {
     }
 }
 
-fn clean_manifest(path: &Path, bytes: &[u8]) -> Result<(), EngineError> {
+fn clean_manifest(_path: &Path, bytes: &[u8]) -> Result<Option<Vec<u8>>, EngineError> {
     let mut manifest: RunManifest = serde_json::from_slice(bytes)?;
-    if manifest.shards.iter().any(|shard| !shard.env.is_empty()) {
-        for shard in &mut manifest.shards {
-            shard.env.clear();
-        }
-        atomic_write(path, &airspace_store::record_bytes(&manifest)?)?;
+    if manifest.shards.iter().all(|shard| shard.env.is_empty()) {
+        return Ok(None);
     }
-    Ok(())
+    for shard in &mut manifest.shards {
+        shard.env.clear();
+    }
+    Ok(Some(airspace_store::record_bytes(&manifest)?))
 }
 
 fn legacy_logs(dir: &Path, logs: &mut Vec<PathBuf>) {

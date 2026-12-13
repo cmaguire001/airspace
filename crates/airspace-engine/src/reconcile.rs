@@ -20,36 +20,37 @@ use crate::{Engine, EngineError};
 
 pub(crate) const WAIT_LOG: &str = "waits.jsonl";
 
-pub(crate) fn clean_legacy_plan(path: &Path, bytes: &[u8]) -> Result<(), EngineError> {
-    use serde_json::Value;
-
-    let mut value: Value = serde_json::from_slice(bytes)?;
+/// The bytes to rewrite `plan.json` with, or `None` when it is already current.
+pub(crate) fn clean_legacy_plan(path: &Path, bytes: &[u8]) -> Result<Option<Vec<u8>>, EngineError> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)?;
     let plans = std::iter::once(&value["plan"])
         .chain(value["prove"]["plans"].as_array().into_iter().flatten());
     let has_env = plans
         .flat_map(|plan| plan["steps"].as_array().into_iter().flatten())
         .flat_map(|step| step["shards"].as_array().into_iter().flatten())
         .any(|shard| shard.get("env").is_some());
-    let declaration: Option<String> = serde_json::from_value(
-        value
-            .get_mut("declaration")
-            .map_or(Value::Null, Value::take),
-    )?;
-    let mut plan: StoredGate = serde_json::from_value(value)?;
-    if declaration.is_none() && !has_env {
-        return Ok(());
+    let has_declaration = value.get("declaration").is_some_and(|text| !text.is_null());
+    if !has_declaration && !has_env {
+        return Ok(None);
     }
-    if let Some(text) = declaration.as_deref() {
+    let plan = stored_gate(path, value)?;
+    Ok(Some(airspace_store::record_bytes(&plan)?))
+}
+
+/// Plans written before resources were stored carry only the repo declaration text, so the
+/// resource map is rebuilt from it here for every reader, whether or not the file is rewritten.
+fn stored_gate(path: &Path, value: serde_json::Value) -> Result<StoredGate, EngineError> {
+    let mut plan: StoredGate = serde_json::from_value(value)?;
+    if let Some(text) = plan.declaration.take() {
         let declaration =
-            airspace_decl::parse_repo(text, &path.with_file_name(airspace_decl::REPO_FILE))?;
+            airspace_decl::parse_repo(&text, &path.with_file_name(airspace_decl::REPO_FILE))?;
         plan.resources = declaration
             .resources
             .into_iter()
             .map(|(name, resource)| (name, StoredResource(resource)))
             .collect();
     }
-    crate::exec::atomic_write(path, &airspace_store::record_bytes(&plan)?)?;
-    Ok(())
+    Ok(plan)
 }
 
 #[derive(Default)]
@@ -732,6 +733,8 @@ fn result_id(result: &RequestResult) -> RequestId {
 struct StoredGate {
     #[serde(default)]
     resources: BTreeMap<String, StoredResource>,
+    #[serde(default, skip_serializing)]
+    declaration: Option<String>,
     plan: StoredPlan,
     prove: Option<StoredProve>,
     lint: Vec<airspace_proto::LintFinding>,
@@ -893,6 +896,7 @@ impl Engine {
         gate: &crate::requests::Gate,
     ) -> Result<(), EngineError> {
         let plan = StoredGate {
+            declaration: None,
             resources: gate
                 .resources
                 .iter()
@@ -923,8 +927,8 @@ impl Engine {
         manifest: RunManifest,
     ) -> Result<Option<crate::requests::Gate>, EngineError> {
         let path = self.run_dir(id).join("plan.json");
-        let plan: StoredGate = match fs::read(path) {
-            Ok(data) => serde_json::from_slice(&data)?,
+        let plan = match fs::read(&path) {
+            Ok(data) => stored_gate(&path, serde_json::from_slice(&data)?)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
