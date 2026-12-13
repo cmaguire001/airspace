@@ -187,7 +187,7 @@ exit 69 because they need a running daemon. With no daemon, `aspc status --line`
 | 69 | `daemon_unreachable` | Connection or hello failed before the operation was sent. No local work ran. |
 | 70 | `internal` | An airspace bug, an unreadable state directory, or a daemon error code with no explicit CLI mapping, including `forbidden` and `token_required` (see the note below). |
 | 70 | `lint_unknown` | A test file could not be checked, or an older plan lacks the untracked lint verdict needed to confirm a pass. |
-| 70 | `result_truncated` | A gate with `--guard write` proposed serial entries and its result exceeded the socket frame limit. The proposals remain in the ledger and the serial lane was not updated. |
+| 70 | `result_truncated` | A reply exceeded the socket frame limit. For a gate with `--guard write`, the proposals remain in the ledger and the serial lane was not updated. For a read-only query such as `gate_detail` or `history`, nothing changed; narrow the query. |
 | 71 | `resource_interrupted` | The gate failed only through resource interruptions (a memory cap hit twice, a setup hook failure), never through a test failure. |
 | 72 | `outcome_unknown` | The operation may have taken effect and its outcome could not be confirmed. |
 | 75 | `queued` | `--fail-fast` and the request could not start; the id is on stdout. |
