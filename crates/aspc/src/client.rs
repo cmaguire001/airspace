@@ -34,9 +34,41 @@ pub fn socket_path(explicit: Option<&Path>, get: impl Fn(&str) -> Option<OsStrin
     runtime.join("airspace/aspc.sock")
 }
 
+struct Reader {
+    stream: UnixStream,
+    interruptible: bool,
+}
+
+impl io::Read for Reader {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        if !self.interruptible {
+            return self.stream.read(bytes);
+        }
+        loop {
+            if crate::interrupt::pending().is_some() {
+                return Err(io::Error::other("interrupted"));
+            }
+            let timeout = rustix::event::Timespec {
+                tv_sec: 0,
+                tv_nsec: 50_000_000,
+            };
+            let mut fds = [rustix::event::PollFd::new(
+                &self.stream,
+                rustix::event::PollFlags::IN,
+            )];
+            match rustix::event::poll(&mut fds, Some(&timeout)) {
+                Ok(0) | Err(rustix::io::Errno::INTR) => {}
+                Ok(_) => break,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        self.stream.read(bytes)
+    }
+}
+
 pub struct Conn {
     stream: UnixStream,
-    reader: BufReader<UnixStream>,
+    reader: BufReader<Reader>,
     pub server_version: String,
     pub pid: u32,
 }
@@ -53,7 +85,10 @@ pub fn connect(path: &Path) -> Result<Connect, Failure> {
         return Ok(Connect::Unreachable);
     };
     let reader = match stream.try_clone() {
-        Ok(clone) => BufReader::new(clone),
+        Ok(stream) => BufReader::new(Reader {
+            stream,
+            interruptible: false,
+        }),
         Err(_) => return Ok(Connect::Unreachable),
     };
     let mut conn = Conn {
@@ -145,6 +180,11 @@ impl Conn {
         self.stream.write_all(&line[sent..])
     }
 
+    pub fn recv_event(&mut self, interruptible: bool) -> io::Result<Option<Message>> {
+        self.reader.get_mut().interruptible = interruptible;
+        self.recv()
+    }
+
     pub fn recv(&mut self) -> io::Result<Option<Message>> {
         read_line(&mut self.reader)
     }
@@ -204,7 +244,7 @@ pub fn reattach(
                 return Ok(conn);
             }
         }
-        if started.elapsed() >= grace {
+        if crate::interrupt::pending().is_some() || started.elapsed() >= grace {
             return Err(Failure::new(
                 ExitCode::DaemonUnreachable,
                 format!("lost the daemon while following {id}; reattach with `aspc attach {id}`"),

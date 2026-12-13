@@ -1,0 +1,248 @@
+use std::fs;
+use std::io::BufReader;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use airspace_proto::{AcceptedState, Message, Request, Response, read_line, write_line};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::process::{Pid, Signal, kill_process};
+
+fn launch(dir: &Path, args: &[&str]) -> Child {
+    fs::write(
+        dir.join("machine.toml"),
+        "[enforcement]\nconflicts = []\n[stop]\ngrace = '100ms'\n",
+    )
+    .unwrap();
+    Command::new(env!("CARGO_BIN_EXE_aspc"))
+        .args(args)
+        .current_dir(dir)
+        .env("AIRSPACE_SOCKET", dir.join("sock"))
+        .env("AIRSPACE_STATE_DIR", dir.join("state"))
+        .env("AIRSPACE_CONFIG", dir.join("machine.toml"))
+        .env_remove("AIRSPACE_JOB_ID")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+fn accept(listener: &UnixListener) -> (UnixStream, Request) {
+    let limit = Timespec {
+        tv_sec: 2,
+        tv_nsec: 0,
+    };
+    assert_eq!(
+        poll(&mut [PollFd::new(listener, PollFlags::IN)], Some(&limit)).unwrap(),
+        1,
+        "expected connection"
+    );
+    let (mut stream, _) = listener.accept().unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    assert!(matches!(
+        read_line(&mut reader).unwrap(),
+        Some(Message::Request(Request::Hello { .. }))
+    ));
+    write_line(
+        &mut stream,
+        &Message::Response(Response::Hello {
+            proto: 1,
+            min_proto: 1,
+            server_version: env!("CARGO_PKG_VERSION").into(),
+            pid: 1,
+        }),
+    )
+    .unwrap();
+    let Some(Message::Request(request)) = read_line(&mut reader).unwrap() else {
+        panic!("missing request")
+    };
+    (stream, request)
+}
+
+fn wait(child: &mut Child, signal: Signal) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert_eq!(status.code(), Some(128 + signal.as_raw()));
+            return;
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("aspc did not exit");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn interrupt_stream(verb: &str, state: AcceptedState, signal: Signal, before_accept: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = UnixListener::bind(dir.path().join("sock")).unwrap();
+    let args = if verb == "attach" {
+        vec![verb, "r-owner"]
+    } else {
+        vec![verb, "--", "true"]
+    };
+    let mut child = launch(dir.path(), &args);
+    let (mut stream, request) = accept(&socket);
+    assert!(matches!(
+        (verb, request),
+        ("run", Request::SubmitRun { .. })
+            | ("gate", Request::SubmitGate { .. })
+            | ("attach", Request::Attach { .. })
+    ));
+    let id = if verb == "gate" { "g-owner" } else { "r-owner" };
+    let accepted = Message::Response(Response::Accepted {
+        id: id.into(),
+        state,
+    });
+    if !before_accept {
+        write_line(&mut stream, &accepted).unwrap();
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    kill_process(Pid::from_child(&child), signal).unwrap();
+    if before_accept {
+        std::thread::sleep(Duration::from_millis(40));
+        write_line(&mut stream, &accepted).unwrap();
+    }
+    if verb != "attach" {
+        let (mut control, cancel) = accept(&socket);
+        assert_eq!(cancel, Request::Cancel { id: id.into() });
+        write_line(
+            &mut control,
+            &Message::Response(Response::Applied {
+                op: "cancel".into(),
+                detail: "cancelled".into(),
+            }),
+        )
+        .unwrap();
+    }
+    wait(&mut child, signal);
+    socket.set_nonblocking(true).unwrap();
+    assert_eq!(
+        socket.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn both_signals_cancel_queued_and_running_submissions() {
+    for signal in [Signal::INT, Signal::TERM] {
+        for verb in ["run", "gate"] {
+            for state in [AcceptedState::Queued, AcceptedState::Running] {
+                interrupt_stream(verb, state, signal, false);
+            }
+        }
+    }
+}
+
+#[test]
+fn interruption_before_acceptance_waits_for_the_assigned_id() {
+    for verb in ["run", "gate"] {
+        interrupt_stream(verb, AcceptedState::Queued, Signal::TERM, true);
+    }
+}
+
+#[test]
+fn interruption_only_detaches_an_observer() {
+    for signal in [Signal::INT, Signal::TERM] {
+        interrupt_stream("attach", AcceptedState::Running, signal, false);
+    }
+}
+
+fn interrupt_local(args: &[&str], decl: &str, signal: Signal) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    fs::write(path.join("airspace.toml"), decl).unwrap();
+    fs::write(
+        path.join("work"),
+        "trap '' TERM INT; echo $$ > started; exec sleep 4",
+    )
+    .unwrap();
+    let mut child = launch(path, args);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let pid = loop {
+        if let Some(pid) = fs::read_to_string(path.join("started"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+        {
+            break pid;
+        }
+        assert!(child.try_wait().unwrap().is_none() && Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    kill_process(Pid::from_child(&child), signal).unwrap();
+    wait(&mut child, signal);
+    if let Ok(status) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+        assert!(status.contains(") Z "), "{status}");
+    }
+    if args[0] == "gate" {
+        let ledger = fs::read_to_string(path.join("state/ledger.jsonl")).unwrap();
+        assert!(ledger.contains("\"outcome\":\"cancelled\""));
+        assert!(!path.join("unwanted").exists());
+    }
+}
+
+#[test]
+fn direct_children_stop_with_and_without_a_report() {
+    interrupt_local(&["run", "--", "sh", "work"], "", Signal::INT);
+    interrupt_local(
+        &["run", "--report", "report", "--", "sh", "work"],
+        "",
+        Signal::TERM,
+    );
+}
+
+#[test]
+fn interrupted_gate_stops_the_shard() {
+    interrupt_local(
+        &["gate"],
+        "version = 1\n[steps.unit]\nrun = 'exec sh work'\n[gates]\ndefault = ['unit']\n",
+        Signal::INT,
+    );
+}
+
+#[test]
+fn interrupted_gate_stops_setup_before_the_shard() {
+    interrupt_local(
+        &["gate"],
+        "version = 1\n[resources.db]\nsetup = 'sh work; true'\n[steps.unit]\nuses = ['db']\nrun = 'touch unwanted'\n[gates]\ndefault = ['unit']\n",
+        Signal::TERM,
+    );
+}
+
+#[test]
+fn a_held_local_gate_records_cancellation_before_exit() {
+    for signal in [Signal::INT, Signal::TERM] {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let (mut ledger, _) = airspace_store::Ledger::open(&state).unwrap();
+        ledger
+            .append(airspace_store::LedgerRecord::HoldSet {
+                ts: jiff::Timestamp::now(),
+                purpose: String::new(),
+                threads: 0,
+                until: None,
+            })
+            .unwrap();
+        drop(ledger);
+        let mut child = launch(dir.path(), &["gate", "--", "true"]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let records = || fs::read_to_string(state.join("ledger.jsonl")).unwrap();
+        while !records().contains("job_queued") {
+            assert!(child.try_wait().unwrap().is_none() && Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        kill_process(Pid::from_child(&child), signal).unwrap();
+        wait(&mut child, signal);
+        let history = records();
+        assert!(!history.contains("job_started"));
+        assert!(
+            history.contains("request_finished") && history.contains("\"outcome\":\"cancelled\"")
+        );
+    }
+}

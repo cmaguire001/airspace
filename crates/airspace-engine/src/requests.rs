@@ -907,6 +907,12 @@ impl Engine {
         Ok(())
     }
 
+    pub fn cancelling(&self, id: &RequestId) -> bool {
+        self.requests.get(id).is_some_and(|request| {
+            request.cancellation.is_some() && (request.result.is_none() || !self.hooks.is_empty())
+        })
+    }
+
     pub fn cancel(&mut self, id: impl std::borrow::Borrow<RequestId>) -> Result<(), EngineError> {
         self.cancel_as(id.borrow(), CallerKind::Local)
     }

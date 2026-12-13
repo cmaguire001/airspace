@@ -8,7 +8,7 @@ use std::time::Duration;
 use airspace_decl::GoList;
 use airspace_engine::{CallerKind, Engine, EngineDeps, EngineError};
 use airspace_host::{HostProbe as _, LinuxHost};
-use airspace_model::{EnforcementMode, HostFacts, MachineConfig, WallIds};
+use airspace_model::{EnforcementMode, HostFacts, MachineConfig, RequestId, WallIds};
 use airspace_proto::{ExitCode, Message, Request, Response};
 use jiff::tz::TimeZone;
 
@@ -88,6 +88,9 @@ pub fn open_engine(paths: &Paths) -> Result<Engine, Failure> {
     config.enforcement.mode = EnforcementMode::Advisory;
     let mut announced = false;
     loop {
+        if crate::interrupt::pending().is_some() {
+            return Err(Failure::new(ExitCode::Cancelled, "interrupted"));
+        }
         let deps = EngineDeps {
             state_dir: paths.state_dir.clone(),
             config_path: paths.config.clone(),
@@ -161,12 +164,27 @@ pub struct LocalEvents<'a> {
 }
 
 impl LocalEvents<'_> {
+    pub fn cancel(&mut self, id: String) -> Result<(), Failure> {
+        let id = RequestId(id);
+        self.engine
+            .cancel(&id)
+            .map_err(|error| engine_failure(&error))?;
+        while self.engine.cancelling(&id) {
+            self.engine.tick().map_err(|error| engine_failure(&error))?;
+            std::thread::sleep(POLL);
+        }
+        Ok(())
+    }
+
     /// Drives the engine until it emits the next event; `None` once the stream has ended.
     pub fn next(&mut self) -> Result<Option<Message>, Failure> {
         loop {
             match self.events.try_recv() {
                 Ok(message) => return Ok(Some(message)),
                 Err(TryRecvError::Disconnected) => return Ok(None),
+                Err(TryRecvError::Empty) if crate::interrupt::pending().is_some() => {
+                    return Ok(None);
+                }
                 Err(TryRecvError::Empty) => {
                     self.engine.tick().map_err(|error| engine_failure(&error))?;
                     if let Ok(message) = self.events.try_recv() {

@@ -4,6 +4,7 @@ mod cli;
 mod client;
 mod control_cmd;
 mod hook;
+mod interrupt;
 mod lint_cmd;
 mod local;
 mod profile_cmd;
@@ -197,7 +198,19 @@ fn main() {
         out_level: level(io::stdout().is_terminal()),
         err_level: level(io::stderr().is_terminal()),
     };
-    match dispatch(&ctx, cli.command) {
+    if matches!(cli.command, Verb::Run(_) | Verb::Gate(_) | Verb::Attach(_))
+        && let Err(error) = interrupt::install()
+    {
+        fail(&Failure::new(
+            ExitCode::Internal,
+            format!("signal handler: {error}"),
+        ));
+    }
+    let result = dispatch(&ctx, cli.command);
+    if let Some(signal) = interrupt::pending() {
+        exit(ExitCode::Command(128 + signal.as_raw()));
+    }
+    match result {
         Ok(code) => exit(code),
         Err(failure) => fail(&failure),
     }
@@ -306,7 +319,7 @@ impl Stream<'_> {
         }
     }
 
-    fn next(&mut self, id: Option<&str>) -> Result<Option<Message>, Failure> {
+    fn next(&mut self, id: Option<&str>, observer: bool) -> Result<Option<Message>, Failure> {
         match self {
             Self::Local(events) => events.next(),
             Self::Daemon {
@@ -315,7 +328,7 @@ impl Stream<'_> {
                 grace,
                 stdio,
             } => loop {
-                match conn.recv() {
+                match conn.recv_event(id.is_some() || observer) {
                     Ok(Some(message)) => return Ok(Some(message)),
                     Ok(None) => {}
                     Err(error) if client::is_disconnect(&error) => {}
@@ -387,10 +400,25 @@ impl Follow {
 
 /// Follows one request's event stream to its terminal event, printing progress, and maps
 /// the result to the exit code of the verb that submitted it.
-pub fn follow(ctx: &Ctx, stream: &mut Stream<'_>, options: &Follow) -> Done {
+fn follow(ctx: &Ctx, stream: &mut Stream<'_>, options: &Follow, observer: bool) -> Done {
     let mut id: Option<String> = None;
     loop {
-        let Some(message) = stream.next(id.as_deref())? else {
+        let next = stream.next(id.as_deref(), observer);
+        if let Some(signal) = interrupt::pending()
+            && (observer || id.is_some())
+        {
+            if !observer && let Some(id) = id {
+                let result = match stream {
+                    Stream::Local(events) => events.cancel(id),
+                    Stream::Daemon { .. } => stream.query(Request::Cancel { id }).map(|_| ()),
+                };
+                if let Err(error) = result {
+                    eprintln!("aspc: cancellation: {}", error.message);
+                }
+            }
+            return Ok(ExitCode::Command(128 + signal.as_raw()));
+        }
+        let Some(message) = next? else {
             return Err(Failure::new(
                 ExitCode::Internal,
                 "the request's event stream ended without a result",
@@ -800,7 +828,7 @@ pub fn submit_streaming(ctx: &Ctx, request: Request, options: &Follow, no_local:
                 Failure::new(ExitCode::Internal, format!("daemon connection: {error}"))
             })?;
             let mut stream = Stream::daemon(ctx, conn, None);
-            follow(ctx, &mut stream, options)
+            follow(ctx, &mut stream, options, false)
         }
         Connect::Unreachable if no_local => {
             Err(ctx.unreachable("--no-local refuses the in-process engine"))
@@ -808,7 +836,7 @@ pub fn submit_streaming(ctx: &Ctx, request: Request, options: &Follow, no_local:
         Connect::Unreachable => {
             let mut engine = local::open_engine(&ctx.paths)?;
             let mut stream = Stream::Local(local::submit(&mut engine, request)?);
-            follow(ctx, &mut stream, options)
+            follow(ctx, &mut stream, options, false)
         }
     }
 }
@@ -949,7 +977,12 @@ fn follow_with_stdio(
         json_events: false,
         ..Follow::plain(PrintLogs::Failed, report)
     };
-    follow(ctx, &mut stream, &options)
+    follow(
+        ctx,
+        &mut stream,
+        &options,
+        matches!(message, Message::Request(Request::Attach { .. })),
+    )
 }
 
 fn run_direct(command: &[String], report: Option<&Path>) -> Done {
@@ -957,24 +990,25 @@ fn run_direct(command: &[String], report: Option<&Path>) -> Done {
         .split_first()
         .ok_or_else(|| Failure::usage("run needs a command after --"))?;
     let mut child = Command::new(program);
-    child.args(args);
-    let Some(report) = report else {
-        let error = child.exec();
-        return Err(spawn_failure(program, &error));
-    };
+    child.args(args).process_group(0);
     let started = Instant::now();
     let status = child
-        .status()
+        .spawn()
+        .and_then(|mut child| interrupt::wait_direct(&mut child))
         .map_err(|error| spawn_failure(program, &error))?;
-    let exit_code = status
-        .code()
+    let interrupted = interrupt::pending();
+    let exit_code = interrupted
+        .map(|signal| 128 + signal.as_raw())
+        .or_else(|| status.code())
         .or_else(|| status.signal().map(|signal| 128 + signal))
         .unwrap_or(1);
     let result = RunResult {
         reason: None,
         proto: PROTOCOL,
         id: WallIds.request_id(RequestKind::Run).to_string(),
-        outcome: if exit_code == 0 {
+        outcome: if interrupted.is_some() {
+            Outcome::Cancelled
+        } else if exit_code == 0 {
             Outcome::Passed
         } else {
             Outcome::Failed
@@ -984,7 +1018,9 @@ fn run_direct(command: &[String], report: Option<&Path>) -> Done {
         wall_ms: millis(started.elapsed()),
         peak_bytes: 0,
     };
-    write_report(report, &result)?;
+    if let Some(report) = report {
+        write_report(report, &result)?;
+    }
     Ok(if exit_code == 0 {
         ExitCode::Success
     } else {
@@ -1016,5 +1052,5 @@ fn attach(ctx: &Ctx, id: &str, report: Option<PathBuf>) -> Done {
         serial: SerialWrite::Unclaimed,
         ..Follow::plain(PrintLogs::Failed, report)
     };
-    follow(ctx, &mut stream, &options)
+    follow(ctx, &mut stream, &options, true)
 }

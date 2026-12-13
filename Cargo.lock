@@ -233,6 +233,7 @@ dependencies = [
  "clap",
  "insta",
  "jiff",
+ "libc",
  "proptest",
  "rustix",
  "serde",

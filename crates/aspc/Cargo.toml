@@ -17,6 +17,7 @@ airspace-store = { path = "../airspace-store" }
 airspace-term = { path = "../airspace-term" }
 clap.workspace = true
 jiff.workspace = true
+libc.workspace = true
 rustix = { workspace = true, features = ["event", "net", "termios"] }
 serde.workspace = true
 serde_json.workspace = true

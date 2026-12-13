@@ -98,6 +98,13 @@ waits `ready_hold` (2 min) for `aspc attach ID` to supply stdio before it expire
 (for example killed by its own timeout) leaves its request detached; a detached waiting request not
 re-attached within `client_grace` (30 s) is cancelled.
 
+SIGINT and SIGTERM cancel the request submitted by `aspc run` or `aspc gate`, even while
+queued or provisioning. If acceptance is pending, the client waits for the assigned id and
+sends cancel on a separate connection. In-process gates drive cleanup before exiting.
+Direct runs signal their own child process group. An interrupted `aspc attach` only disconnects.
+The client exits 130 for SIGINT or 143 for SIGTERM. A normal `--fail-fast` exit of 75 does
+not send a cancellation.
+
 After an engine restart, adopted jobs finish normally. Work that would require a fresh launch
 (including queued or ready runs, later gate steps, retries and remaining prove runs) ends with a
 reason asking the caller to resubmit. A run reports `error` (70) with an optional `reason` field.
@@ -127,7 +134,7 @@ with no daemon it prints `airspace off` and exits 0.
 | 78 | `version_skew` | The daemon speaks a protocol range that excludes the client's. |
 | 124 | `deadline` | `--deadline` passed; the gate was cancelled. |
 | 125, 126, 127 | `spawn_failed`, `not_executable`, `not_found` | `run` could not start CMD. |
-| 128+N | — | `run`: CMD died from signal N. |
+| 128+N | — | CMD died from signal N, or SIGINT or SIGTERM interrupted run, gate or attach. |
 | 130 | `cancelled` | Cancelled by SIGINT or `aspc cancel`. |
 
 For `aspc run`, any other code is CMD's own status; a caller that must tell CMD's 75 from airspace's

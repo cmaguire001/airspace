@@ -17,6 +17,7 @@ clap = { version = "=4.6.10", features = ["derive"] }
 rustix = "=1.1.6"
 globset = "=0.4.22"
 jiff = { version = "=1.1.1", features = ["serde"] }
+libc = "=0.2.191"
 tempfile = "=3.27.0"
 insta = "=1.49.0"
 proptest = "=1.12.0"

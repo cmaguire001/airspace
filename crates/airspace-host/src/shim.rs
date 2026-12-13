@@ -10,8 +10,9 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 
+use crate::LinuxHost;
 use crate::procfs::ProcFs;
-use crate::traits::ExitRecord;
+use crate::traits::{ExitRecord, Signal, Spawner as _};
 
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 const EXIT_SPAWN_FAILED: i32 = 125;
@@ -63,6 +64,13 @@ where
             return EXIT_INTERNAL;
         }
     };
+    // The scheduler can verify session ownership only while the shim lives.
+    if status.signal().is_some()
+        && rustix::process::getsid(None) == Ok(rustix::process::getpid())
+        && let Ok(host) = LinuxHost::new()
+    {
+        let _ = host.signal_session(std::process::id(), Signal::KILL);
+    }
     let record = ExitRecord {
         exit_code: status.code(),
         signal: if status.code().is_some() {
