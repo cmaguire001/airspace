@@ -1,17 +1,21 @@
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
 
 use airspace_decl::{SerialFile, set_machine_key};
+use airspace_host::Clock;
 use airspace_memory::MemoryModel;
 use airspace_model::{
     ActiveProfile, MachineConfig, ProfileSource, RequestId, StartsHold, ThreadsHold, parse_until,
 };
 use airspace_proto::{
-    ActiveProfileDoc, Message, PendingProposal, ProfileDoc, ProfilesDoc, Request, Response,
-    SerialDoc, SerialProposal,
+    ActiveProfileDoc, HistoryDoc, Message, PendingProposal, ProfileDoc, ProfilesDoc, Request,
+    Response, SerialDoc, SerialProposal,
 };
-use airspace_store::{LedgerRecord, read_or_mint_token, summarise, token_path};
+use airspace_store::history::summarise_before;
+use airspace_store::{LedgerRecord, read_or_mint_token, token_path};
 use jiff::Timestamp;
 
 use crate::engine::add_ms;
@@ -21,7 +25,44 @@ use crate::{CallerKind, Engine, EngineError};
 
 pub(crate) const STARTS: &str = "";
 
+pub struct HistorySource {
+    state_dir: PathBuf,
+    clock: Arc<dyn Clock>,
+}
+
+impl HistorySource {
+    pub fn read(&self, days: u32, deadline: Option<Instant>) -> Result<HistoryDoc, EngineError> {
+        read_history(
+            &self.state_dir,
+            days,
+            crate::engine::timestamp(self.clock.wall()),
+            deadline,
+        )
+    }
+}
+
+fn read_history(
+    state_dir: &Path,
+    days: u32,
+    wall: Timestamp,
+    deadline: Option<Instant>,
+) -> Result<HistoryDoc, EngineError> {
+    let end = wall
+        .checked_add(jiff::SignedDuration::from_nanos(1))
+        .unwrap_or(wall);
+    let mut history = summarise_before(state_dir, days, end, deadline)?;
+    history.to = wall.to_string();
+    Ok(history)
+}
+
 impl Engine {
+    pub fn history_source(&self) -> HistorySource {
+        HistorySource {
+            state_dir: self.deps.state_dir.clone(),
+            clock: self.deps.clock.clone(),
+        }
+    }
+
     pub fn control(
         &mut self,
         message: Message,
@@ -50,16 +91,12 @@ impl Engine {
                 offset,
                 max_bytes,
             } => Response::Log(self.log_chunk(&RequestId(id), step, shard, offset, max_bytes)?),
-            Request::History { days } => {
-                let end = self
-                    .time
-                    .wall
-                    .checked_add(jiff::SignedDuration::from_nanos(1))
-                    .unwrap_or(self.time.wall);
-                let mut history = summarise(&self.deps.state_dir, days, end)?;
-                history.to = self.time.wall.to_string();
-                Response::History(Box::new(history))
-            }
+            Request::History { days } => Response::History(Box::new(read_history(
+                &self.deps.state_dir,
+                days,
+                self.time.wall,
+                None,
+            )?)),
             Request::Status {} => Response::Status(Box::new(self.status())),
             Request::Queue {} => Response::Queue {
                 entries: self.queue(),

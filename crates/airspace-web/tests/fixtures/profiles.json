@@ -1,0 +1,40 @@
+{
+  "active": {
+    "name": "desk",
+    "source": "default",
+    "until": null,
+    "set_at": null
+  },
+  "default": "desk",
+  "profiles": [
+    {
+      "name": "desk",
+      "builtin": true,
+      "keep_cpus": "0-1",
+      "max_threads": 30,
+      "margin_bytes": 4509715661,
+      "new_work": "start",
+      "priority": {}
+    },
+    {
+      "name": "gaming",
+      "builtin": false,
+      "keep_cpus": "0-7,16-23",
+      "max_threads": 12,
+      "margin_bytes": 8589934592,
+      "new_work": "hold-heavy",
+      "priority": {
+        "rucode": "low"
+      }
+    },
+    {
+      "name": "away",
+      "builtin": false,
+      "keep_cpus": "",
+      "max_threads": 32,
+      "margin_bytes": 2147483648,
+      "new_work": "start",
+      "priority": {}
+    }
+  ]
+}

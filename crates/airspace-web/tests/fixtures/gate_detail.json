@@ -1,0 +1,242 @@
+{
+  "id": "g-91c0",
+  "repo": "/home/biruk/dev/cc-plugins",
+  "gate": "unit",
+  "label": null,
+  "client": null,
+  "state": "running",
+  "outcome": null,
+  "submitted_at": "2026-12-11T20:49:29Z",
+  "started_at": "2026-12-11T20:49:29Z",
+  "finished_at": null,
+  "limit": null,
+  "seed": 7,
+  "steps": [
+    {
+      "step": "install",
+      "state": "passed",
+      "needs": [],
+      "threads_max": 1,
+      "shards_total": 1,
+      "shards_done": 1,
+      "wall_ms": 48000
+    },
+    {
+      "step": "go",
+      "state": "running",
+      "needs": [
+        "install"
+      ],
+      "threads_max": 18,
+      "shards_total": 9,
+      "shards_done": 5,
+      "wall_ms": 0
+    }
+  ],
+  "shards": [
+    {
+      "step": "go",
+      "shard": 1,
+      "of": 9,
+      "serial": false,
+      "guard": false,
+      "units": [
+        "./pkg/s1"
+      ],
+      "state": "passed",
+      "threads": 2,
+      "attempts": 1,
+      "queued_at": "2026-12-11T20:49:29Z",
+      "started_at": "2026-12-11T20:49:29Z",
+      "finished_at": "2026-12-11T20:50:10Z",
+      "estimate_ms": null,
+      "exit_code": 0,
+      "log": "/var/lib/airspace/logs/g-91c0/go-1.log",
+      "waits": []
+    },
+    {
+      "step": "go",
+      "shard": 2,
+      "of": 9,
+      "serial": false,
+      "guard": false,
+      "units": [
+        "./pkg/s2"
+      ],
+      "state": "passed",
+      "threads": 2,
+      "attempts": 1,
+      "queued_at": "2026-12-11T20:49:29Z",
+      "started_at": "2026-12-11T20:49:29Z",
+      "finished_at": "2026-12-11T20:50:29Z",
+      "estimate_ms": null,
+      "exit_code": 0,
+      "log": "/var/lib/airspace/logs/g-91c0/go-2.log",
+      "waits": []
+    },
+    {
+      "step": "go",
+      "shard": 3,
+      "of": 9,
+      "serial": false,
+      "guard": false,
+      "units": [
+        "./pkg/s3"
+      ],
+      "state": "passed",
+      "threads": 2,
+      "attempts": 1,
+      "queued_at": "2026-12-11T20:49:29Z",
+      "started_at": "2026-12-11T20:49:34Z",
+      "finished_at": "2026-12-11T20:50:19Z",
+      "estimate_ms": null,
+      "exit_code": 0,
+      "log": "/var/lib/airspace/logs/g-91c0/go-3.log",
+      "waits": []
+    },
+    {
+      "step": "go",
+      "shard": 4,
+      "of": 9,
+      "serial": false,
+      "guard": false,
+      "units": [
+        "./pkg/s4"
+      ],
+      "state": "passed",
+      "threads": 2,
+      "attempts": 1,
+      "queued_at": "2026-12-11T20:49:29Z",
+      "started_at": "2026-12-11T20:49:39Z",
+      "finished_at": "2026-12-11T20:50:54Z",
+      "estimate_ms": null,
+      "exit_code": 0,
+      "log": "/var/lib/airspace/logs/g-91c0/go-4.log",
+      "waits": []
+    },
+    {
+      "step": "go",
+      "shard": 5,
+      "of": 9,
+      "serial": false,
+      "guard": false,
+      "units": [
+        "./pkg/s5"
+      ],
+      "state": "running",
+      "threads": 2,
+      "attempts": 1,
+      "queued_at": "2026-12-11T20:49:29Z",
+      "started_at": "2026-12-11T20:50:59Z",
+      "finished_at": null,
+      "estimate_ms": 110000,
+      "exit_code": null,
+      "log": "/var/lib/airspace/logs/g-91c0/go-5.log",
+      "waits": []
+    },
+    {
+      "step": "go",
+      "shard": 6,
+      "of": 9,
+      "serial": false,
+      "guard": false,
+      "units": [
+        "./internal/wave",
+        "./internal/gate",
+        "./internal/dp",
+        "./internal/plan"
+      ],
+      "state": "failed",
+      "threads": 2,
+      "attempts": 1,
+      "queued_at": "2026-12-11T20:49:29Z",
+      "started_at": "2026-12-11T20:49:59Z",
+      "finished_at": "2026-12-11T20:51:11Z",
+      "estimate_ms": null,
+      "exit_code": 1,
+      "log": "/var/lib/airspace/logs/g-91c0/go-6.log",
+      "waits": []
+    },
+    {
+      "step": "go",
+      "shard": 7,
+      "of": 9,
+      "serial": false,
+      "guard": false,
+      "units": [
+        "./pkg/s7"
+      ],
+      "state": "queued",
+      "threads": 2,
+      "attempts": 1,
+      "queued_at": "2026-12-11T20:49:29Z",
+      "started_at": null,
+      "finished_at": null,
+      "estimate_ms": null,
+      "exit_code": null,
+      "log": "/var/lib/airspace/logs/g-91c0/go-7.log",
+      "waits": []
+    },
+    {
+      "step": "go",
+      "shard": 8,
+      "of": 9,
+      "serial": false,
+      "guard": false,
+      "units": [
+        "./pkg/s8"
+      ],
+      "state": "queued",
+      "threads": 2,
+      "attempts": 1,
+      "queued_at": "2026-12-11T20:49:29Z",
+      "started_at": null,
+      "finished_at": null,
+      "estimate_ms": null,
+      "exit_code": null,
+      "log": "/var/lib/airspace/logs/g-91c0/go-8.log",
+      "waits": []
+    },
+    {
+      "step": "go",
+      "shard": 9,
+      "of": 9,
+      "serial": false,
+      "guard": false,
+      "units": [
+        "./pkg/s9"
+      ],
+      "state": "queued",
+      "threads": 2,
+      "attempts": 1,
+      "queued_at": "2026-12-11T20:49:29Z",
+      "started_at": null,
+      "finished_at": null,
+      "estimate_ms": null,
+      "exit_code": null,
+      "log": "/var/lib/airspace/logs/g-91c0/go-9.log",
+      "waits": []
+    }
+  ],
+  "lint": [
+    {
+      "path": "wave_test.go",
+      "line": 212,
+      "col": 9,
+      "rule": "fixed port",
+      "severity": "warning",
+      "message": "Listens on a fixed port"
+    }
+  ],
+  "proposals": [
+    {
+      "step": "go",
+      "unit": "./internal/wave",
+      "gate": "unit",
+      "observed_at": "2026-12-11T20:51:11Z",
+      "failed_in_parallel": true,
+      "passed_alone": false
+    }
+  ],
+  "result": null
+}

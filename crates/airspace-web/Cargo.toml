@@ -1,0 +1,29 @@
+[package]
+name = "airspace-web"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+airspace-proto = { path = "../airspace-proto" }
+airspace-model = { path = "../airspace-model" }
+airspace-server = { path = "../airspace-server" }
+airspace-store = { path = "../airspace-store" }
+serde.workspace = true
+serde_json.workspace = true
+httparse.workspace = true
+jiff.workspace = true
+rustix = { workspace = true, features = ["net"] }
+
+[dev-dependencies]
+airspace-decl = { path = "../airspace-decl" }
+airspace-engine = { path = "../airspace-engine" }
+airspace-host = { path = "../airspace-host" }
+tempfile.workspace = true
+
+[package.metadata.cargo-machete]
+ignored = ["airspace-model"]
+
+[lints]
+workspace = true

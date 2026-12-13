@@ -249,7 +249,7 @@ impl Ledger {
 }
 
 fn scan(
-    file: &File,
+    file: impl io::Read,
     mut visit: impl FnMut(LedgerRecord),
     mut invalid_frame: impl FnMut(StoreError) -> Result<(), StoreError>,
 ) -> Result<Option<u64>, StoreError> {
@@ -282,20 +282,11 @@ fn decode_record(line: &[u8]) -> Result<LedgerRecord, StoreError> {
 }
 
 pub(crate) fn visit_history_records(
-    path: &Path,
+    file: impl io::Read,
     visit: impl FnMut(LedgerRecord),
-) -> Result<u64, StoreError> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(error.into()),
-    };
-    let mut skipped = 0;
-    scan(&file, visit, |_| {
-        skipped += 1;
-        Ok(())
-    })?;
-    Ok(skipped)
+) -> Result<(), StoreError> {
+    scan(file, visit, |_| Ok(()))?;
+    Ok(())
 }
 
 #[derive(Debug)]

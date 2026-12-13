@@ -283,6 +283,10 @@ config_table! {
             Some(TokenFile(path)) if path != Path::new("auto") => path,
             _ => state_dir.join("dashboard.token"),
         },
+        #[serde(serialize_with = "serialize_time")]
+        session_absolute_timeout: Duration as Time => value(session_absolute_timeout, Duration::from_secs(12 * 3600)),
+        #[serde(serialize_with = "serialize_time")]
+        session_idle_timeout: Duration as Time => value(session_idle_timeout, Duration::from_secs(3600)),
     }
 }
 

@@ -1,0 +1,1137 @@
+{
+  "from": "2026-11-30T00:00:00Z",
+  "to": "2026-12-07T00:00:00Z",
+  "days": 7,
+  "gates": {
+    "count": 212,
+    "wall_ms": 68400000,
+    "one_at_a_time_ms": 219600000
+  },
+  "hourly": [
+    {
+      "hour": "2026-11-30T00:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-11-30T01:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-11-30T02:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-11-30T03:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-11-30T04:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-11-30T05:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-11-30T06:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-11-30T07:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-11-30T08:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-11-30T09:00:00Z",
+      "threads": 32,
+      "busy_avg": 8.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-11-30T10:00:00Z",
+      "threads": 32,
+      "busy_avg": 16.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-11-30T11:00:00Z",
+      "threads": 32,
+      "busy_avg": 16.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-11-30T12:00:00Z",
+      "threads": 32,
+      "busy_avg": 24.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-11-30T13:00:00Z",
+      "threads": 32,
+      "busy_avg": 16.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-11-30T14:00:00Z",
+      "threads": 32,
+      "busy_avg": 16.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-11-30T15:00:00Z",
+      "threads": 32,
+      "busy_avg": 16.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-11-30T16:00:00Z",
+      "threads": 32,
+      "busy_avg": 16.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-11-30T17:00:00Z",
+      "threads": 32,
+      "busy_avg": 16.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-11-30T18:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-11-30T19:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-11-30T20:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-11-30T21:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-11-30T22:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-11-30T23:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-01T00:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-01T01:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-01T02:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-01T03:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-01T04:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-01T05:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-01T06:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-01T07:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-01T08:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-01T09:00:00Z",
+      "threads": 32,
+      "busy_avg": 8.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-01T10:00:00Z",
+      "threads": 32,
+      "busy_avg": 16.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-01T11:00:00Z",
+      "threads": 32,
+      "busy_avg": 16.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-01T12:00:00Z",
+      "threads": 32,
+      "busy_avg": 24.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-01T13:00:00Z",
+      "threads": 32,
+      "busy_avg": 16.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-01T14:00:00Z",
+      "threads": 32,
+      "busy_avg": 16.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-01T15:00:00Z",
+      "threads": 32,
+      "busy_avg": 16.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-01T16:00:00Z",
+      "threads": 32,
+      "busy_avg": 16.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-01T17:00:00Z",
+      "threads": 32,
+      "busy_avg": 16.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-01T18:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-01T19:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-01T20:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-01T21:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-01T22:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-01T23:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-02T00:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-02T01:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-02T02:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-02T03:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-02T04:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-02T05:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-02T06:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-02T07:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-02T08:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-02T09:00:00Z",
+      "threads": 32,
+      "busy_avg": 8.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-02T10:00:00Z",
+      "threads": 32,
+      "busy_avg": 16.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-02T11:00:00Z",
+      "threads": 32,
+      "busy_avg": 16.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-02T12:00:00Z",
+      "threads": 32,
+      "busy_avg": 24.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-02T13:00:00Z",
+      "threads": 32,
+      "busy_avg": 16.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-02T14:00:00Z",
+      "threads": 32,
+      "busy_avg": 16.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-02T15:00:00Z",
+      "threads": 32,
+      "busy_avg": 16.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-02T16:00:00Z",
+      "threads": 32,
+      "busy_avg": 16.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-02T17:00:00Z",
+      "threads": 32,
+      "busy_avg": 16.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-02T18:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-02T19:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-02T20:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-02T21:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-02T22:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-02T23:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-03T00:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-03T01:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-03T02:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-03T03:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-03T04:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-03T05:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-03T06:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-03T07:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-03T08:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-03T09:00:00Z",
+      "threads": 32,
+      "busy_avg": 8.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-03T10:00:00Z",
+      "threads": 32,
+      "busy_avg": 16.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-03T11:00:00Z",
+      "threads": 32,
+      "busy_avg": 16.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-03T12:00:00Z",
+      "threads": 32,
+      "busy_avg": 24.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-03T13:00:00Z",
+      "threads": 32,
+      "busy_avg": 16.0,
+      "held_avg": 8.0
+    },
+    {
+      "hour": "2026-12-03T14:00:00Z",
+      "threads": 32,
+      "busy_avg": 16.0,
+      "held_avg": 8.0
+    },
+    {
+      "hour": "2026-12-03T15:00:00Z",
+      "threads": 32,
+      "busy_avg": 16.0,
+      "held_avg": 8.0
+    },
+    {
+      "hour": "2026-12-03T16:00:00Z",
+      "threads": 32,
+      "busy_avg": 16.0,
+      "held_avg": 8.0
+    },
+    {
+      "hour": "2026-12-03T17:00:00Z",
+      "threads": 32,
+      "busy_avg": 16.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-03T18:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-03T19:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-03T20:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-03T21:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-03T22:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-03T23:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-04T00:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-04T01:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-04T02:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-04T03:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-04T04:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-04T05:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-04T06:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-04T07:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-04T08:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-04T09:00:00Z",
+      "threads": 32,
+      "busy_avg": 8.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-04T10:00:00Z",
+      "threads": 32,
+      "busy_avg": 16.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-04T11:00:00Z",
+      "threads": 32,
+      "busy_avg": 16.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-04T12:00:00Z",
+      "threads": 32,
+      "busy_avg": 24.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-04T13:00:00Z",
+      "threads": 32,
+      "busy_avg": 16.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-04T14:00:00Z",
+      "threads": 32,
+      "busy_avg": 16.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-04T15:00:00Z",
+      "threads": 32,
+      "busy_avg": 16.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-04T16:00:00Z",
+      "threads": 32,
+      "busy_avg": 16.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-04T17:00:00Z",
+      "threads": 32,
+      "busy_avg": 16.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-04T18:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-04T19:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 16.0
+    },
+    {
+      "hour": "2026-12-04T20:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 16.0
+    },
+    {
+      "hour": "2026-12-04T21:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 16.0
+    },
+    {
+      "hour": "2026-12-04T22:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 16.0
+    },
+    {
+      "hour": "2026-12-04T23:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 16.0
+    },
+    {
+      "hour": "2026-12-05T00:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-05T01:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-05T02:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-05T03:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-05T04:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-05T05:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-05T06:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-05T07:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-05T08:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-05T09:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-05T10:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-05T11:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-05T12:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-05T13:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-05T14:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-05T15:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-05T16:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-05T17:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-05T18:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-05T19:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 16.0
+    },
+    {
+      "hour": "2026-12-05T20:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 16.0
+    },
+    {
+      "hour": "2026-12-05T21:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 16.0
+    },
+    {
+      "hour": "2026-12-05T22:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 16.0
+    },
+    {
+      "hour": "2026-12-05T23:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 16.0
+    },
+    {
+      "hour": "2026-12-06T00:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-06T01:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-06T02:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-06T03:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-06T04:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-06T05:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-06T06:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-06T07:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-06T08:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-06T09:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-06T10:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-06T11:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-06T12:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-06T13:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-06T14:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-06T15:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-06T16:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-06T17:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-06T18:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-06T19:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-06T20:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-06T21:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-06T22:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    },
+    {
+      "hour": "2026-12-06T23:00:00Z",
+      "threads": 32,
+      "busy_avg": 2.0,
+      "held_avg": 0.0
+    }
+  ],
+  "held_windows": [
+    {
+      "purpose": "build",
+      "threads": 8,
+      "from": "2026-12-03T13:00:00Z",
+      "to": "2026-12-03T16:00:00Z"
+    },
+    {
+      "purpose": "gaming",
+      "threads": 16,
+      "from": "2026-12-04T19:00:00Z",
+      "to": "2026-12-04T23:00:00Z"
+    },
+    {
+      "purpose": "gaming",
+      "threads": 16,
+      "from": "2026-12-05T19:00:00Z",
+      "to": "2026-12-05T23:00:00Z"
+    }
+  ],
+  "waiting_per_day": [
+    {
+      "day": "2026-11-30",
+      "waited_ms": 720000,
+      "by_reason": {
+        "cpu": 720000
+      }
+    },
+    {
+      "day": "2026-12-01",
+      "waited_ms": 1860000,
+      "by_reason": {
+        "cpu": 1860000
+      }
+    },
+    {
+      "day": "2026-12-02",
+      "waited_ms": 480000,
+      "by_reason": {
+        "cpu": 480000
+      }
+    },
+    {
+      "day": "2026-12-03",
+      "waited_ms": 2640000,
+      "by_reason": {
+        "cpu": 2640000
+      }
+    },
+    {
+      "day": "2026-12-04",
+      "waited_ms": 1140000,
+      "by_reason": {
+        "cpu": 1140000
+      }
+    },
+    {
+      "day": "2026-12-05",
+      "waited_ms": 0,
+      "by_reason": {
+        "cpu": 0
+      }
+    },
+    {
+      "day": "2026-12-06",
+      "waited_ms": 180000,
+      "by_reason": {
+        "cpu": 180000
+      }
+    }
+  ],
+  "slowest_units": [
+    {
+      "repo": "/home/biruk/dev/cc-plugins",
+      "step": "go",
+      "unit": "./cmd/dp",
+      "median_ms": 700000,
+      "runs": 38
+    },
+    {
+      "repo": "/home/biruk/dev/reviewdesk",
+      "step": "e2e",
+      "unit": "e2e/checkout.spec.ts",
+      "median_ms": 245000,
+      "runs": 21
+    },
+    {
+      "repo": "/home/biruk/dev/rucode",
+      "step": "unit",
+      "unit": "apps/desktop",
+      "median_ms": 192000,
+      "runs": 54
+    },
+    {
+      "repo": "/home/biruk/dev/cc-plugins",
+      "step": "go",
+      "unit": "./internal/wave",
+      "median_ms": 171000,
+      "runs": 38
+    }
+  ],
+  "memory": {
+    "mode": "shadow",
+    "days_recorded": 3,
+    "days_required": 7,
+    "paused_starts": 3,
+    "waited_starts": 5,
+    "stops": [
+      {
+        "ts": "2026-12-01T14:02:00Z",
+        "repo": "/home/biruk/dev/rucode",
+        "step": "e2e",
+        "job": "r-0c22",
+        "bytes": 6549342208
+      }
+    ]
+  }
+}

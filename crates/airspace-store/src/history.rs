@@ -1,13 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
+use std::time::Instant;
 
 use airspace_proto::{
     DailyWait, GateResult, HeldWindow, HistoryDoc, HistoryGates, HistoryMemory, HourlyUse,
     MemoryMode, MemoryStop, SlowUnit, WaitEvent,
 };
 use jiff::{SignedDuration, Timestamp};
+use rustix::fs::{Mode, OFlags, open};
 use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::ledger::{LEDGER, visit_history_records};
@@ -17,17 +19,27 @@ const HOUR_NS: i128 = 3_600_000_000_000;
 const MEMORY_DAYS_REQUIRED: u32 = 7;
 
 pub fn summarise(state_dir: &Path, days: u32, now: Timestamp) -> Result<HistoryDoc, StoreError> {
+    summarise_before(state_dir, days, now, None)
+}
+
+pub fn summarise_before(
+    state_dir: &Path,
+    days: u32,
+    now: Timestamp,
+    deadline: Option<Instant>,
+) -> Result<HistoryDoc, StoreError> {
+    let scan = Scan { deadline };
     let from = now
         .checked_sub(SignedDuration::from_secs(i64::from(days) * 86_400))
         .unwrap_or(Timestamp::MIN);
     let period = from..now;
 
     let mut summary = LedgerSummary::default();
-    visit_ledger(state_dir, |record| summary.observe(record, &period))?;
+    visit_ledger(scan, state_dir, |record| summary.observe(record, &period))?;
     let holds = gather_holds(summary.hold_events, &period);
 
     let mut hours = BTreeMap::<i128, Hour>::new();
-    visit_logs::<Utilisation>(state_dir, "utilisation.jsonl", |row| {
+    visit_logs::<Utilisation>(scan, state_dir, "utilisation.jsonl", |row| {
         if period.contains(&row.ts) {
             let hour = hours
                 .entry(row.ts.as_nanosecond().div_euclid(HOUR_NS))
@@ -41,7 +53,7 @@ pub fn summarise(state_dir: &Path, days: u32, now: Timestamp) -> Result<HistoryD
         .collect();
 
     let mut waits = BTreeMap::<String, DailyWait>::new();
-    visit_logs::<Wait>(state_dir, "waits.jsonl", |row| {
+    visit_logs::<Wait>(scan, state_dir, "waits.jsonl", |row| {
         if period.contains(&row.ts)
             && matches!(row.event, WaitEvent::Admit | WaitEvent::Leave)
             && let Some(ms) = row.waited_ms
@@ -67,7 +79,7 @@ pub fn summarise(state_dir: &Path, days: u32, now: Timestamp) -> Result<HistoryD
         held_windows: holds.into_iter().map(Hold::into_doc).collect(),
         waiting_per_day: waits.into_values().collect(),
         slowest_units: slowest_units(summary.unit_samples),
-        memory: memory_history(state_dir, &period)?,
+        memory: memory_history(scan, state_dir, &period)?,
     })
 }
 
@@ -75,16 +87,77 @@ fn utc_day(ts: Timestamp) -> String {
     ts.strftime("%Y-%m-%d").to_string()
 }
 
+#[derive(Clone, Copy)]
+struct Scan {
+    deadline: Option<Instant>,
+}
+
+impl Scan {
+    fn check(self) -> io::Result<()> {
+        if self.deadline.is_some_and(|limit| Instant::now() >= limit) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "history scan timed out",
+            ));
+        }
+        Ok(())
+    }
+
+    fn open(self, path: &Path) -> io::Result<Option<ScanFile>> {
+        self.check()?;
+        let file = match open(
+            path,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => File::from(fd),
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "history source must be a regular file",
+            ));
+        }
+        Ok(Some(ScanFile {
+            file: file.take(metadata.len()),
+            scan: self,
+            identity: identity(&metadata),
+        }))
+    }
+}
+
+struct ScanFile {
+    file: io::Take<File>,
+    scan: Scan,
+    identity: (u64, u64),
+}
+
+impl Read for ScanFile {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.scan.check()?;
+        let read = self.file.read(bytes)?;
+        self.scan.check()?;
+        Ok(read)
+    }
+}
+
+fn identity(metadata: &fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt as _;
+    (metadata.dev(), metadata.ino())
+}
+
 fn visit_logs<T: DeserializeOwned>(
+    scan: Scan,
     state: &Path,
     name: &str,
     mut visit: impl FnMut(T),
 ) -> Result<(), StoreError> {
     for path in [state.join(format!("{name}.1")), state.join(name)] {
-        let file = match File::open(path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
+        let Some(file) = scan.open(&path)? else {
+            continue;
         };
         let mut reader = BufReader::new(file);
         let mut bytes = Vec::new();
@@ -98,7 +171,14 @@ fn visit_logs<T: DeserializeOwned>(
     Ok(())
 }
 
-fn visit_ledger(state: &Path, mut visit: impl FnMut(LedgerRecord)) -> Result<(), StoreError> {
+fn visit_ledger(
+    scan: Scan,
+    state: &Path,
+    mut visit: impl FnMut(LedgerRecord),
+) -> Result<(), StoreError> {
+    // Rotation links the old active ledger before replacing it. Open the active file
+    // first so a rotation cannot hide records between listing and opening.
+    let active = scan.open(&state.join(LEDGER))?;
     let contents = match fs::read_dir(state) {
         Ok(contents) => contents,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -106,6 +186,7 @@ fn visit_ledger(state: &Path, mut visit: impl FnMut(LedgerRecord)) -> Result<(),
     };
     let mut archives = Vec::new();
     for entry in contents {
+        scan.check()?;
         let entry = entry?;
         let name = entry.file_name();
         if let Some(name) = name.to_str()
@@ -119,11 +200,18 @@ fn visit_ledger(state: &Path, mut visit: impl FnMut(LedgerRecord)) -> Result<(),
         }
     }
     archives.sort_unstable();
-    visit_history_records(&state.join("ledger.jsonl.1"), &mut visit)?;
-    for path in archives {
-        visit_history_records(&path, &mut visit)?;
+    for path in std::iter::once(state.join("ledger.jsonl.1")).chain(archives) {
+        if let Some(file) = scan.open(&path)?
+            && active
+                .as_ref()
+                .is_none_or(|active| active.identity != file.identity)
+        {
+            visit_history_records(file, &mut visit)?;
+        }
     }
-    visit_history_records(&state.join(LEDGER), visit)?;
+    if let Some(file) = active {
+        visit_history_records(file, visit)?;
+    }
     Ok(())
 }
 
@@ -361,13 +449,13 @@ struct Decision {
     estimate: Option<u64>,
 }
 
-fn memory_history(state: &Path, period: &Period) -> Result<HistoryMemory, StoreError> {
+fn memory_history(scan: Scan, state: &Path, period: &Period) -> Result<HistoryMemory, StoreError> {
     let mut days = BTreeSet::new();
     let mut waited_starts = 0;
     let mut paused_starts = 0;
     let mut stops = Vec::new();
     let mut latest = None;
-    visit_logs::<Decision>(state, "decisions.jsonl", |row| {
+    visit_logs::<Decision>(scan, state, "decisions.jsonl", |row| {
         if !period.contains(&row.ts) {
             return;
         }

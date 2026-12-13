@@ -16,6 +16,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MACHINE: &str = "[cpu]
 headroom_threads = 0
+[dashboard]
+enabled = false
 [enforcement]
 mode = 'advisory'
 conflicts = [{ name = 'fake-scheduler', socket = 'CONFLICT_SOCKET' }]

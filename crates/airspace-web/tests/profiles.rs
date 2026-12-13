@@ -1,0 +1,1149 @@
+mod support;
+
+use std::io::{BufRead, BufReader, Write};
+use std::net::SocketAddr;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use airspace_proto::{
+    Message, NewWork, Priority, ProfileDoc, ProfilesDoc, Request, Response, StatusDoc,
+};
+use airspace_server::{Caller, ServeError};
+use airspace_web::pages::{Ctx, Page, PageError, PageRequest, Reach, Snapshot, Tab, profiles};
+use airspace_web::{Backend, serve};
+use serde_json::{Value, json};
+use support::{Reply, ScriptedBackend, config, connect, exchange, get, post, run};
+
+const READS: [Request; 2] = [Request::Status {}, Request::ProfileList {}];
+const TOKEN: &str = "tok-5b0e9d27c4a1f8e3";
+
+fn ctx(host: Option<&str>) -> Ctx {
+    Ctx {
+        now: "2026-12-11T20:52:00Z".parse().unwrap(),
+        zone: jiff::tz::TimeZone::UTC,
+        reach: Reach {
+            bound: vec!["127.0.0.1:7878".parse().unwrap()],
+            lan_on: false,
+        },
+        config_path: "machine.toml".into(),
+        host: host.map(str::to_owned),
+    }
+}
+
+fn render_with(
+    status: StatusDoc,
+    profiles: ProfilesDoc,
+    name: Option<&str>,
+    ctx: &Ctx,
+) -> Result<Page, PageError> {
+    let backend: Arc<dyn Backend> = Arc::new(ScriptedBackend::default());
+    let snapshot = Snapshot { status, profiles };
+    profiles::render(&PageRequest {
+        backend: &backend,
+        snapshot: &snapshot,
+        ctx,
+        params: name.map(str::to_owned).into_iter().collect(),
+        query: vec![],
+    })
+}
+
+fn render(name: Option<&str>) -> Page {
+    render_with(
+        support::status_fixture(),
+        support::profiles_fixture(),
+        name,
+        &ctx(None),
+    )
+    .unwrap()
+}
+
+fn edited(change: impl FnOnce(&mut ProfileDoc), name: &str) -> Page {
+    let mut docs = support::profiles_fixture();
+    change(docs.profiles.iter_mut().find(|p| p.name == name).unwrap());
+    render_with(support::status_fixture(), docs, Some(name), &ctx(None)).unwrap()
+}
+
+fn region(page: &Page, id: &str) -> String {
+    let matches: Vec<_> = page.regions.iter().filter(|r| r.id == id).collect();
+    assert_eq!(matches.len(), 1, "region {id}");
+    let html = matches[0].html.as_str();
+    assert!(html.contains(&format!(r#"data-region="{id}""#)));
+    html.to_owned()
+}
+
+fn unescape(value: &str) -> String {
+    value
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+}
+
+fn tags<'a>(html: &'a str, needle: &str) -> Vec<&'a str> {
+    html.match_indices(needle)
+        .map(|(position, _)| {
+            let start = html[..position].rfind('<').unwrap();
+            let end = position + html[position..].find('>').unwrap() + 1;
+            &html[start..end]
+        })
+        .collect()
+}
+
+fn attribute(tag: &str, name: &str) -> String {
+    let marker = format!(r#" {name}=""#);
+    let start = tag
+        .find(&marker)
+        .unwrap_or_else(|| panic!("{name} in {tag}"))
+        + marker.len();
+    unescape(&tag[start..start + tag[start..].find('"').unwrap()])
+}
+
+fn args(tag: &str) -> Value {
+    serde_json::from_str(&attribute(tag, "data-args")).unwrap()
+}
+
+fn text(html: &str) -> String {
+    let mut out = String::new();
+    let mut inside = false;
+    for character in html.chars() {
+        match character {
+            '<' => inside = true,
+            '>' => inside = false,
+            _ if !inside => out.push(character),
+            _ => {}
+        }
+    }
+    unescape(&out)
+}
+
+fn words(html: &str) -> String {
+    text(html).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn writes_to<'a>(html: &'a str, key: &str) -> Vec<&'a str> {
+    tags(html, r#"data-op="config_set""#)
+        .into_iter()
+        .filter(|tag| args(tag)["key"] == key)
+        .collect()
+}
+
+fn values(html: &str, key: &str) -> Vec<String> {
+    writes_to(html, key)
+        .iter()
+        .map(|tag| args(tag)["value"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn list_row(html: &str, name: &str) -> String {
+    let marker = format!(r#"data-profile="{name}""#);
+    let at = html.find(&marker).unwrap();
+    let start = html[..at].rfind("<li").unwrap();
+    let end = at + html[at..].find("</li>").unwrap();
+    html[start..end].to_owned()
+}
+
+fn cells(html: &str) -> Vec<(u32, bool)> {
+    tags(html, "data-cpu=")
+        .iter()
+        .map(|tag| {
+            let checked = attribute(tag, "aria-checked") == "true";
+            assert_eq!(tag.contains("t kept"), checked, "{tag}");
+            assert_eq!(tag.contains("t free"), !checked, "{tag}");
+            (attribute(tag, "data-cpu").parse().unwrap(), checked)
+        })
+        .collect()
+}
+
+fn selected(html: &str) -> Vec<u32> {
+    cells(html)
+        .into_iter()
+        .filter_map(|(cpu, checked)| checked.then_some(cpu))
+        .collect()
+}
+
+fn picker(html: &str) -> &str {
+    tags(html, r#"class="cpupick""#)[0]
+}
+
+#[test]
+fn the_list_shows_every_profile_with_its_thread_bar_margin_and_marks() {
+    let page = render(None);
+    let html = region(&page, "list");
+    assert_eq!(page.tab, Tab::Profiles);
+    assert_eq!(tags(&html, "data-profile=").len(), 3);
+
+    let desk = list_row(&html, "desk");
+    assert!(desk.contains("--use:30"), "{desk}");
+    assert!(desk.contains("<em>in use · default</em>"), "{desk}");
+    assert!(words(&desk).contains("30/32 · 4.2 GiB"), "{desk}");
+    assert!(!desk.contains("hold-mark"));
+
+    let gaming = list_row(&html, "gaming");
+    assert!(gaming.contains("--use:12"), "{gaming}");
+    assert!(words(&gaming).contains("12/32 · 8 GiB"), "{gaming}");
+    assert!(gaming.contains("heavy</span>"), "{gaming}");
+    assert!(gaming.contains(r#"class="hold-mark""#));
+    assert!(!gaming.contains("<em>"));
+    assert!(gaming.contains(
+        r#"aria-label="airspace may use 12 of 32 threads; 8 GiB margin; heavy starts held""#
+    ));
+
+    let away = list_row(&html, "away");
+    assert!(away.contains("--use:32"), "{away}");
+    assert!(words(&away).contains("32/32 · 2 GiB"), "{away}");
+    assert!(!away.contains("<em>") && !away.contains("hold-mark"));
+    assert!(away.contains(r#"aria-label="airspace may use 32 of 32 threads; 2 GiB margin""#));
+}
+
+#[test]
+fn in_use_and_default_marks_follow_the_reading_independently() {
+    let mut docs = support::profiles_fixture();
+    docs.active.name = "gaming".into();
+    docs.default = "desk".into();
+    docs.profiles[2].new_work = NewWork::HoldAll;
+    let page = render_with(support::status_fixture(), docs, None, &ctx(None)).unwrap();
+    let html = region(&page, "list");
+    assert!(list_row(&html, "gaming").contains("<em>in use</em>"));
+    assert!(list_row(&html, "desk").contains("<em>default</em>"));
+    assert!(!list_row(&html, "away").contains("<em>"));
+    assert!(list_row(&html, "away").contains("all</span>"));
+    assert!(list_row(&html, "away").contains("; all starts held"));
+    assert_eq!(html.matches("<em>").count(), 2);
+}
+
+#[test]
+fn the_default_profile_leads_the_list() {
+    let mut docs = support::profiles_fixture();
+    docs.default = "away".into();
+    let page = render_with(support::status_fixture(), docs, None, &ctx(None)).unwrap();
+    let links: Vec<_> = tags(&region(&page, "list"), "data-profile=")
+        .iter()
+        .map(|tag| attribute(tag, "href"))
+        .collect();
+    assert_eq!(
+        links,
+        ["/profiles/away", "/profiles/desk", "/profiles/gaming"]
+    );
+}
+
+#[test]
+fn the_active_profile_is_selected_by_default_and_the_named_one_otherwise() {
+    for (name, current) in [
+        (None, "desk"),
+        (Some("gaming"), "gaming"),
+        (Some("away"), "away"),
+    ] {
+        let page = render(name);
+        let list = region(&page, "list");
+        assert_eq!(list.matches("aria-current").count(), 1);
+        assert!(list_row(&list, current).contains(r#"aria-current="page""#));
+        assert!(list_row(&list, current).starts_with(r#"<li class="sel""#));
+        assert!(region(&page, "editor").contains(&format!("<h2>{current}</h2>")));
+    }
+    let links: Vec<_> = tags(&region(&render(None), "list"), "data-profile=")
+        .iter()
+        .map(|tag| attribute(tag, "href"))
+        .collect();
+    assert_eq!(
+        links,
+        ["/profiles/desk", "/profiles/gaming", "/profiles/away"]
+    );
+}
+
+#[test]
+fn a_profile_name_is_percent_encoded_in_its_link_and_escaped_in_its_text() {
+    let mut docs = support::profiles_fixture();
+    docs.profiles[2].name = "a b<&>".into();
+    let page = render_with(support::status_fixture(), docs, None, &ctx(None)).unwrap();
+    let html = region(&page, "list");
+    assert!(
+        html.contains(r#"href="/profiles/a%20b%3C%26%3E""#),
+        "{html}"
+    );
+    assert!(html.contains("a b&lt;&amp;&gt;"));
+    assert!(!html.contains("a b<&>"));
+}
+
+#[test]
+fn new_profile_is_a_name_field_that_writes_new_work_start() {
+    let html = region(&render(None), "list");
+    let form = tags(&html, r#"class="new-profile""#)[0];
+    assert_eq!(attribute(form, "data-op"), "config_set");
+    assert_eq!(
+        args(form),
+        json!({"key": "profiles.{name}.new_work", "value": "start"})
+    );
+    assert_eq!(
+        attribute(form, "data-cmd"),
+        "aspc config set profiles.{name}.new_work start"
+    );
+    assert!(form.contains("data-write"));
+    let input = tags(&html, r#"aria-label="New profile name""#)[0];
+    assert!(input.contains("required"));
+    assert_eq!(attribute(input, "pattern"), r"[A-Za-z0-9_\-]+");
+    assert!(
+        !input.contains(" name="),
+        "an input name would join the body"
+    );
+}
+
+#[test]
+fn the_thread_stepper_shows_its_value_and_steps_by_one() {
+    let html = region(&render(Some("gaming")), "editor");
+    let stepper = tags(
+        &html,
+        r#"class="stepper" data-cmd="aspc config set profiles.gaming.max_threads"#,
+    );
+    assert_eq!(stepper.len(), 1);
+    assert_eq!(
+        attribute(stepper[0], "data-cmd"),
+        "aspc config set profiles.gaming.max_threads 12"
+    );
+    assert_eq!(values(&html, "profiles.gaming.max_threads"), ["11", "13"]);
+    let buttons = writes_to(&html, "profiles.gaming.max_threads");
+    assert_eq!(
+        attribute(buttons[0], "data-cmd"),
+        "aspc config set profiles.gaming.max_threads 11"
+    );
+    assert_eq!(
+        attribute(buttons[1], "data-cmd"),
+        "aspc config set profiles.gaming.max_threads 13"
+    );
+    assert!(buttons.iter().all(|tag| tag.contains("data-write")));
+    assert!(words(&html).contains("12 / 32"));
+}
+
+#[test]
+fn the_thread_stepper_stops_at_one_thread_and_at_every_host_thread() {
+    let low = region(&edited(|p| p.max_threads = 1, "gaming"), "editor");
+    assert_eq!(values(&low, "profiles.gaming.max_threads"), ["2"]);
+    let button = tags(&low, r#"aria-label="Fewer threads""#)[0];
+    assert!(button.contains(" disabled") && !button.contains("data-op"));
+
+    let high = region(&edited(|p| p.max_threads = 32, "gaming"), "editor");
+    assert_eq!(values(&high, "profiles.gaming.max_threads"), ["31"]);
+    let button = tags(&high, r#"aria-label="More threads""#)[0];
+    assert!(button.contains(" disabled") && !button.contains("data-op"));
+
+    let middle = region(&edited(|p| p.max_threads = 31, "gaming"), "editor");
+    assert_eq!(values(&middle, "profiles.gaming.max_threads"), ["30", "32"]);
+}
+
+#[test]
+fn the_margin_stepper_moves_in_half_gib_steps_sent_as_sizes() {
+    let html = region(&render(Some("gaming")), "editor");
+    assert_eq!(
+        values(&html, "profiles.gaming.margin"),
+        ["7.5GiB", "8.5GiB"]
+    );
+    let stepper = tags(
+        &html,
+        r#"class="stepper" data-cmd="aspc config set profiles.gaming.margin"#,
+    );
+    assert_eq!(
+        attribute(stepper[0], "data-cmd"),
+        "aspc config set profiles.gaming.margin 8GiB"
+    );
+    assert_eq!(
+        attribute(writes_to(&html, "profiles.gaming.margin")[1], "data-cmd"),
+        "aspc config set profiles.gaming.margin 8.5GiB"
+    );
+    assert!(words(&html).contains("8 GiB"));
+
+    let whole = region(&edited(|p| p.margin_bytes = 5 << 30, "gaming"), "editor");
+    assert_eq!(
+        values(&whole, "profiles.gaming.margin"),
+        ["4.5GiB", "5.5GiB"]
+    );
+}
+
+#[test]
+fn a_margin_off_the_half_gib_grid_snaps_to_the_grid_in_both_directions() {
+    let html = region(&render(Some("desk")), "editor");
+    assert_eq!(values(&html, "profiles.desk.margin"), ["4GiB", "4.5GiB"]);
+    let stepper = tags(
+        &html,
+        r#"class="stepper" data-cmd="aspc config set profiles.desk.margin"#,
+    );
+    assert_eq!(
+        attribute(stepper[0], "data-cmd"),
+        "aspc config set profiles.desk.margin 4509715661"
+    );
+    assert!(words(&html).contains("4.2 GiB"));
+}
+
+#[test]
+fn the_margin_stepper_stops_at_zero_and_at_installed_memory() {
+    let zero = region(&edited(|p| p.margin_bytes = 0, "gaming"), "editor");
+    assert_eq!(values(&zero, "profiles.gaming.margin"), ["0.5GiB"]);
+    let button = tags(&zero, r#"aria-label="Smaller margin""#)[0];
+    assert!(button.contains(" disabled") && !button.contains("data-op"));
+
+    let half = region(&edited(|p| p.margin_bytes = 1 << 29, "gaming"), "editor");
+    assert_eq!(values(&half, "profiles.gaming.margin"), ["0GiB", "1GiB"]);
+
+    let almost = region(
+        &edited(|p| p.margin_bytes = 59 * (1 << 30) + (1 << 29), "gaming"),
+        "editor",
+    );
+    assert_eq!(
+        values(&almost, "profiles.gaming.margin"),
+        ["59GiB", "60GiB"]
+    );
+
+    let full = region(&edited(|p| p.margin_bytes = 60 << 30, "gaming"), "editor");
+    assert_eq!(values(&full, "profiles.gaming.margin"), ["59.5GiB"]);
+    let button = tags(&full, r#"aria-label="Larger margin""#)[0];
+    assert!(button.contains(" disabled") && !button.contains("data-op"));
+}
+
+#[test]
+fn the_ring_picker_preselects_the_kept_cpus_and_posts_the_list() {
+    let html = region(&render(Some("gaming")), "editor");
+    let cells = cells(&html);
+    assert_eq!(cells.len(), 32);
+    assert_eq!(
+        cells.iter().map(|(cpu, _)| *cpu).collect::<Vec<_>>(),
+        (0..32).collect::<Vec<_>>()
+    );
+    let expected: Vec<u32> = (0..8).chain(16..24).collect();
+    assert_eq!(selected(&html), expected);
+
+    let pick = picker(&html);
+    assert_eq!(attribute(pick, "data-op"), "config_set");
+    assert_eq!(
+        args(pick),
+        json!({"key": "profiles.gaming.keep_cpus", "value": "0-7,16-23"})
+    );
+    assert_eq!(
+        attribute(pick, "data-cmd"),
+        "aspc config set profiles.gaming.keep_cpus 0-7,16-23"
+    );
+    assert!(pick.contains("data-write"));
+    assert!(html.contains(r#"<code class="cpu-list">0-7,16-23</code>"#));
+}
+
+#[test]
+fn ring_picker_cells_can_be_reached_by_keyboard_and_name_their_cpu() {
+    let html = region(&render(Some("gaming")), "editor");
+    let tags = tags(&html, "data-cpu=");
+    let stops: Vec<_> = tags
+        .iter()
+        .filter(|tag| tag.contains(r#"tabindex="0""#))
+        .collect();
+    assert_eq!(stops.len(), 1);
+    assert_eq!(attribute(stops[0], "data-cpu"), "0");
+    assert!(tags.iter().all(|tag| tag.contains(r#"role="checkbox""#)));
+    assert_eq!(attribute(tags[17], "aria-label"), "CPU 17");
+}
+
+#[test]
+fn the_ring_picker_shows_none_for_an_empty_list_and_quotes_it_in_the_command() {
+    let html = region(&render(Some("away")), "editor");
+    assert_eq!(selected(&html), Vec::<u32>::new());
+    let pick = picker(&html);
+    assert_eq!(args(pick)["value"], "");
+    assert_eq!(
+        attribute(pick, "data-cmd"),
+        "aspc config set profiles.away.keep_cpus ''"
+    );
+    assert!(html.contains(r#"<code class="cpu-list">none</code>"#));
+}
+
+#[test]
+fn the_ring_picker_normalises_ranges_singles_and_junk() {
+    for (list, kept, value) in [
+        ("0-1", vec![0, 1], "0-1"),
+        ("3,5-6,9", vec![3, 5, 6, 9], "3,5-6,9"),
+        ("1,2,3", vec![1, 2, 3], "1-3"),
+        ("0,2", vec![0, 2], "0,2"),
+        ("9,3-4,4-6", vec![3, 4, 5, 6, 9], "3-6,9"),
+        ("30-40", vec![30, 31], "30-31"),
+        ("31", vec![31], "31"),
+        ("32", vec![], ""),
+        ("7-0,x,,-,4-", vec![], ""),
+        (" 2 - 3 ", vec![2, 3], "2-3"),
+    ] {
+        let html = region(&edited(|p| p.keep_cpus = list.into(), "gaming"), "editor");
+        assert_eq!(selected(&html), kept, "{list}");
+        assert_eq!(args(picker(&html))["value"], value, "{list}");
+    }
+}
+
+#[test]
+fn the_ring_has_one_cell_per_host_thread() {
+    let mut status = support::status_fixture();
+    status.host.threads = 8;
+    let page = render_with(
+        status,
+        support::profiles_fixture(),
+        Some("gaming"),
+        &ctx(None),
+    )
+    .unwrap();
+    let html = region(&page, "editor");
+    assert_eq!(cells(&html).len(), 8);
+    assert_eq!(selected(&html), (0..8).collect::<Vec<_>>());
+    assert_eq!(args(picker(&html))["value"], "0-7");
+    assert_eq!(values(&html, "profiles.gaming.max_threads"), ["11"]);
+
+    let mut none = support::status_fixture();
+    none.host.threads = 0;
+    let page = render_with(
+        none,
+        support::profiles_fixture(),
+        Some("gaming"),
+        &ctx(None),
+    )
+    .unwrap();
+    let html = region(&page, "editor");
+    assert_eq!(cells(&html), []);
+    assert_eq!(args(picker(&html))["value"], "");
+}
+
+#[test]
+fn new_work_is_a_three_way_control_with_the_current_choice_pressed() {
+    let html = region(&render(Some("gaming")), "editor");
+    let options = writes_to(&html, "profiles.gaming.new_work");
+    assert_eq!(options.len(), 3);
+    let expected = [
+        ("Starts", "start", "false"),
+        ("Hold heavy", "hold-heavy", "true"),
+        ("Hold all", "hold-all", "false"),
+    ];
+    for (tag, (label, value, pressed)) in options.iter().zip(expected) {
+        assert_eq!(args(tag)["value"], value);
+        assert_eq!(attribute(tag, "aria-pressed"), pressed);
+        assert_eq!(
+            attribute(tag, "data-cmd"),
+            format!("aspc config set profiles.gaming.new_work {value}")
+        );
+        let at = html.find(*tag).unwrap() + tag.len();
+        assert!(
+            html[at..].starts_with(&format!("{label}</button>")),
+            "{label}"
+        );
+    }
+    for (work, pressed) in [
+        (NewWork::Start, 0),
+        (NewWork::HoldHeavy, 1),
+        (NewWork::HoldAll, 2),
+    ] {
+        let html = region(&edited(|p| p.new_work = work, "gaming"), "editor");
+        let states: Vec<_> = writes_to(&html, "profiles.gaming.new_work")
+            .iter()
+            .map(|tag| attribute(tag, "aria-pressed") == "true")
+            .collect();
+        assert_eq!(states.iter().filter(|on| **on).count(), 1);
+        assert!(states[pressed]);
+    }
+}
+
+#[test]
+fn each_client_in_priority_gets_a_low_normal_high_control() {
+    let html = region(&render(Some("gaming")), "editor");
+    assert_eq!(
+        values(&html, "profiles.gaming.priority.rucode"),
+        ["low", "normal", "high"]
+    );
+    let states: Vec<_> = writes_to(&html, "profiles.gaming.priority.rucode")
+        .iter()
+        .map(|tag| attribute(tag, "aria-pressed"))
+        .collect();
+    assert_eq!(states, ["true", "false", "false"]);
+    assert!(words(&html).contains("rucode priority"));
+    assert_eq!(
+        attribute(
+            writes_to(&html, "profiles.gaming.priority.rucode")[2],
+            "data-cmd"
+        ),
+        "aspc config set profiles.gaming.priority.rucode high"
+    );
+
+    let two = region(
+        &edited(
+            |p| {
+                p.priority.insert("cargo".into(), Priority::High);
+            },
+            "gaming",
+        ),
+        "editor",
+    );
+    assert_eq!(values(&two, "profiles.gaming.priority.cargo").len(), 3);
+    assert_eq!(values(&two, "profiles.gaming.priority.rucode").len(), 3);
+    let cargo: Vec<_> = writes_to(&two, "profiles.gaming.priority.cargo")
+        .iter()
+        .map(|tag| attribute(tag, "aria-pressed"))
+        .collect();
+    assert_eq!(cargo, ["false", "false", "true"]);
+}
+
+#[test]
+fn an_empty_priority_map_renders_no_priority_controls() {
+    for name in ["desk", "away"] {
+        let html = region(&render(Some(name)), "editor");
+        assert!(!html.contains(".priority."), "{html}");
+        assert!(!html.contains("priority"), "{html}");
+        assert_eq!(html.matches(r#"<div class="dial">"#).count(), 4);
+    }
+    let html = region(&edited(|p| p.priority.clear(), "gaming"), "editor");
+    assert!(!html.contains("priority"));
+}
+
+#[test]
+fn a_client_name_that_is_not_a_bare_key_shows_its_choice_without_controls() {
+    let html = region(
+        &edited(
+            |p| {
+                p.priority.clear();
+                p.priority.insert("a.b".into(), Priority::Normal);
+            },
+            "gaming",
+        ),
+        "editor",
+    );
+    assert_eq!(
+        writes_to(&html, "profiles.gaming.priority.a.b"),
+        Vec::<&str>::new()
+    );
+    assert!(!html.contains("priority.a.b"));
+    let pressed = tags(&html, r#"aria-pressed="true" disabled"#);
+    assert_eq!(pressed.len(), 1);
+    assert!(words(&html).contains("a.b priority"));
+}
+
+#[test]
+fn use_posts_profile_use_with_the_for_row_of_the_header_menu() {
+    let page = render(Some("gaming"));
+    let html = region(&page, "editor");
+    let form = tags(&html, r#"data-op="profile_use""#);
+    assert_eq!(form.len(), 1);
+    assert!(form[0].starts_with("<form "));
+    assert_eq!(args(form[0]), json!({"name": "gaming"}));
+    assert_eq!(attribute(form[0], "data-cmd"), "aspc profile use gaming");
+    assert!(form[0].contains("data-write"));
+    let source = attribute(form[0], "data-duration-source");
+    assert_eq!(source, "use-duration");
+    assert!(words(&html).contains("Use gaming…"));
+
+    let group = &html[html.find(&format!(r#"id="{source}""#)).unwrap()..];
+    let group = &group[..group.find("</div>").unwrap()];
+    assert!(group.starts_with(&format!(
+        r#"id="{source}" class="for" data-duration-group data-write"#
+    )));
+    assert!(group.contains(r#"<input type="hidden" name="for_ms" value="">"#));
+    assert!(group.contains(r#"<input type="time" name="until""#));
+    for duration in ["", "3600000", "7200000", "until"] {
+        assert!(
+            group.contains(&format!(r#"data-duration="{duration}""#)),
+            "{duration}"
+        );
+    }
+    assert_eq!(group.matches(r#"aria-pressed="true""#).count(), 1);
+    assert_ne!(source, "profile-duration");
+}
+
+#[test]
+fn use_quotes_a_profile_name_the_shell_would_split() {
+    let mut docs = support::profiles_fixture();
+    docs.profiles[1].name = "it's mine".into();
+    let page = render_with(
+        support::status_fixture(),
+        docs,
+        Some("it's mine"),
+        &ctx(None),
+    )
+    .unwrap();
+    let html = region(&page, "editor");
+    let form = tags(&html, r#"data-op="profile_use""#)[0];
+    assert_eq!(args(form), json!({"name": "it's mine"}));
+    assert_eq!(
+        attribute(form, "data-cmd"),
+        r#"aspc profile use 'it'"'"'s mine'"#
+    );
+    assert_eq!(
+        values(&html, "profiles.it's mine.max_threads"),
+        ["11", "13"]
+    );
+    assert_eq!(
+        attribute(
+            writes_to(&html, "profiles.it's mine.max_threads")[0],
+            "data-cmd"
+        ),
+        r#"aspc config set 'profiles.it'"'"'s mine.max_threads' 11"#
+    );
+}
+
+#[test]
+fn the_toml_block_shows_the_resolved_dials_under_the_config_path() {
+    let html = region(&render(Some("gaming")), "editor");
+    let details = &html[html.find("<details").unwrap()..];
+    assert!(details.starts_with(r#"<details class="file"><summary>"#));
+    assert!(!details.split('>').next().unwrap().contains("open"));
+    assert!(details.contains("<code>machine.toml</code></summary>"));
+    let block = &details[details.find(r#"<div class="toml">"#).unwrap()..];
+    let toml = text(&block[..block.find("</div>").unwrap()]);
+    let lines: Vec<String> = toml
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "[profiles.gaming]",
+            r#"keep_cpus = "0-7,16-23""#,
+            "max_threads = 12",
+            r#"margin = "8GiB""#,
+            r#"new_work = "hold-heavy""#,
+            r#"priority = { rucode = "low" }"#,
+        ]
+    );
+}
+
+#[test]
+fn the_toml_block_omits_priority_when_empty_and_escapes_what_it_shows() {
+    let html = region(&render(Some("desk")), "editor");
+    let toml = text(&html[html.find(r#"<div class="toml">"#).unwrap()..]);
+    assert!(toml.contains("[profiles.desk]"));
+    assert!(toml.contains(r#"keep_cpus   = "0-1""#), "{toml}");
+    assert!(toml.contains("max_threads = 30"));
+    assert!(toml.contains(r#"margin      = "4509715661""#));
+    assert!(toml.contains(r#"new_work    = "start""#));
+    assert!(!toml.contains("priority"));
+
+    let mut docs = support::profiles_fixture();
+    docs.profiles[1].name = "a b".into();
+    docs.profiles[1].priority.clear();
+    docs.profiles[1]
+        .priority
+        .insert("x\"<y>".into(), Priority::High);
+    let mut context = ctx(None);
+    context.config_path = "/home/<me>/machine.toml".into();
+    let page = render_with(support::status_fixture(), docs, Some("a b"), &context).unwrap();
+    let html = region(&page, "editor");
+    assert!(html.contains("<code>/home/&lt;me&gt;/machine.toml</code>"));
+    assert!(!html.contains("<me>") && !html.contains("<y>"));
+    let toml = text(&html[html.find(r#"<div class="toml">"#).unwrap()..]);
+    assert!(toml.contains(r#"[profiles."a b"]"#), "{toml}");
+    assert!(toml.contains(r#"{ "x\"<y>" = "high" }"#), "{toml}");
+}
+
+#[test]
+fn an_unknown_profile_is_not_found_and_an_unmatched_active_one_leaves_the_editor_empty() {
+    let result = render_with(
+        support::status_fixture(),
+        support::profiles_fixture(),
+        Some("missing"),
+        &ctx(None),
+    );
+    assert_eq!(result.err(), Some(PageError::NotFound));
+    let result = render_with(
+        support::status_fixture(),
+        support::profiles_fixture(),
+        Some("Gaming"),
+        &ctx(None),
+    );
+    assert_eq!(result.err(), Some(PageError::NotFound));
+
+    let mut docs = support::profiles_fixture();
+    docs.active.name = "gone".into();
+    let page = render_with(support::status_fixture(), docs, None, &ctx(None)).unwrap();
+    assert_eq!(
+        region(&page, "editor"),
+        r#"<section class="p-editor" data-region="editor"></section>"#
+    );
+    assert_eq!(region(&page, "list").matches("aria-current").count(), 0);
+}
+
+fn chips(html: &str) -> Vec<(String, String)> {
+    let reach = &html[html.find(r#"class="v reach""#).unwrap()..];
+    let reach = &reach[..reach.find("</span></li>").unwrap()];
+    reach
+        .split("<span class=\"")
+        .skip(1)
+        .map(|chip| {
+            let (class, rest) = chip.split_once('"').unwrap();
+            let (_, label) = rest.split_once('>').unwrap();
+            (class.to_owned(), text(label))
+        })
+        .collect()
+}
+
+#[test]
+fn reach_chips_show_each_bound_address_and_whether_lan_is_on() {
+    let mut context = ctx(None);
+    context.reach = Reach {
+        bound: vec![
+            "127.0.0.1:7878".parse().unwrap(),
+            "[::1]:7878".parse().unwrap(),
+            "192.168.1.5:7878".parse().unwrap(),
+        ],
+        lan_on: true,
+    };
+    let page = render_with(
+        support::status_fixture(),
+        support::profiles_fixture(),
+        None,
+        &context,
+    )
+    .unwrap();
+    let html = region(&page, "machine");
+    assert!(html.contains("<h2>This machine</h2>"));
+    assert_eq!(
+        chips(&html),
+        [
+            ("on".to_owned(), "127.0.0.1:7878".to_owned()),
+            ("on".to_owned(), "[::1]:7878".to_owned()),
+            ("on".to_owned(), "192.168.1.5:7878".to_owned()),
+            ("on".to_owned(), "LAN".to_owned()),
+            ("off".to_owned(), "tailscale".to_owned()),
+        ]
+    );
+
+    let html = region(&render(None), "machine");
+    assert_eq!(
+        chips(&html),
+        [
+            ("on".to_owned(), "127.0.0.1:7878".to_owned()),
+            ("off".to_owned(), "LAN".to_owned()),
+            ("off".to_owned(), "tailscale".to_owned()),
+        ]
+    );
+    assert!(!words(&html).contains("Others yield after"));
+}
+
+#[test]
+fn the_tailscale_chip_is_active_only_for_a_ts_net_host() {
+    for (host, active) in [
+        (Some("devbox.example.ts.net"), true),
+        (Some("devbox.example.ts.net:443"), true),
+        (Some("DevBox.Example.TS.NET"), true),
+        (Some("devbox.example.ts.net."), true),
+        (Some("localhost"), false),
+        (Some("localhost:7878"), false),
+        (Some("127.0.0.1:7878"), false),
+        (Some("[::1]:7878"), false),
+        (Some("ts.net"), false),
+        (Some("notts.net"), false),
+        (Some("devbox.ts.net.example.com"), false),
+        (Some("devbox.ts.net:evil"), false),
+        (Some(""), false),
+        (None, false),
+    ] {
+        let page = render_with(
+            support::status_fixture(),
+            support::profiles_fixture(),
+            None,
+            &ctx(host),
+        )
+        .unwrap();
+        let tailscale = chips(&region(&page, "machine")).pop().unwrap();
+        assert_eq!(tailscale.1, "tailscale");
+        assert_eq!(tailscale.0 == "on", active, "{host:?}");
+    }
+}
+
+#[test]
+fn the_page_answers_after_one_read_of_each_document_with_every_region() {
+    let backend = ScriptedBackend::reading();
+    let response = get(run(&backend), "/profiles");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.header("content-type"), "text/html; charset=utf-8");
+    backend.assert_calls(&READS);
+    let html = response.text();
+    for id in ["header", "list", "editor", "machine"] {
+        assert_eq!(
+            html.matches(&format!(r#"data-region="{id}""#)).count(),
+            1,
+            "{id}"
+        );
+    }
+    assert!(html.contains(r#"<a href="/profiles" aria-current="page">Profiles</a>"#));
+    assert!(html.contains("<h2>desk</h2>"));
+    assert!(html.contains(r#"data-profile="gaming""#));
+    assert!(html.contains("Use desk…"));
+    let order: Vec<_> = ["list", "editor", "machine"]
+        .iter()
+        .map(|id| html.find(&format!(r#"data-region="{id}""#)).unwrap())
+        .collect();
+    assert!(order.is_sorted());
+}
+
+#[test]
+fn a_named_profile_page_selects_that_profile() {
+    let backend = ScriptedBackend::reading();
+    let response = get(run(&backend), "/profiles/gaming");
+    assert_eq!(response.status, 200);
+    backend.assert_calls(&READS);
+    let html = response.text();
+    assert!(html.contains("<h2>gaming</h2>"));
+    assert!(html.contains("Use gaming…"));
+    assert!(html.contains(r#"data-cmd="aspc config set profiles.gaming.max_threads 11""#));
+    assert!(html.contains(r#"data-cmd="aspc config set profiles.gaming.max_threads 12""#));
+}
+
+#[test]
+fn an_encoded_profile_name_in_the_path_finds_its_profile() {
+    let mut docs = support::profiles_fixture();
+    docs.profiles[2].name = "my away".into();
+    let backend = ScriptedBackend::script([
+        (
+            Request::Status {},
+            Response::Status(Box::new(support::status_fixture())).into(),
+        ),
+        (Request::ProfileList {}, Response::Profiles(docs).into()),
+    ]);
+    let response = get(run(&backend), "/profiles/my%20away");
+    assert_eq!(response.status, 200);
+    assert!(response.text().contains("<h2>my away</h2>"));
+}
+
+#[test]
+fn an_unknown_profile_answers_404_with_a_link_back_to_now() {
+    let backend = ScriptedBackend::reading();
+    let response = get(run(&backend), "/profiles/missing");
+    assert_eq!(response.status, 404);
+    assert_eq!(response.header("content-type"), "text/html; charset=utf-8");
+    assert!(response.text().contains("Not found"));
+    assert!(response.text().contains(r#"<a href="/">Now</a>"#));
+    assert!(!response.text().contains("data-region"));
+    backend.assert_calls(&READS);
+}
+
+#[test]
+fn only_configured_authorities_reach_the_profiles_page() {
+    let backend = ScriptedBackend::reading();
+    let addr = run(&backend);
+    let read = |host: &str| {
+        let request = format!(
+            "GET /profiles HTTP/1.1\r\nHost: {host}:{}\r\n{}\r\n\r\n",
+            addr.port(),
+            support::TEST_AUTH,
+        );
+        exchange(addr, request.as_bytes())
+    };
+    assert_eq!(read("devbox.example.ts.net").status, 421);
+    let response = read("localhost");
+    assert_eq!(response.status, 200);
+    let html = region_of(response.text(), "machine");
+    assert_eq!(
+        chips(&html).pop().unwrap(),
+        ("off".into(), "tailscale".into())
+    );
+    backend.assert_calls(&READS);
+}
+
+fn region_of(document: &str, id: &str) -> String {
+    let start = document.find(&format!(r#"data-region="{id}""#)).unwrap();
+    let start = document[..start].rfind("<section").unwrap();
+    let end = start + document[start..].find("</section>").unwrap() + "</section>".len();
+    document[start..end].to_owned()
+}
+
+#[test]
+fn a_failed_profile_list_read_answers_the_lost_contact_document() {
+    for reply in [Reply::Fail, Reply::Closed] {
+        let backend = ScriptedBackend::script([
+            (
+                Request::Status {},
+                Response::Status(Box::new(support::status_fixture())).into(),
+            ),
+            (Request::ProfileList {}, reply),
+        ]);
+        let response = get(run(&backend), "/profiles");
+        assert_eq!(response.status, 503);
+        assert!(response.text().contains("Offline"));
+        assert!(response.text().contains("data-reload-on-contact"));
+        assert!(!response.text().contains("data-region=\"list\""));
+        backend.assert_calls(&READS);
+    }
+}
+
+struct Events(BufReader<std::net::TcpStream>);
+
+impl Events {
+    fn open(addr: SocketAddr, view: &str) -> Self {
+        let mut socket = connect(addr);
+        write!(
+            socket,
+            "GET /events?view={view} HTTP/1.1\r\nHost: {addr}\r\n{}\r\n\r\n",
+            support::TEST_AUTH
+        )
+        .unwrap();
+        let mut stream = Self(BufReader::new(socket));
+        assert_eq!(stream.line(), "HTTP/1.1 200 OK");
+        while !stream.line().is_empty() {}
+        assert_eq!(stream.line(), "retry: 2000");
+        assert_eq!(stream.line(), "");
+        stream
+    }
+
+    fn line(&mut self) -> String {
+        let mut line = String::new();
+        assert_ne!(self.0.read_line(&mut line).unwrap(), 0);
+        line.trim_end_matches(['\r', '\n']).into()
+    }
+
+    fn event(&mut self) -> (String, Value) {
+        let name = self.line().strip_prefix("event: ").unwrap().to_owned();
+        let data = serde_json::from_str(self.line().strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(self.line(), "");
+        (name, data)
+    }
+}
+
+fn region_ids(frame: &Value) -> Vec<&str> {
+    frame["regions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|region| region["id"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn a_lost_profile_list_reading_recovers_on_the_next_reading_of_the_stream() {
+    let mut recovered = support::status_fixture();
+    recovered.sampled_at = "2026-12-11T14:52:02-06:00".into();
+    let ok = |status: StatusDoc| {
+        [
+            (
+                Request::Status {},
+                Response::Status(Box::new(status)).into(),
+            ),
+            (
+                Request::ProfileList {},
+                Response::Profiles(support::profiles_fixture()).into(),
+            ),
+        ]
+    };
+    let script: Vec<(Request, Reply)> = ok(support::status_fixture())
+        .into_iter()
+        .chain([
+            (
+                Request::Status {},
+                Response::Status(Box::new(support::status_fixture())).into(),
+            ),
+            (Request::ProfileList {}, Reply::Fail),
+        ])
+        .chain(ok(recovered))
+        .collect();
+    let backend = ScriptedBackend::script(script);
+    let mut stream = Events::open(run(&backend), "%2Fprofiles%2Fgaming");
+
+    let (name, first) = stream.event();
+    assert_eq!(name, "regions");
+    assert_eq!(region_ids(&first), ["header", "list", "editor", "machine"]);
+    let editor = first["regions"][2]["html"].as_str().unwrap();
+    assert!(editor.contains("<h2>gaming</h2>"));
+
+    let (name, lost) = stream.event();
+    assert_eq!(name, "contact");
+    assert_eq!(lost["state"], "lost");
+
+    let (name, ok) = stream.event();
+    assert_eq!(name, "contact");
+    assert_eq!(ok["state"], "ok");
+    let (name, again) = stream.event();
+    assert_eq!(name, "regions");
+    assert_eq!(again["sampled_at"], "2026-12-11T14:52:02-06:00");
+    assert_eq!(region_ids(&again), ["header", "list", "editor", "machine"]);
+    backend.assert_calls(&[
+        Request::Status {},
+        Request::ProfileList {},
+        Request::Status {},
+        Request::ProfileList {},
+        Request::Status {},
+        Request::ProfileList {},
+    ]);
+}
+
+#[derive(Default)]
+struct Silence {
+    calls: Mutex<Vec<(Caller, Message)>>,
+    held: Mutex<Vec<Sender<Message>>>,
+}
+
+#[derive(Clone, Default)]
+struct SilentBackend(Arc<Silence>);
+
+impl Backend for SilentBackend {
+    fn dispatch(&self, caller: Caller, request: Message) -> Result<Receiver<Message>, ServeError> {
+        self.0.calls.lock().unwrap().push((caller, request));
+        let (send, receive) = mpsc::channel();
+        self.0.held.lock().unwrap().push(send);
+        Ok(receive)
+    }
+}
+
+#[test]
+fn a_config_set_or_profile_use_that_never_answers_ends_as_no_answer() {
+    let backend = SilentBackend::default();
+    let addr = serve(config(), backend.clone()).unwrap().bound[0];
+    let writes = [
+        (
+            "config_set",
+            r#"{"key":"profiles.gaming.max_threads","value":"13"}"#,
+        ),
+        ("profile_use", r#"{"name":"gaming","for_ms":3600000}"#),
+    ];
+    let waits: Vec<_> = writes
+        .into_iter()
+        .map(|(op, body)| {
+            thread::spawn(move || {
+                let started = Instant::now();
+                let response = post(
+                    addr,
+                    &format!("/api/{op}"),
+                    &[
+                        ("Content-Type", "application/json"),
+                        ("Authorization", &format!("Bearer {TOKEN}")),
+                    ],
+                    body.as_bytes(),
+                );
+                (started.elapsed(), response)
+            })
+        })
+        .collect();
+    for wait in waits {
+        let (elapsed, response) = wait.join().unwrap();
+        assert_eq!(response.status, 504);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["code"], "no_answer");
+        assert!(elapsed >= Duration::from_millis(9_500) && elapsed < Duration::from_secs(12));
+    }
+    let mut calls: Vec<_> = backend
+        .0
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(caller, message)| {
+            assert!(
+                *caller
+                    == Caller::Remote {
+                        token: Some(TOKEN.into())
+                    }
+            );
+            message.clone()
+        })
+        .collect();
+    calls.sort_by_key(|message| format!("{message:?}"));
+    assert_eq!(
+        calls,
+        [
+            Message::Request(Request::ConfigSet {
+                key: "profiles.gaming.max_threads".into(),
+                value: "13".into(),
+            }),
+            Message::Request(Request::ProfileUse {
+                name: "gaming".into(),
+                for_ms: Some(3_600_000),
+                until: None,
+            }),
+        ]
+    );
+}
