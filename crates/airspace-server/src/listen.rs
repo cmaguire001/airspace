@@ -23,6 +23,7 @@ pub struct ServerConfig {
     pub token_file: PathBuf,
     /// The only uid a socket peer may have.
     pub peer_uid: u32,
+    ledger_path: PathBuf,
 }
 
 impl ServerConfig {
@@ -32,6 +33,7 @@ impl ServerConfig {
             socket,
             token_file: token_path(&config.dashboard, state_dir),
             peer_uid: getuid().as_raw(),
+            ledger_path: state_dir.join("ledger.jsonl"),
         }
     }
 }
@@ -73,7 +75,12 @@ pub fn start(config: ServerConfig, engine: Engine) -> Result<Running, ServeError
     thread::Builder::new()
         .name("airspace-accept".into())
         .spawn(move || {
-            let _ = exits.send(accept_loop(&listener, &accepting, peer_uid));
+            let _ = exits.send(accept_loop(
+                &listener,
+                &accepting,
+                peer_uid,
+                &config.ledger_path,
+            ));
         })
         .map_err(|source| ServeError::io("start the accept thread", source))?;
     Ok(Running {
@@ -149,15 +156,21 @@ fn private_dir(dir: &Path) -> Result<(), ServeError> {
     Ok(())
 }
 
-fn accept_loop(listener: &UnixListener, handle: &EngineHandle, peer_uid: u32) -> ServeError {
+fn accept_loop(
+    listener: &UnixListener,
+    handle: &EngineHandle,
+    peer_uid: u32,
+    ledger: &Path,
+) -> ServeError {
     loop {
         match listener.accept() {
             Ok((stream, _)) => {
                 let handle = handle.clone();
+                let ledger = ledger.to_path_buf();
                 // A connection whose thread cannot start is closed when the closure drops.
                 let _ = thread::Builder::new()
                     .name("airspace-conn".into())
-                    .spawn(move || serve(stream, &handle, peer_uid));
+                    .spawn(move || serve(stream, &handle, peer_uid, &ledger));
             }
             Err(error)
                 if matches!(

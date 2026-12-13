@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 
 use airspace_model::DashboardConfig;
 use rustix::fs::{Mode, OFlags, open};
+#[cfg(target_os = "linux")]
 use rustix::io::Errno;
+#[cfg(target_os = "linux")]
 use rustix::rand::{GetRandomFlags, getrandom};
 
 use crate::{PendingFile, parent_dir, private_dir, sync_parent};
@@ -106,7 +108,16 @@ fn invalid_token() -> io::Error {
 
 pub fn mint_token() -> io::Result<String> {
     let mut bytes = [0; TOKEN_BYTES];
-    let mut remaining = &mut bytes[..];
+    fill_random(&mut bytes)?;
+    let mut token = String::with_capacity(TOKEN_LEN);
+    for byte in bytes {
+        write!(token, "{byte:02x}").expect("formatting into a string cannot fail");
+    }
+    Ok(token)
+}
+
+#[cfg(target_os = "linux")]
+fn fill_random(mut remaining: &mut [u8]) -> io::Result<()> {
     while !remaining.is_empty() {
         match getrandom(&mut *remaining, GetRandomFlags::empty()) {
             Ok(0) => {
@@ -120,9 +131,10 @@ pub fn mint_token() -> io::Result<String> {
             Err(error) => return Err(error.into()),
         }
     }
-    let mut token = String::with_capacity(TOKEN_LEN);
-    for byte in bytes {
-        write!(token, "{byte:02x}").expect("formatting into a string cannot fail");
-    }
-    Ok(token)
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn fill_random(bytes: &mut [u8]) -> io::Result<()> {
+    File::open("/dev/urandom")?.read_exact(bytes)
 }

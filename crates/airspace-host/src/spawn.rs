@@ -8,9 +8,11 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+#[cfg(target_os = "linux")]
 use airspace_model::CpuList;
 use rustix::fs::{Mode, OFlags};
 use rustix::process::Pid;
+#[cfg(target_os = "linux")]
 use rustix::thread::CpuSet;
 
 use crate::LinuxHost;
@@ -30,7 +32,10 @@ impl Spawner for LinuxHost {
             affinity,
             cgroup_procs,
         } = request;
+        #[cfg(target_os = "linux")]
         let cpu_set = affinity.as_ref().map(cpu_set_for).transpose()?;
+        #[cfg(not(target_os = "linux"))]
+        let _ = affinity;
         let procs = cgroup_procs
             .as_deref()
             .map(|path| {
@@ -52,7 +57,12 @@ impl Spawner for LinuxHost {
             .stdin(stdin)
             .stdout(stdout)
             .stderr(stderr);
-        place_in_session(&mut command_line, cpu_set, procs);
+        place_in_session(
+            &mut command_line,
+            #[cfg(target_os = "linux")]
+            cpu_set,
+            procs,
+        );
         let child = command_line
             .spawn()
             .map_err(|err| HostError::io(&self.shim.program, err))?;
@@ -114,6 +124,7 @@ impl PortProbe for LinuxHost {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn cpu_set_for(list: &CpuList) -> Result<CpuSet, HostError> {
     let mut set = CpuSet::new();
     let mut any = false;
@@ -155,7 +166,11 @@ fn job_stdio(stdio: JobStdio) -> Result<(Stdio, Stdio, Stdio), HostError> {
 }
 
 #[allow(unsafe_code)]
-fn place_in_session(command: &mut Command, cpu_set: Option<CpuSet>, procs: Option<OwnedFd>) {
+fn place_in_session(
+    command: &mut Command,
+    #[cfg(target_os = "linux")] cpu_set: Option<CpuSet>,
+    procs: Option<OwnedFd>,
+) {
     // SAFETY: the closure runs in the forked child before exec, where only async-signal-safe
     // work is allowed: it makes raw system calls on values built before the fork and never
     // allocates (errno converts to io::Error without allocation).
@@ -165,6 +180,7 @@ fn place_in_session(command: &mut Command, cpu_set: Option<CpuSet>, procs: Optio
                 rustix::io::write(fd, b"0")?;
             }
             rustix::process::setsid()?;
+            #[cfg(target_os = "linux")]
             if let Some(set) = &cpu_set {
                 rustix::thread::sched_setaffinity(None, set)?;
             }

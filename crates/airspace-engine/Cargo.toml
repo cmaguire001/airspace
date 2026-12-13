@@ -17,7 +17,7 @@ airspace-provision = { path = "../airspace-provision" }
 airspace-sched = { path = "../airspace-sched" }
 airspace-store = { path = "../airspace-store" }
 jiff.workspace = true
-rustix = { workspace = true, features = ["event", "fs", "pipe"] }
+rustix = { workspace = true, features = ["event", "fs"] }
 serde.workspace = true
 serde_json.workspace = true
 

@@ -1,11 +1,13 @@
 use std::io::{self, ErrorKind};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
 
 use airspace_proto::{
-    MAX_LINE_BYTES, Message, Request, Response, read_line, server_hello, write_line,
+    GateFinishedSummary, LedgerRecordRef, MAX_LINE_BYTES, Message, Outcome, Request, Response,
+    Severity, TruncatedGateResult, read_line, server_hello, write_line,
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
@@ -25,7 +27,7 @@ struct Conn {
     fds: Option<[OwnedFd; 3]>,
 }
 
-pub(crate) fn serve(stream: UnixStream, handle: &EngineHandle, peer_uid: u32) {
+pub(crate) fn serve(stream: UnixStream, handle: &EngineHandle, peer_uid: u32, ledger: &Path) {
     let mut conn = Conn {
         stream,
         pending: Vec::new(),
@@ -72,7 +74,7 @@ pub(crate) fn serve(stream: UnixStream, handle: &EngineHandle, peer_uid: u32) {
             return;
         }
     };
-    let finished = conn.stream_events(&dispatched.events);
+    let finished = conn.stream_events(&dispatched.events, ledger);
     if let Some(attachment) = dispatched.attachment {
         if finished {
             handle.done(attachment);
@@ -132,19 +134,25 @@ impl Conn {
     }
 
     // True when the stream ended with its terminal or single reply, false when the client left.
-    fn stream_events(&mut self, events: &Receiver<Message>) -> bool {
+    fn stream_events(&mut self, events: &Receiver<Message>, ledger: &Path) -> bool {
         loop {
             match events.recv_timeout(HANGUP_CHECK) {
                 Ok(message) => {
-                    let terminal = matches!(
-                        message,
-                        Message::Response(
-                            Response::RunFinished { .. }
-                                | Response::GateFinished { .. }
-                                | Response::Error { .. }
-                        )
-                    );
-                    if self.send(&message).is_err() {
+                    let terminal =
+                        matches!(&message, Message::Response(reply) if reply.ends_follow());
+                    let mut line = Vec::new();
+                    if write_line(&mut line, &message).is_err() {
+                        let Some(summary) = summarize(message, ledger) else {
+                            let _ = self.send(&error_message(
+                                "result_truncated",
+                                "daemon reply exceeds the 1 MiB frame limit",
+                            ));
+                            return false;
+                        };
+                        if self.send(&summary).is_err() {
+                            return false;
+                        }
+                    } else if self.send_line(&line).is_err() {
                         return false;
                     }
                     if terminal {
@@ -175,14 +183,102 @@ impl Conn {
     fn send(&mut self, message: &Message) -> io::Result<()> {
         let mut line = Vec::new();
         write_line(&mut line, message)?;
-        let mut rest = line.as_slice();
+        self.send_line(&line)
+    }
+
+    fn send_line(&mut self, mut rest: &[u8]) -> io::Result<()> {
         while !rest.is_empty() {
             match send(&self.stream, rest, SendFlags::NOSIGNAL) {
+                Ok(0) => return Err(ErrorKind::WriteZero.into()),
                 Ok(sent) => rest = &rest[sent..],
                 Err(Errno::INTR) => {}
                 Err(error) => return Err(error.into()),
             }
         }
         Ok(())
+    }
+}
+
+fn summarize(message: Message, ledger: &Path) -> Option<Message> {
+    let Message::Response(response) = message else {
+        return None;
+    };
+    let response = match response {
+        Response::GateFinished { id, mut result } => {
+            let step_failed = result
+                .steps
+                .iter()
+                .any(|step| matches!(step.outcome, Outcome::Failed | Outcome::Skipped));
+            let lint_error = if step_failed {
+                None
+            } else {
+                result
+                    .lint
+                    .iter_mut()
+                    .find(|finding| finding.severity == Severity::Error)
+                    .map(|finding| {
+                        shorten(&mut finding.path);
+                        shorten(&mut finding.rule);
+                        shorten(&mut finding.message);
+                        finding.clone()
+                    })
+            };
+            result.steps.clear();
+            result.serial_proposals.clear();
+            result.resource_interruptions.clear();
+            result.lint = lint_error.into_iter().collect();
+            shorten(&mut result.repo);
+            shorten(&mut result.gate);
+            Response::GateFinishedSummary(GateFinishedSummary {
+                result: TruncatedGateResult {
+                    summary: result,
+                    ledger_record: LedgerRecordRef {
+                        path: ledger.display().to_string(),
+                        id: id.clone(),
+                    },
+                },
+                id,
+            })
+        }
+        mut response @ Response::RunFinished { .. } => {
+            let Response::RunFinished { id, reason, .. } = &mut response else {
+                unreachable!()
+            };
+            *reason = Some(format!(
+                "result details omitted; request_finished {id} in {}",
+                ledger.display()
+            ));
+            response
+        }
+        Response::Error { code, mut message } => {
+            shorten(&mut message);
+            Response::Error { code, message }
+        }
+        mut response @ Response::Shard { .. } => {
+            let Response::Shard {
+                step,
+                units,
+                log,
+                reason,
+                ..
+            } = &mut response
+            else {
+                unreachable!()
+            };
+            shorten(step);
+            units.clear();
+            shorten(log);
+            *reason = Some("event details omitted due to the 1 MiB frame limit".into());
+            response
+        }
+        _ => return None,
+    };
+    Some(Message::Response(response))
+}
+
+fn shorten(text: &mut String) {
+    if let Some((end, _)) = text.char_indices().nth(1024) {
+        text.truncate(end);
+        text.push('…');
     }
 }

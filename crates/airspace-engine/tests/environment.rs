@@ -253,3 +253,54 @@ fn expired_result_does_not_release_the_submission_token() {
     assert_eq!(sim.spawner.spawns().len(), 1);
     check_files(&sim.state);
 }
+
+#[test]
+fn startup_scrubs_legacy_plans_and_manifests_and_quarantines_hook_logs() {
+    let sim = Sim::new("", None);
+    let declaration = "version = 1\n[steps.unit]\nrun = 'true'\nenv = { EXTRA = 'private-template-331' }\n[gates]\ndefault = ['unit']\n";
+    sim.declaration(declaration);
+    let mut engine = sim.open();
+    let id = engine.submit_gate(sim.gate(Guard::Off)).unwrap();
+    sim.tick(&mut engine, 1);
+    sim.finish(sim.spawner.spawns()[0].pid, 0);
+    sim.tick(&mut engine, 1);
+    drop(engine);
+
+    let run = sim.state.join("runs").join(id.as_str());
+    let plan_path = run.join("plan.json");
+    let manifest_path = run.join("manifest.json");
+    let mut plan: serde_json::Value =
+        serde_json::from_slice(&fs::read(&plan_path).unwrap()).unwrap();
+    plan["declaration"] = serde_json::json!(declaration);
+    plan["plan"]["steps"][0]["shards"][0]["env"] =
+        serde_json::json!({"Recorded": { VARIABLES[0].0: VARIABLES[0].1 }});
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["shards"][0]["env"] = serde_json::json!({ VARIABLES[1].0: VARIABLES[1].1 });
+    fs::write(&plan_path, serde_json::to_vec(&plan).unwrap()).unwrap();
+    fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let hooks = sim.state.join("hooks");
+    fs::create_dir(&hooks).unwrap();
+    let log = format!("{}={}\n", VARIABLES[0].0, VARIABLES[0].1);
+    fs::write(hooks.join("s-legacy.log"), &log).unwrap();
+
+    for _ in 0..2 {
+        let mut engine = sim.open();
+        check_files(&run);
+        check_files(&hooks);
+        let batches = fs::read_dir(sim.state.join("legacy-quarantine"))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(
+            fs::read_to_string(batches[0].path().join("hooks/s-legacy.log")).unwrap(),
+            log
+        );
+        assert_eq!(
+            outcome(&engine.attach(id.clone(), None).unwrap()),
+            (Outcome::Passed, 0)
+        );
+        assert!(plan_path.is_file() && manifest_path.is_file());
+    }
+}

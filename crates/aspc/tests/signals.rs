@@ -221,6 +221,70 @@ fn interrupted_gate_stops_the_shard() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn local_gate_returns_recorded_success_after_sigterm() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let mut child = launch(
+        path,
+        &[
+            "gate",
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            "touch started; while [ ! -e release ]; do sleep 0.01; done",
+        ],
+    );
+    let pid = Pid::from_child(&child);
+    wait_for_file(&mut child, &path.join("started"));
+    kill_process(pid, Signal::STOP).unwrap();
+    let stopped_by = Instant::now() + Duration::from_secs(4);
+    while !fs::read_to_string(format!("/proc/{}/stat", child.id()))
+        .unwrap()
+        .contains(") T ")
+    {
+        assert!(Instant::now() < stopped_by);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    fs::write(path.join("release"), "").unwrap();
+    let run = fs::read_dir(path.join("state/runs"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        if let Some(exit) = fs::read_dir(&run).unwrap().find_map(|entry| {
+            let file = entry.unwrap().path();
+            file.to_str()
+                .unwrap()
+                .ends_with(".exit.json")
+                .then_some(file)
+        }) {
+            let exit: serde_json::Value = serde_json::from_slice(&fs::read(exit).unwrap()).unwrap();
+            assert_eq!(exit["exit_code"], 0);
+            break;
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("shim did not record an exit");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    kill_process(pid, Signal::TERM).unwrap();
+    kill_process(pid, Signal::CONT).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let result: serde_json::Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(result["outcome"], "passed");
+    assert!(!run.join("cancel.json").exists());
+}
+
 #[test]
 fn interrupted_gate_stops_setup_before_the_shard() {
     interrupt_local(
@@ -977,4 +1041,293 @@ fn a_token_conflict_is_definite_during_recovery_and_interruption() {
         assert!(stderr.ends_with("ERROR_CODE=submission_conflict\n"));
         assert!(!stderr.contains("SUBMISSION_TOKEN="));
     }
+}
+
+fn accepted_run() -> Message {
+    Message::Response(Response::Accepted {
+        id: "r-recovery".into(),
+        run: true,
+        state: AcceptedState::Running,
+    })
+}
+
+#[test]
+fn cancel_reads_a_buffered_completion_after_acceptance_with_zero_grace() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    fs::write(path.join("machine.toml"), "[queue]\nclient_grace = '0s'\n").unwrap();
+    let socket = UnixListener::bind(path.join("sock")).unwrap();
+    let child = launch(path, &["run", "--report", "report", "--", "true"]);
+    let (mut original, _) = accept(&socket);
+    kill_process(Pid::from_child(&child), Signal::TERM).unwrap();
+    let (mut control, cancel) = accept(&socket);
+    assert!(matches!(cancel, Request::CancelSubmission { .. }));
+    write_line(&mut original, &accepted_run()).unwrap();
+    write_line(
+        &mut original,
+        &Message::Response(Response::RunFinished {
+            id: "r-recovery".into(),
+            reason: None,
+            outcome: airspace_proto::Outcome::Passed,
+            exit_code: 0,
+            waited_ms: 0,
+            wall_ms: 1,
+            peak_bytes: 0,
+        }),
+    )
+    .unwrap();
+    write_line(
+        &mut control,
+        &Message::Response(Response::Error {
+            code: "unknown_id".into(),
+            message: "result expired".into(),
+        }),
+    )
+    .unwrap();
+
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(path.join("report")).unwrap()).unwrap();
+    assert_eq!(report["outcome"], "passed");
+}
+
+#[test]
+fn cancel_waits_for_a_completion_still_in_flight() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    fs::write(path.join("machine.toml"), "[queue]\nclient_grace = '0s'\n").unwrap();
+    let socket = UnixListener::bind(path.join("sock")).unwrap();
+    let child = launch(path, &["run", "--report", "report", "--", "true"]);
+    let (mut original, _) = accept(&socket);
+    write_line(&mut original, &accepted_run()).unwrap();
+    kill_process(Pid::from_child(&child), Signal::TERM).unwrap();
+    let (mut control, cancel) = accept(&socket);
+    assert!(matches!(cancel, Request::CancelSubmission { .. }));
+    write_line(
+        &mut control,
+        &Message::Response(Response::Error {
+            code: "unknown_id".into(),
+            message: "result expired".into(),
+        }),
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    write_line(
+        &mut original,
+        &Message::Response(Response::RunFinished {
+            id: "r-recovery".into(),
+            reason: None,
+            outcome: airspace_proto::Outcome::Passed,
+            exit_code: 0,
+            waited_ms: 0,
+            wall_ms: 1,
+            peak_bytes: 0,
+        }),
+    )
+    .unwrap();
+
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+#[test]
+fn cancel_error_after_acceptance_returns_unknown_and_the_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let socket = UnixListener::bind(path.join("sock")).unwrap();
+    let child = launch(path, &["run", "--report", "report", "--", "true"]);
+    let (mut original, request) = accept(&socket);
+    write_line(&mut original, &accepted_run()).unwrap();
+    kill_process(Pid::from_child(&child), Signal::TERM).unwrap();
+    let (mut control, cancel) = accept(&socket);
+    assert!(matches!(cancel, Request::CancelSubmission { .. }));
+    write_line(
+        &mut control,
+        &Message::Response(Response::Error {
+            code: "internal".into(),
+            message: "could not write cancel.json".into(),
+        }),
+    )
+    .unwrap();
+
+    let output = child.wait_with_output().unwrap();
+    let token = request.submission_token().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(72), "{stderr}");
+    assert!(stderr.contains(&format!("SUBMISSION_TOKEN={token}")));
+    assert!(stderr.contains("ERROR_CODE=outcome_unknown"));
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(path.join("report")).unwrap()).unwrap();
+    assert_eq!(report["submission_token"], token);
+    assert_eq!(report["type"], "outcome_unknown");
+}
+
+#[test]
+fn repeated_acceptance_followed_by_disconnect_uses_one_recovery_budget() {
+    let mut attempts_by_verb = Vec::new();
+    for args in [&["run", "--", "true"][..], &["attach", "r-recovery"]] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        fs::write(
+            path.join("machine.toml"),
+            "[queue]\nclient_grace = '350ms'\n",
+        )
+        .unwrap();
+        let socket = UnixListener::bind(path.join("sock")).unwrap();
+        let child = launch(path, args);
+        let (mut original, _) = accept(&socket);
+        write_line(&mut original, &accepted_run()).unwrap();
+        drop(original);
+        let started = Instant::now();
+        let mut attempts = 0;
+        while attempts < 10
+            && poll(
+                &mut [PollFd::new(&socket, PollFlags::IN)],
+                Some(&Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 500_000_000,
+                }),
+            )
+            .unwrap()
+                != 0
+        {
+            let (mut reconnect, request) = accept(&socket);
+            assert!(matches!(
+                request,
+                Request::Attach { .. } | Request::AttachSubmission { .. }
+            ));
+            write_line(&mut reconnect, &accepted_run()).unwrap();
+            attempts += 1;
+        }
+        drop(socket);
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(72), "{output:?}");
+        attempts_by_verb.push((args[0], attempts, started.elapsed()));
+    }
+    assert!(
+        attempts_by_verb
+            .iter()
+            .all(|(_, attempts, _)| (1..=4).contains(attempts)),
+        "{attempts_by_verb:?}"
+    );
+}
+
+#[test]
+fn each_disconnect_after_progress_gets_a_fresh_reattach_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    fs::write(
+        path.join("machine.toml"),
+        "[queue]\nclient_grace = '300ms'\n",
+    )
+    .unwrap();
+    let socket = UnixListener::bind(path.join("sock")).unwrap();
+    let child = launch(path, &["run", "--report", "report", "--", "true"]);
+    let started = Message::Response(Response::Started {
+        id: "r-recovery".into(),
+        job: "job".into(),
+        pid: 1,
+    });
+    let (mut original, _) = accept(&socket);
+    write_line(&mut original, &accepted_run()).unwrap();
+    write_line(&mut original, &started).unwrap();
+    drop(original);
+
+    let (mut first, request) = accept(&socket);
+    assert!(matches!(request, Request::AttachSubmission { .. }));
+    write_line(&mut first, &accepted_run()).unwrap();
+    write_line(&mut first, &started).unwrap();
+    std::thread::sleep(Duration::from_millis(700));
+    drop(first);
+
+    let (mut second, request) = accept(&socket);
+    assert!(matches!(request, Request::AttachSubmission { .. }));
+    write_line(&mut second, &accepted_run()).unwrap();
+    write_line(
+        &mut second,
+        &Message::Response(Response::RunFinished {
+            id: "r-recovery".into(),
+            reason: None,
+            outcome: airspace_proto::Outcome::Passed,
+            exit_code: 0,
+            waited_ms: 0,
+            wall_ms: 1,
+            peak_bytes: 0,
+        }),
+    )
+    .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_different_daemon_uid_is_refused_before_hello() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let namespace = [
+        "--map-auto",
+        "--map-root-user",
+        "--setuid",
+        "1",
+        "--setgid",
+        "1",
+    ];
+    if !Command::new("unshare")
+        .args(namespace)
+        .arg("true")
+        .output()
+        .is_ok_and(|output| output.status.success())
+    {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    let socket = UnixListener::bind(path.join("sock")).unwrap();
+    fs::set_permissions(path.join("sock"), fs::Permissions::from_mode(0o777)).unwrap();
+    fs::write(path.join("machine.toml"), "").unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_aspc"), path.join("aspc")).unwrap();
+    let mut child = Command::new("unshare")
+        .args(namespace)
+        .arg(path.join("aspc"))
+        .args(["run", "--", "true"])
+        .current_dir(path)
+        .env("AIRSPACE_SOCKET", path.join("sock"))
+        .env("AIRSPACE_STATE_DIR", path.join("state"))
+        .env("AIRSPACE_CONFIG", path.join("machine.toml"))
+        .env_remove("AIRSPACE_JOB_ID")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    if poll(
+        &mut [PollFd::new(&socket, PollFlags::IN)],
+        Some(&Timespec {
+            tv_sec: 2,
+            tv_nsec: 0,
+        }),
+    )
+    .unwrap()
+        == 0
+    {
+        let _ = child.kill();
+        let output = child.wait_with_output().unwrap();
+        panic!("namespaced client did not connect: {output:?}");
+    }
+    let (stream, _) = socket.accept().unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let first = read_line(&mut BufReader::new(stream)).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(first.is_none(), "different-UID peer received {first:?}");
+    assert_eq!(output.status.code(), Some(69), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("daemon UID") && stderr.contains("differs"),
+        "{stderr}"
+    );
 }

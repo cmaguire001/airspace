@@ -1,4 +1,5 @@
 #![deny(unsafe_code)]
+#![cfg(target_os = "linux")]
 
 mod api;
 mod assets;

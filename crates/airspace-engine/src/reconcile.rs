@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
@@ -19,6 +19,39 @@ use crate::requests::{MISSING_ENV, safe_component};
 use crate::{Engine, EngineError};
 
 pub(crate) const WAIT_LOG: &str = "waits.jsonl";
+
+/// The bytes to rewrite `plan.json` with, or `None` when it is already current.
+pub(crate) fn clean_legacy_plan(path: &Path, bytes: &[u8]) -> Result<Option<Vec<u8>>, EngineError> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)?;
+    let plans = std::iter::once(&value["plan"])
+        .chain(value["prove"]["plans"].as_array().into_iter().flatten());
+    let has_env = plans
+        .flat_map(|plan| plan["steps"].as_array().into_iter().flatten())
+        .flat_map(|step| step["shards"].as_array().into_iter().flatten())
+        .any(|shard| shard.get("env").is_some());
+    let has_declaration = value.get("declaration").is_some_and(|text| !text.is_null());
+    if !has_declaration && !has_env {
+        return Ok(None);
+    }
+    let plan = stored_gate(path, value)?;
+    Ok(Some(airspace_store::record_bytes(&plan)?))
+}
+
+/// Plans written before resources were stored carry only the repo declaration text, so the
+/// resource map is rebuilt from it here for every reader, whether or not the file is rewritten.
+fn stored_gate(path: &Path, value: serde_json::Value) -> Result<StoredGate, EngineError> {
+    let mut plan: StoredGate = serde_json::from_value(value)?;
+    if let Some(text) = plan.declaration.take() {
+        let declaration =
+            airspace_decl::parse_repo(&text, &path.with_file_name(airspace_decl::REPO_FILE))?;
+        plan.resources = declaration
+            .resources
+            .into_iter()
+            .map(|(name, resource)| (name, StoredResource(resource)))
+            .collect();
+    }
+    Ok(plan)
+}
 
 #[derive(Default)]
 struct Replay {
@@ -58,7 +91,11 @@ pub(crate) fn load_waits(
 }
 
 impl Engine {
-    pub(crate) fn reconcile(&mut self, records: Vec<LedgerRecord>) -> Result<(), EngineError> {
+    pub(crate) fn reconcile(
+        &mut self,
+        records: Vec<LedgerRecord>,
+        unreadable_runs: &BTreeSet<RequestId>,
+    ) -> Result<(), EngineError> {
         let mut replay = Replay::default();
         for record in &records {
             match record {
@@ -73,7 +110,7 @@ impl Engine {
         }
         self.replaying = true;
         for record in records {
-            self.replay_record(record, &mut replay)?;
+            self.replay_record(record, &mut replay, unreadable_runs)?;
         }
         self.replaying = false;
         self.restore_live_leases()?;
@@ -95,6 +132,7 @@ impl Engine {
         &mut self,
         record: LedgerRecord,
         replay: &mut Replay,
+        unreadable_runs: &BTreeSet<RequestId>,
     ) -> Result<(), EngineError> {
         match record {
             LedgerRecord::RequestSubmitted {
@@ -107,12 +145,15 @@ impl Engine {
                     elapsed(*finished, self.time.wall)
                         < millis(self.deps.config.queue.result_retention)
                 });
-                let gate =
-                    if matches!(*request, airspace_proto::Request::SubmitRun { .. }) || !retained {
-                        None
-                    } else {
-                        self.restore_gate(&id, &request, ts, replay.completed.contains_key(&id))?
-                    };
+                let finished = replay.completed.contains_key(&id);
+                let gate = if matches!(*request, airspace_proto::Request::SubmitRun { .. })
+                    || !retained
+                    || (finished && unreadable_runs.contains(&id))
+                {
+                    None
+                } else {
+                    self.restore_gate(&id, &request, ts, finished)?
+                };
                 self.insert_request(id.clone(), fingerprint, *request, gate, None, ts)?;
                 if !retained {
                     self.requests.get_mut(&id).unwrap().expired = true;
@@ -690,10 +731,10 @@ fn result_id(result: &RequestResult) -> RequestId {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct StoredGate {
-    #[serde(skip_serializing)]
-    declaration: Option<String>,
     #[serde(default)]
     resources: BTreeMap<String, StoredResource>,
+    #[serde(default, skip_serializing)]
+    declaration: Option<String>,
     plan: StoredPlan,
     prove: Option<StoredProve>,
     lint: Vec<airspace_proto::LintFinding>,
@@ -886,18 +927,11 @@ impl Engine {
         manifest: RunManifest,
     ) -> Result<Option<crate::requests::Gate>, EngineError> {
         let path = self.run_dir(id).join("plan.json");
-        let plan: StoredGate = match fs::read(path) {
-            Ok(data) => serde_json::from_slice(&data)?,
+        let plan = match fs::read(&path) {
+            Ok(data) => stored_gate(&path, serde_json::from_slice(&data)?)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        let declaration = plan
-            .declaration
-            .as_deref()
-            .map(|text| {
-                airspace_decl::parse_repo(text, &manifest.repo.join(airspace_decl::REPO_FILE))
-            })
-            .transpose()?;
         let gate_plan = plan.plan.into();
         let prove = plan.prove.map(|prove| crate::requests::ProveRun {
             step: prove.step,
@@ -908,15 +942,11 @@ impl Engine {
         });
         Ok(Some(crate::requests::Gate {
             repo: manifest.repo.clone(),
-            resources: declaration.map_or_else(
-                || {
-                    plan.resources
-                        .into_iter()
-                        .map(|(name, resource)| (name, resource.0))
-                        .collect()
-                },
-                |decl| decl.resources,
-            ),
+            resources: plan
+                .resources
+                .into_iter()
+                .map(|(name, resource)| (name, resource.0))
+                .collect(),
             run: self.gate_run(&gate_plan, id, submitted, plan.max_requeues),
             plan: gate_plan,
             manifest,

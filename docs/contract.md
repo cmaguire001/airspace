@@ -20,11 +20,23 @@ authority until the note is resolved.
   `runs/<request-id>/` (shard logs, exit files, the plan and a manifest of units, ports and seeds).
 - The engine keeps launch environments in memory. No variable names or values from submissions,
   step templates or setup output are saved as environment data. Command arguments and job logs
-  are recorded verbatim. Older records are not rewritten.
+  are recorded verbatim. On startup the engine removes inline declarations and saved environments
+  from legacy run plans and manifests. A malformed or unreadable historical file stays in place
+  and startup continues with a warning naming the file.
+  Legacy hook logs that may contain setup exports are moved by rename to
+  `legacy-quarantine/<timestamp>/` under the state directory (0700), preserving paths relative
+  to the state directory. Current teardown logs end in `.teardown.log` and stay in place.
+  Logs belonging to hooks the engine tracks as live stay in place, as do logs held open by a
+  process on Linux. The open-file check uses `/proc` and is skipped on macOS. A later startup
+  can quarantine a log after it closes. Use `aspc state purge-legacy --yes` to delete the
+  quarantine after reviewing it.
+  Cleanup of legacy plaintext ledger records is tracked in [#7](https://github.com/mayberuk/airspace/issues/7).
 - Socket: `${AIRSPACE_SOCKET:-$XDG_RUNTIME_DIR/airspace/aspc.sock}`; when `XDG_RUNTIME_DIR` is unset,
   `/run/user/<uid>/airspace/aspc.sock`. The directory is 0700 and owned by the user; the socket is
   0600; the server rejects a peer whose SO_PEERCRED (the kernel-reported user ID of the connecting
-  process) differs from the daemon's own.
+  process) differs from the daemon's own. Before hello, the CLI verifies the daemon's UID
+  against its own effective UID using `SO_PEERCRED` on Linux or `getpeereid` on macOS.
+  A mismatch returns 69 before sending any environment or file descriptors.
 - systemd user unit: `airspace.service` (from `packaging/airspace.service`): `Type=simple`,
   `ExecStart=%h/.local/bin/airspaced`, `Delegate=yes`, `KillMode=process` (shims and their jobs
   outlive a daemon restart and are re-adopted), `Restart=on-failure`, `RuntimeDirectory=airspace`,
@@ -98,6 +110,7 @@ running a command directly. The state directory stays unchanged. Local-only comm
 | doctor | `aspc doctor` | Runs the checks listed under Doctor and exits 1 if any check fails. |
 | hook | `aspc hook pre-tool-use` | Claude Code PreToolUse hook body (see Plugin). |
 | version | `aspc version` | Client version, protocol version, and the daemon's when reachable. |
+| state purge-legacy | `aspc state purge-legacy --yes` | Permanently deletes the legacy log quarantine in the configured state directory. The command can run without a daemon and succeeds when the quarantine is already absent. |
 
 `aspc gate` with no NAME uses the gate named `default`, else the only declared gate, else exits 64.
 A gate runs its listed steps plus every step they transitively `need`; `--step` narrows to those
@@ -136,12 +149,16 @@ hello stops the client before submission or fallback. The client cancels by subm
 token and submission fingerprint on a separate connection and waits for the terminal result.
 A rejected request cannot cancel the owner of a reused `--id` or token. In-process gates drive cleanup before exiting.
 After a disconnect the client retries attachment or cancellation for `queue.client_grace`
-(30 s by default). Zero grace allows one attempt. A connected daemon
-can take longer to answer. A lost acceptance never triggers resubmission.
+(30 s by default), backing off between attempts. Repeated acceptance on replacement
+connections uses the original reattachment window. Zero grace allows one attempt. A
+connected daemon can take longer to answer. A lost acceptance never triggers resubmission.
+If the cancellation connection cannot confirm an outcome, the CLI checks the original
+connection for a terminal result already waiting to be read.
 Direct runs keep interactive input available to the foreground command. Ctrl-C cancels the run
 even when the command ignores SIGINT or catches it and exits successfully. The report records
 `cancelled`. The entire child process group gets up to `stop.grace` to exit before SIGKILL,
 including descendants still running after their group leader exits. An interrupted `aspc attach` only disconnects.
+A recorded completion takes precedence over a later signal in both daemon and in-process gates.
 A confirmed cancellation exits 130 for SIGINT or 143 for SIGTERM. A normal `--fail-fast` exit of 75 does
 not send a cancellation.
 
@@ -170,6 +187,7 @@ exit 69 because they need a running daemon. With no daemon, `aspc status --line`
 | 69 | `daemon_unreachable` | Connection or hello failed before the operation was sent. No local work ran. |
 | 70 | `internal` | An airspace bug, an unreadable state directory, or a daemon error code with no explicit CLI mapping, including `forbidden` and `token_required` (see the note below). |
 | 70 | `lint_unknown` | A test file could not be checked, or an older plan lacks the untracked lint verdict needed to confirm a pass. |
+| 70 | `result_truncated` | A reply exceeded the socket frame limit. For a gate with `--guard write`, the proposals remain in the ledger and the serial lane was not updated. For a read-only query such as `gate_detail` or `history`, nothing changed; narrow the query. |
 | 71 | `resource_interrupted` | The gate failed only through resource interruptions (a memory cap hit twice, a setup hook failure), never through a test failure. |
 | 72 | `outcome_unknown` | The operation may have taken effect and its outcome could not be confirmed. |
 | 75 | `queued` | `--fail-fast` and the request could not start; the id is on stdout. |
@@ -233,7 +251,8 @@ is replaced with `{"type":"outcome_unknown","proto":1,"submission_token":"…","
 Use the token to reattach. An unresolved token lookup also returns 72. A control such as `cancel ID` has no submission token.
 A daemon failure before acceptance, such as a gate plan it cannot save, returns 70
 (`internal`) without a token line or an `outcome_unknown` report. A failure after insertion
-that prevents a definitive reply returns 72. Confirmed rejections, exit 69 and
+that prevents a definitive reply returns 72. This includes failure to record a cancellation
+after acceptance, when the original job may continue running. Confirmed rejections, exit 69 and
 `not_submitted` leave any existing report untouched. They describe only
 the current attempt. A prior attempt with the same token could still be running.
 
@@ -303,7 +322,7 @@ the current attempt. A prior attempt with the same token could still be running.
   `{"type":"applied","op":"<request type>","detail":"<short text>"}`; errors
   `{"type":"error","code":"<slug>","message":"…"}` with codes `version_skew`, `bad_request`,
   `unknown_id`, `decl_invalid`, `forbidden`, `internal`, `token_required`, `too_late`,
-  `unknown_profile`, `submission_conflict`, `lint_unknown`, `outcome_unknown`.
+  `unknown_profile`, `submission_conflict`, `lint_unknown`, `outcome_unknown`, `result_truncated`.
 - `profiles`: `{"type":"profiles","active":{"name","source":"default|set","until":null|"<ts>","set_at"},
   "default":"desk","profiles":[{"name","builtin","keep_cpus":"0-7,16-23","max_threads","margin_bytes",
   "new_work":"start|hold-heavy|hold-all","priority":{"<client>":"low|normal|high"}}]}` with every dial
@@ -319,6 +338,20 @@ the current attempt. A prior attempt with the same token could still be running.
   `queued|provisioning|running|passed|failed|interrupted|retrying|guard`, `preempted {reason}`,
   and the terminal events `run_finished {outcome, exit_code, waited_ms, wall_ms, peak_bytes, reason?}` and
   `gate_finished {result}` where `result` is the `gate_result` object above.
+  If a gate result would exceed the frame limit, the server sends an abbreviated
+  `gate_result` with the original outcome and exit code and a `ledger_record {path, id}`
+  reference. The CLI includes the reference in JSON and reports, and retains the gate's
+  exit classification. The summary omits shard and proposal details. Find the complete
+  `request_finished` row by id in the ledger or its rotated archives once the request finishes.
+  With `--guard write` and proposals to apply, an oversized result instead returns
+  `result_truncated` and identifies the full ledger row. Unapplied proposals remain eligible
+  to become pending at the end of result retention.
+- The client from `82a80e1` retains the lint failure and exit status from a newer daemon's
+  abbreviated result. Its output omits the ledger reference. A daemon from `82a80e1` closes
+  the connection when it cannot send the frame. It advertises the same hello version and
+  capabilities as the newer daemon, so the newer client treats the disconnect as an unconfirmed
+  outcome (72) if reattachment cannot recover a result. The completion is available in the
+  daemon's ledger.
 - `status` object: `{"type":"status","server_version","proto","mode","enforcement":{"state":"advisory|cgroup","reason"},
   "memory_model":"shadow|enforce","pressure":"open|paused|stopping",
   "host":{"threads","busy_threads","mem_total","mem_available","psi_mem_some_avg10","psi_mem_full_avg10"},
@@ -451,8 +484,8 @@ allow = ["fixed-tmp-path"]        # rules switched off for this repo
   gate's seed: random per gate, the prove seed under `serial prove`, the original under `repro`;
   a runner may use it to order or randomise tests), and every `KEY=VALUE`
   line printed by each used resource's `setup` hook. A hook key starting with `AIRSPACE_` is a
-  setup failure. Only standard output supplies variables. Unreadable output, including invalid
-  UTF-8, fails setup. Diagnostics on standard error go to the engine's stderr (the terminal for
+  setup failure. Only standard output supplies variables. The engine captures up to 64 KiB
+  of setup stdout. Overflow or unreadable output, including invalid UTF-8, fails setup. Diagnostics on standard error go to the engine's stderr (the terminal for
   local gates or the daemon's stderr). Invalid environment inputs are reported without the
   rejected pair or setup key.
 - Process: its own session and process group; in cgroup enforcement its own leaf group with
