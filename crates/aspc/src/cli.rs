@@ -69,6 +69,9 @@ pub enum Command {
     /// Manage the dashboard write token.
     #[command(subcommand)]
     Dashboard(DashboardCommand),
+    /// Manage state files.
+    #[command(subcommand)]
+    State(StateCommand),
     /// Show a live board of host use and work.
     Top {
         #[arg(long, value_name = "DUR", default_value = "1s")]
@@ -90,6 +93,15 @@ pub enum Command {
     Hook(HookCommand),
     /// Client, protocol and daemon versions.
     Version,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum StateCommand {
+    #[command(about = "Delete quarantined legacy hook logs")]
+    PurgeLegacy {
+        #[arg(long, help = "Confirm permanent deletion of the quarantine")]
+        yes: bool,
+    },
 }
 
 #[derive(Debug, Args)]

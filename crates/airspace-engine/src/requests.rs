@@ -17,7 +17,7 @@ use airspace_gate::{
 use airspace_model::{JobId, JobKind, JobSpec, RequestId, RequestKind, ThreadRange, fingerprint};
 use airspace_proto::{
     AcceptedState, GateResult, Guard, LintFinding, Message, Outcome, Request, Response, RunResult,
-    ShardState,
+    ShardState, write_line,
 };
 use airspace_sched::{ResourceKind, ResourceUse};
 use airspace_store::{LedgerRecord, RequestResult, RunManifest};
@@ -179,6 +179,25 @@ fn terminal(result: &RequestResult) -> Response {
 }
 
 impl Engine {
+    fn terminal_reply(&self, id: &RequestId, result: &RequestResult) -> Message {
+        let reply = Message::Response(terminal(result));
+        if !self.deps.in_process
+            && self.requests[id].writes_serial()
+            && matches!(result, RequestResult::Gate(gate)
+                if !gate.serial_written && !gate.serial_proposals.is_empty())
+            && write_line(&mut std::io::sink(), &reply).is_err()
+        {
+            return Message::Response(Response::Error {
+                code: "result_truncated".into(),
+                message: format!(
+                    "gate {id}: result truncated, proposals not applied. See request_finished in {}",
+                    self.deps.state_dir.join("ledger.jsonl").display()
+                ),
+            });
+        }
+        reply
+    }
+
     pub fn submission_id(
         &self,
         token: &str,
@@ -965,11 +984,13 @@ impl Engine {
                 }
                 self.requests.get_mut(&id).unwrap().client = Some(send);
             } else {
-                let event = terminal(result);
-                if request.unclaimed_proposals().is_some() {
+                let event = self.terminal_reply(&id, result);
+                if request.unclaimed_proposals().is_some()
+                    && matches!(event, Message::Response(Response::GateFinished { .. }))
+                {
                     self.mark_proposals_handled(&id)?;
                 }
-                let _ = send.send(Message::Response(event));
+                let _ = send.send(event);
             }
             return Ok(receive);
         }
@@ -1070,10 +1091,12 @@ impl Engine {
             _ => return Err(bad("expected a cancellation")),
         };
         let (send, receive) = mpsc::channel();
-        let state = self.requests.get_mut(&id).unwrap();
+        let state = &self.requests[&id];
         if let Some(result) = &state.result {
-            let _ = send.send(Message::Response(reply.unwrap_or_else(|| terminal(result))));
+            let _ = send
+                .send(reply.map_or_else(|| self.terminal_reply(&id, result), Message::Response));
         } else {
+            let state = self.requests.get_mut(&id).unwrap();
             state.cancel_waiters.push((send, reply));
         }
         Ok(receive)
@@ -1367,12 +1390,15 @@ impl Engine {
             ts: self.time.wall,
             result: result.clone(),
         })?;
-        let request = self.requests.get_mut(id).unwrap();
-        for (sender, reply) in request.cancel_waiters.drain(..) {
-            let _ = sender.send(Message::Response(
-                reply.unwrap_or_else(|| terminal(&result)),
-            ));
+        let waiters = std::mem::take(&mut self.requests.get_mut(id).unwrap().cancel_waiters);
+        let terminal = waiters
+            .iter()
+            .any(|(_, reply)| reply.is_none())
+            .then(|| self.terminal_reply(id, &result));
+        for (sender, reply) in waiters {
+            let _ = sender.send(reply.map_or_else(|| terminal.clone().unwrap(), Message::Response));
         }
+        let request = self.requests.get_mut(id).unwrap();
         request.queued_reply = None;
         request.result = Some(result);
         request.finished = Some(self.time.wall);
@@ -1390,12 +1416,17 @@ impl Engine {
 
     pub(crate) fn deliver_result(&mut self, id: &RequestId) -> Result<(), EngineError> {
         let request = self.requests.get_mut(id).unwrap();
+        let sender = request.result.as_ref().and_then(|_| request.client.take());
+        let request = &self.requests[id];
         if let Some(result) = &request.result
-            && let Some(sender) = request.client.take()
-            && sender.send(Message::Response(terminal(result))).is_ok()
-            && request.unclaimed_proposals().is_some()
+            && let Some(sender) = sender
         {
-            self.mark_proposals_handled(id)?;
+            let event = self.terminal_reply(id, result);
+            let claim = request.unclaimed_proposals().is_some()
+                && matches!(event, Message::Response(Response::GateFinished { .. }));
+            if sender.send(event).is_ok() && claim {
+                self.mark_proposals_handled(id)?;
+            }
         }
         Ok(())
     }

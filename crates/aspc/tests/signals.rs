@@ -221,6 +221,70 @@ fn interrupted_gate_stops_the_shard() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn local_gate_returns_recorded_success_after_sigterm() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let mut child = launch(
+        path,
+        &[
+            "gate",
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            "touch started; while [ ! -e release ]; do sleep 0.01; done",
+        ],
+    );
+    let pid = Pid::from_child(&child);
+    wait_for_file(&mut child, &path.join("started"));
+    kill_process(pid, Signal::STOP).unwrap();
+    let stopped_by = Instant::now() + Duration::from_secs(4);
+    while !fs::read_to_string(format!("/proc/{}/stat", child.id()))
+        .unwrap()
+        .contains(") T ")
+    {
+        assert!(Instant::now() < stopped_by);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    fs::write(path.join("release"), "").unwrap();
+    let run = fs::read_dir(path.join("state/runs"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        if let Some(exit) = fs::read_dir(&run).unwrap().find_map(|entry| {
+            let file = entry.unwrap().path();
+            file.to_str()
+                .unwrap()
+                .ends_with(".exit.json")
+                .then_some(file)
+        }) {
+            let exit: serde_json::Value = serde_json::from_slice(&fs::read(exit).unwrap()).unwrap();
+            assert_eq!(exit["exit_code"], 0);
+            break;
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("shim did not record an exit");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    kill_process(pid, Signal::TERM).unwrap();
+    kill_process(pid, Signal::CONT).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let result: serde_json::Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(result["outcome"], "passed");
+    assert!(!run.join("cancel.json").exists());
+}
+
 #[test]
 fn interrupted_gate_stops_setup_before_the_shard() {
     interrupt_local(

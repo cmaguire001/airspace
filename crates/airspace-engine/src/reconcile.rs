@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
@@ -20,72 +20,7 @@ use crate::{Engine, EngineError};
 
 pub(crate) const WAIT_LOG: &str = "waits.jsonl";
 
-pub(crate) fn clean_legacy_artifacts(state_dir: &Path) -> Result<(), EngineError> {
-    for entry in artifact_dir(&state_dir.join("runs"))?.into_iter().flatten() {
-        let entry = entry?;
-        if !entry.file_type()?.is_dir() {
-            continue;
-        }
-        let plan_path = entry.path().join("plan.json");
-        let manifest_path = entry.path().join("manifest.json");
-        if let Some(bytes) = artifact_bytes(&plan_path)? {
-            clean_legacy_plan(&plan_path, &bytes)?;
-        }
-        if let Some(bytes) = artifact_bytes(&manifest_path)? {
-            let mut manifest: RunManifest = serde_json::from_slice(&bytes)?;
-            if manifest.shards.iter().any(|shard| !shard.env.is_empty()) {
-                for shard in &mut manifest.shards {
-                    shard.env.clear();
-                }
-                crate::exec::atomic_write(
-                    &manifest_path,
-                    &airspace_store::record_bytes(&manifest)?,
-                )?;
-            }
-        }
-    }
-    for entry in artifact_dir(&state_dir.join("hooks"))?
-        .into_iter()
-        .flatten()
-    {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if entry.file_type()?.is_file()
-            && name.ends_with(".log")
-            && !name.ends_with(".teardown.log")
-        {
-            fs::remove_file(entry.path())?;
-        }
-    }
-    Ok(())
-}
-
-fn artifact_dir(path: &Path) -> io::Result<Option<fs::ReadDir>> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() => fs::read_dir(path).map(Some),
-        Ok(_) => Err(io::Error::other(format!(
-            "expected a directory at {}",
-            path.display()
-        ))),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
-fn artifact_bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() => fs::read(path).map(Some),
-        Ok(_) => Err(io::Error::other(format!(
-            "expected a regular file at {}",
-            path.display()
-        ))),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
-fn clean_legacy_plan(path: &Path, bytes: &[u8]) -> Result<(), EngineError> {
+pub(crate) fn clean_legacy_plan(path: &Path, bytes: &[u8]) -> Result<(), EngineError> {
     use serde_json::Value;
 
     let mut value: Value = serde_json::from_slice(bytes)?;
@@ -95,12 +30,16 @@ fn clean_legacy_plan(path: &Path, bytes: &[u8]) -> Result<(), EngineError> {
         .flat_map(|plan| plan["steps"].as_array().into_iter().flatten())
         .flat_map(|step| step["shards"].as_array().into_iter().flatten())
         .any(|shard| shard.get("env").is_some());
-    let declaration = value.get_mut("declaration").map(Value::take);
-    if declaration.as_ref().is_none_or(Value::is_null) && !has_env {
+    let declaration: Option<String> = serde_json::from_value(
+        value
+            .get_mut("declaration")
+            .map_or(Value::Null, Value::take),
+    )?;
+    let mut plan: StoredGate = serde_json::from_value(value)?;
+    if declaration.is_none() && !has_env {
         return Ok(());
     }
-    let mut plan: StoredGate = serde_json::from_value(value)?;
-    if let Some(text) = declaration.as_ref().and_then(Value::as_str) {
+    if let Some(text) = declaration.as_deref() {
         let declaration =
             airspace_decl::parse_repo(text, &path.with_file_name(airspace_decl::REPO_FILE))?;
         plan.resources = declaration
@@ -151,7 +90,11 @@ pub(crate) fn load_waits(
 }
 
 impl Engine {
-    pub(crate) fn reconcile(&mut self, records: Vec<LedgerRecord>) -> Result<(), EngineError> {
+    pub(crate) fn reconcile(
+        &mut self,
+        records: Vec<LedgerRecord>,
+        unreadable_runs: &BTreeSet<RequestId>,
+    ) -> Result<(), EngineError> {
         let mut replay = Replay::default();
         for record in &records {
             match record {
@@ -166,7 +109,7 @@ impl Engine {
         }
         self.replaying = true;
         for record in records {
-            self.replay_record(record, &mut replay)?;
+            self.replay_record(record, &mut replay, unreadable_runs)?;
         }
         self.replaying = false;
         self.restore_live_leases()?;
@@ -188,6 +131,7 @@ impl Engine {
         &mut self,
         record: LedgerRecord,
         replay: &mut Replay,
+        unreadable_runs: &BTreeSet<RequestId>,
     ) -> Result<(), EngineError> {
         match record {
             LedgerRecord::RequestSubmitted {
@@ -200,12 +144,15 @@ impl Engine {
                     elapsed(*finished, self.time.wall)
                         < millis(self.deps.config.queue.result_retention)
                 });
-                let gate =
-                    if matches!(*request, airspace_proto::Request::SubmitRun { .. }) || !retained {
-                        None
-                    } else {
-                        self.restore_gate(&id, &request, ts, replay.completed.contains_key(&id))?
-                    };
+                let finished = replay.completed.contains_key(&id);
+                let gate = if matches!(*request, airspace_proto::Request::SubmitRun { .. })
+                    || !retained
+                    || (finished && unreadable_runs.contains(&id))
+                {
+                    None
+                } else {
+                    self.restore_gate(&id, &request, ts, finished)?
+                };
                 self.insert_request(id.clone(), fingerprint, *request, gate, None, ts)?;
                 if !retained {
                     self.requests.get_mut(&id).unwrap().expired = true;

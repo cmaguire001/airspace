@@ -255,7 +255,7 @@ fn expired_result_does_not_release_the_submission_token() {
 }
 
 #[test]
-fn startup_removes_legacy_secrets_from_plans_manifests_and_hook_logs() {
+fn startup_scrubs_legacy_plans_and_manifests_and_quarantines_hook_logs() {
     let sim = Sim::new("", None);
     let declaration = "version = 1\n[steps.unit]\nrun = 'true'\nenv = { EXTRA = 'private-template-331' }\n[gates]\ndefault = ['unit']\n";
     sim.declaration(declaration);
@@ -281,15 +281,22 @@ fn startup_removes_legacy_secrets_from_plans_manifests_and_hook_logs() {
     fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
     let hooks = sim.state.join("hooks");
     fs::create_dir(&hooks).unwrap();
-    fs::write(
-        hooks.join("s-legacy.log"),
-        format!("{}={}\n", VARIABLES[0].0, VARIABLES[0].1),
-    )
-    .unwrap();
+    let log = format!("{}={}\n", VARIABLES[0].0, VARIABLES[0].1);
+    fs::write(hooks.join("s-legacy.log"), &log).unwrap();
 
     for _ in 0..2 {
         let mut engine = sim.open();
-        check_files(&sim.state);
+        check_files(&run);
+        check_files(&hooks);
+        let batches = fs::read_dir(sim.state.join("legacy-quarantine"))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(
+            fs::read_to_string(batches[0].path().join("hooks/s-legacy.log")).unwrap(),
+            log
+        );
         assert_eq!(
             outcome(&engine.attach(id.clone(), None).unwrap()),
             (Outcome::Passed, 0)

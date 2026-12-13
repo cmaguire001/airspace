@@ -11,9 +11,10 @@ use airspace_proto::{
     ExitCode, MAX_LINE_BYTES, MIN_PROTOCOL, Message, PROTOCOL, Request, Response, read_line,
     write_line,
 };
+#[cfg(target_os = "linux")]
+use rustix::net::SocketFlags;
 use rustix::net::{
-    AddressFamily, SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketAddrUnix,
-    SocketFlags, SocketType,
+    AddressFamily, SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketAddrUnix, SocketType,
 };
 
 use crate::Failure;
@@ -70,14 +71,23 @@ pub struct DeadlineStream {
 impl DeadlineStream {
     pub fn connect(path: &Path, deadline: Instant) -> io::Result<Self> {
         // A Linux Unix socket with a full listen queue would block a normal connect.
-        let socket = rustix::net::socket_with(
+        #[cfg(target_os = "linux")]
+        let stream = UnixStream::from(rustix::net::socket_with(
             AddressFamily::UNIX,
             SocketType::STREAM,
             SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
             None,
-        )?;
-        rustix::net::connect(&socket, &SocketAddrUnix::new(path)?)?;
-        let stream = UnixStream::from(socket);
+        )?);
+        #[cfg(target_os = "macos")]
+        let stream = {
+            let socket = rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
+            rustix::io::fcntl_setfd(&socket, rustix::io::FdFlags::CLOEXEC)?;
+            rustix::net::sockopt::set_socket_nosigpipe(&socket, true)?;
+            let stream = UnixStream::from(socket);
+            stream.set_nonblocking(true)?;
+            stream
+        };
+        rustix::net::connect(&stream, &SocketAddrUnix::new(path)?)?;
         let uid = peer_uid(&stream).map_err(|error| {
             io::Error::new(
                 ErrorKind::PermissionDenied,
@@ -267,13 +277,17 @@ impl Conn {
             return Err(io::Error::other("descriptor buffer too small"));
         }
         let socket = self.reader.get_mut();
+        #[cfg(target_os = "linux")]
+        let flags = SendFlags::NOSIGNAL;
+        #[cfg(target_os = "macos")]
+        let flags = SendFlags::empty();
         let sent = loop {
             socket.stream.set_write_timeout(socket.remaining()?)?;
             match rustix::net::sendmsg(
                 socket.stream.as_fd(),
                 &[IoSlice::new(&line)],
                 &mut control,
-                SendFlags::NOSIGNAL,
+                flags,
             ) {
                 Ok(sent) => break sent,
                 Err(rustix::io::Errno::INTR) => {}
@@ -434,6 +448,9 @@ pub fn recover(
                         return Ok(Message::Response(reply));
                     }
                     Response::Error { ref code, .. } if code == "unknown_id" => {}
+                    Response::Error { ref code, .. } if code == "result_truncated" => {
+                        return Ok(Message::Response(reply));
+                    }
                     Response::Error { code, message } => {
                         if !cancelling {
                             return Err(error_failure(&code, &message));

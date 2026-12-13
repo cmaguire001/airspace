@@ -21,8 +21,15 @@ authority until the note is resolved.
 - The engine keeps launch environments in memory. No variable names or values from submissions,
   step templates or setup output are saved as environment data. Command arguments and job logs
   are recorded verbatim. On startup the engine removes inline declarations and saved environments
-  from legacy run plans and manifests. It removes old hook logs because their names cannot
-  distinguish setup exports from teardown output. New teardown logs end in `.teardown.log`.
+  from legacy run plans and manifests. A malformed or unreadable historical file stays in place
+  and startup continues with a warning naming the file.
+  Legacy hook logs that may contain setup exports are moved by rename to
+  `legacy-quarantine/<timestamp>/` under the state directory (0700), preserving paths relative
+  to the state directory. Current teardown logs end in `.teardown.log` and stay in place.
+  Logs belonging to hooks the engine tracks as live stay in place, as do logs held open by a
+  process on Linux. The open-file check uses `/proc` and is skipped on macOS. A later startup
+  can quarantine a log after it closes. Use `aspc state purge-legacy --yes` to delete the
+  quarantine after reviewing it.
   Cleanup of legacy plaintext ledger records is tracked in [#7](https://github.com/mayberuk/airspace/issues/7).
 - Socket: `${AIRSPACE_SOCKET:-$XDG_RUNTIME_DIR/airspace/aspc.sock}`; when `XDG_RUNTIME_DIR` is unset,
   `/run/user/<uid>/airspace/aspc.sock`. The directory is 0700 and owned by the user; the socket is
@@ -103,6 +110,7 @@ running a command directly. The state directory stays unchanged. Local-only comm
 | doctor | `aspc doctor` | Runs the checks listed under Doctor and exits 1 if any check fails. |
 | hook | `aspc hook pre-tool-use` | Claude Code PreToolUse hook body (see Plugin). |
 | version | `aspc version` | Client version, protocol version, and the daemon's when reachable. |
+| state purge-legacy | `aspc state purge-legacy --yes` | Permanently deletes the legacy log quarantine in the configured state directory. The command can run without a daemon and succeeds when the quarantine is already absent. |
 
 `aspc gate` with no NAME uses the gate named `default`, else the only declared gate, else exits 64.
 A gate runs its listed steps plus every step they transitively `need`; `--step` narrows to those
@@ -150,6 +158,7 @@ Direct runs keep interactive input available to the foreground command. Ctrl-C c
 even when the command ignores SIGINT or catches it and exits successfully. The report records
 `cancelled`. The entire child process group gets up to `stop.grace` to exit before SIGKILL,
 including descendants still running after their group leader exits. An interrupted `aspc attach` only disconnects.
+A recorded completion takes precedence over a later signal in both daemon and in-process gates.
 A confirmed cancellation exits 130 for SIGINT or 143 for SIGTERM. A normal `--fail-fast` exit of 75 does
 not send a cancellation.
 
@@ -178,6 +187,7 @@ exit 69 because they need a running daemon. With no daemon, `aspc status --line`
 | 69 | `daemon_unreachable` | Connection or hello failed before the operation was sent. No local work ran. |
 | 70 | `internal` | An airspace bug, an unreadable state directory, or a daemon error code with no explicit CLI mapping, including `forbidden` and `token_required` (see the note below). |
 | 70 | `lint_unknown` | A test file could not be checked, or an older plan lacks the untracked lint verdict needed to confirm a pass. |
+| 70 | `result_truncated` | A gate with `--guard write` proposed serial entries and its result exceeded the socket frame limit. The proposals remain in the ledger and the serial lane was not updated. |
 | 71 | `resource_interrupted` | The gate failed only through resource interruptions (a memory cap hit twice, a setup hook failure), never through a test failure. |
 | 72 | `outcome_unknown` | The operation may have taken effect and its outcome could not be confirmed. |
 | 75 | `queued` | `--fail-fast` and the request could not start; the id is on stdout. |
@@ -312,7 +322,7 @@ the current attempt. A prior attempt with the same token could still be running.
   `{"type":"applied","op":"<request type>","detail":"<short text>"}`; errors
   `{"type":"error","code":"<slug>","message":"…"}` with codes `version_skew`, `bad_request`,
   `unknown_id`, `decl_invalid`, `forbidden`, `internal`, `token_required`, `too_late`,
-  `unknown_profile`, `submission_conflict`, `lint_unknown`, `outcome_unknown`.
+  `unknown_profile`, `submission_conflict`, `lint_unknown`, `outcome_unknown`, `result_truncated`.
 - `profiles`: `{"type":"profiles","active":{"name","source":"default|set","until":null|"<ts>","set_at"},
   "default":"desk","profiles":[{"name","builtin","keep_cpus":"0-7,16-23","max_threads","margin_bytes",
   "new_work":"start|hold-heavy|hold-all","priority":{"<client>":"low|normal|high"}}]}` with every dial
@@ -333,6 +343,15 @@ the current attempt. A prior attempt with the same token could still be running.
   reference. The CLI includes the reference in JSON and reports, and retains the gate's
   exit classification. The summary omits shard and proposal details. Find the complete
   `request_finished` row by id in the ledger or its rotated archives once the request finishes.
+  With `--guard write` and proposals to apply, an oversized result instead returns
+  `result_truncated` and identifies the full ledger row. Unapplied proposals remain eligible
+  to become pending at the end of result retention.
+- The client from `82a80e1` retains the lint failure and exit status from a newer daemon's
+  abbreviated result. Its output omits the ledger reference. A daemon from `82a80e1` closes
+  the connection when it cannot send the frame. It advertises the same hello version and
+  capabilities as the newer daemon, so the newer client treats the disconnect as an unconfirmed
+  outcome (72) if reattachment cannot recover a result. The completion is available in the
+  daemon's ledger.
 - `status` object: `{"type":"status","server_version","proto","mode","enforcement":{"state":"advisory|cgroup","reason"},
   "memory_model":"shadow|enforce","pressure":"open|paused|stopping",
   "host":{"threads","busy_threads","mem_total","mem_available","psi_mem_some_avg10","psi_mem_full_avg10"},

@@ -4,6 +4,7 @@ mod control;
 mod enforce;
 mod engine;
 mod exec;
+mod legacy;
 mod reconcile;
 mod requests;
 mod sampler;

@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead as _, BufReader, ErrorKind, Read as _, Write as _};
 use std::ops::Index;
+use std::os::unix::fs::{MetadataExt as _, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -717,6 +718,176 @@ fn gate_on_a_repo_returns_a_gate_result_as_the_last_json_line() {
         status["serial"][0]["repo"].text(),
         fixture.repo().to_str().unwrap()
     );
+}
+
+#[test]
+fn malformed_and_unreadable_legacy_artifacts_do_not_stop_startup() {
+    let fixture = Fixture::new();
+    let run = fixture.path("state/runs/g-historical");
+    fs::create_dir_all(&run).unwrap();
+    let manifest = run.join("manifest.json");
+    let plan = run.join("plan.json");
+    fs::write(&manifest, b"{broken").unwrap();
+    symlink("missing", &plan).unwrap();
+
+    let _daemon = fixture.daemon();
+    assert_eq!(fixture.status()["type"].text(), "status");
+    assert_eq!(fs::read(&manifest).unwrap(), b"{broken");
+    assert_eq!(fs::read_link(&plan).unwrap(), Path::new("missing"));
+    let log = fs::read_to_string(fixture.path("daemon.log")).unwrap();
+    for path in [manifest, plan] {
+        assert_eq!(
+            log.lines()
+                .filter(|line| line.contains("warning") && line.contains(path.to_str().unwrap()))
+                .count(),
+            1,
+            "{log}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn legacy_hook_logs_are_renamed_only_after_the_writer_closes() {
+    let fixture = Fixture::new();
+    let hooks = fixture.path("state/hooks");
+    let nested = hooks.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    let open = hooks.join("s-running.log");
+    let closed = nested.join("s-closed.log");
+    let teardown = hooks.join("s-current.teardown.log");
+    fs::write(&closed, b"legacy diagnostics").unwrap();
+    fs::write(&teardown, b"current diagnostics").unwrap();
+    let inode = fs::metadata(&closed).unwrap().ino();
+    let mut writer = fs::File::create(&open).unwrap();
+    writer.write_all(b"before startup\n").unwrap();
+
+    let quarantine = fixture.path("state/legacy-quarantine");
+    let daemon = fixture.daemon();
+    assert!(open.is_file());
+    writer.write_all(b"after startup\n").unwrap();
+    assert_eq!(fs::read(&open).unwrap(), b"before startup\nafter startup\n");
+    assert_eq!(fs::read(&teardown).unwrap(), b"current diagnostics");
+    assert!(!closed.exists());
+    let batches = || {
+        fs::read_dir(&quarantine)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<Vec<_>>()
+    };
+    let first = batches();
+    assert_eq!(first.len(), 1);
+    assert_eq!(fs::metadata(&first[0]).unwrap().mode() & 0o777, 0o700);
+    let moved = first[0].join("hooks/nested/s-closed.log");
+    assert_eq!(fs::metadata(&moved).unwrap().ino(), inode);
+    assert_eq!(fs::read(moved).unwrap(), b"legacy diagnostics");
+    drop(daemon);
+    drop(fixture.daemon());
+    assert_eq!(batches(), first);
+    assert!(open.is_file());
+
+    drop(writer);
+    let _daemon = fixture.daemon();
+    assert!(!open.exists());
+    let batches = batches();
+    assert_eq!(batches.len(), 2);
+    let latest = batches.iter().find(|path| **path != first[0]).unwrap();
+    assert_eq!(
+        fs::read(latest.join("hooks/s-running.log")).unwrap(),
+        b"before startup\nafter startup\n"
+    );
+}
+
+#[test]
+fn purge_legacy_requires_confirmation_and_removes_only_quarantine() {
+    let fixture = Fixture::new();
+    let batch = fixture.path("state/legacy-quarantine/old/hooks");
+    fs::create_dir_all(&batch).unwrap();
+    fs::write(batch.join("s-old.log"), b"private diagnostics").unwrap();
+    let current = fixture.path("state/current");
+    fs::write(&current, b"keep").unwrap();
+    let _daemon = fixture.daemon();
+
+    let refused = fixture.aspc(&["state", "purge-legacy"]);
+    assert_eq!(refused.status.code(), Some(64), "{refused:?}");
+    assert!(batch.is_dir());
+    for _ in 0..2 {
+        let purged = fixture.aspc(&["state", "purge-legacy", "--yes"]);
+        assert_eq!(purged.status.code(), Some(0), "{purged:?}");
+        assert!(!fixture.path("state/legacy-quarantine").exists());
+        assert_eq!(fs::read(&current).unwrap(), b"keep");
+    }
+}
+
+#[test]
+fn oversized_guard_write_reports_unapplied_proposals_and_keeps_them_recoverable() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.repo().join("airspace.toml"),
+        "version = 1\n[steps.unit]\nrun = 'sh check.sh {units}'\nunits = ['t/*.sh']\nshards = 1\n[gates]\ndefault = ['unit']\n",
+    )
+    .unwrap();
+    fs::write(fixture.repo().join("check.sh"), "test \"$#\" -eq 1\n").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.test",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "base",
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(fixture.repo())
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    fs::write(
+        fixture.repo().join("large_test.go"),
+        format!(
+            "package large\n{}",
+            "var _ = os.Setenv(\"K\", \"V\")\n".repeat(10_000)
+        ),
+    )
+    .unwrap();
+    let _daemon = fixture.daemon();
+    let output = fixture.aspc(&[
+        "gate",
+        "--base",
+        "HEAD",
+        "--guard",
+        "write",
+        "--print-logs",
+        "none",
+    ]);
+    assert_eq!(output.status.code(), Some(70), "{}", stderr_of(&output));
+    assert!(stderr_of(&output).contains("result truncated, proposals not applied"));
+    assert_eq!(error_codes(&output), ["result_truncated"]);
+    assert!(!fixture.repo().join("airspace.serial.toml").exists());
+    let ledger = fs::read_to_string(fixture.path("state/ledger.jsonl")).unwrap();
+    let result = ledger
+        .lines()
+        .map(json)
+        .find(|row| row["rec"]["type"].text_or_empty() == "request_finished")
+        .unwrap();
+    assert_eq!(result["rec"]["result"]["serial_proposals"].items().len(), 2);
+    let id = result["rec"]["result"]["id"].text();
+    assert!(
+        !fixture
+            .path(&format!("state/runs/{id}/serial-proposals-handled"))
+            .exists()
+    );
+    let output = fixture.aspc(&["attach", id]);
+    assert_eq!(output.status.code(), Some(70), "{}", stderr_of(&output));
+    assert_eq!(error_codes(&output), ["result_truncated"]);
 }
 
 #[test]

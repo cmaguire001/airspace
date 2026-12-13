@@ -20,7 +20,6 @@ use airspace_store::{JobStartToken, LedgerRecord, RequestResult};
 use jiff::Timestamp;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
-use rustix::pipe::{PipeFlags, pipe_with};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{elapsed, millis};
@@ -154,15 +153,15 @@ struct SetupCapture {
 
 impl SetupCapture {
     fn pipe() -> io::Result<(Self, OwnedFd)> {
-        let (reader, writer) = pipe_with(PipeFlags::CLOEXEC)?;
+        let (reader, writer) = io::pipe()?;
         fcntl_setfl(&reader, fcntl_getfl(&reader)? | OFlags::NONBLOCK)?;
         Ok((
             Self {
-                reader: Some(reader.into()),
+                reader: Some(File::from(OwnedFd::from(reader))),
                 bytes: Vec::new(),
                 error: None,
             },
-            writer,
+            writer.into(),
         ))
     }
 
@@ -1674,18 +1673,18 @@ struct RelayClient {
 
 impl Relay {
     fn new(path: &Path, client: Stdio) -> io::Result<(Self, Stdio)> {
-        let (stdin, input) = pipe_with(PipeFlags::CLOEXEC)?;
-        let (out, stdout) = pipe_with(PipeFlags::CLOEXEC)?;
-        let (err, stderr) = pipe_with(PipeFlags::CLOEXEC)?;
-        for fd in [&input, &out, &err] {
+        let (stdin, input) = io::pipe()?;
+        let (out, stdout) = io::pipe()?;
+        let (err, stderr) = io::pipe()?;
+        for fd in [input.as_fd(), out.as_fd(), err.as_fd()] {
             fcntl_setfl(fd, fcntl_getfl(fd)? | OFlags::NONBLOCK)?;
         }
         let mut relay = Self::replay(path, client)?;
-        relay.input = Some(input);
-        relay.outputs = [Some(out), Some(err)];
+        relay.input = Some(input.into());
+        relay.outputs = [Some(out.into()), Some(err.into())];
         relay.log = Some(OpenOptions::new().append(true).open(path)?);
         relay.finishing = false;
-        Ok((relay, [stdin, stdout, stderr]))
+        Ok((relay, [stdin.into(), stdout.into(), stderr.into()]))
     }
 
     pub(crate) fn replay(path: &Path, client: Stdio) -> io::Result<Self> {

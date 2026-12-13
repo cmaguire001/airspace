@@ -1,22 +1,28 @@
 #![deny(unsafe_code)]
 
 use std::ffi::OsString;
-use std::fs;
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::{fs, io::ErrorKind, path::Path, sync::Arc};
 
+#[cfg(target_os = "linux")]
 use airspace_decl::GoList;
+#[cfg(target_os = "linux")]
 use airspace_engine::{Engine, EngineDeps, EngineError};
+#[cfg(target_os = "linux")]
 use airspace_host::{CgroupFs, Cgroups, HostProbe as _, LinuxHost, SystemClock};
+#[cfg(target_os = "linux")]
 use airspace_model::{MachineConfig, WallIds};
+#[cfg(target_os = "linux")]
 use airspace_server::{ServerConfig, socket_path, start};
+#[cfg(target_os = "linux")]
 use jiff::tz::TimeZone;
 
 const USAGE: &str =
     "usage: airspaced [--config PATH] [--state-dir DIR] [--socket PATH] [--print-config]";
 const EXIT_USAGE: u8 = 64;
+#[cfg(target_os = "linux")]
 const EXIT_CONFIG: u8 = 65;
 const EXIT_INTERNAL: u8 = 70;
 
@@ -102,6 +108,12 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Option<Flags>, String> 
     Ok(Some(flags))
 }
 
+#[cfg(not(target_os = "linux"))]
+fn run(_: Flags) -> Result<(), Failure> {
+    Err(Failure::new(EXIT_INTERNAL, "airspaced requires Linux"))
+}
+
+#[cfg(target_os = "linux")]
 fn run(flags: Flags) -> Result<(), Failure> {
     let config_path = flags.config.unwrap_or_else(|| {
         env_path("AIRSPACE_CONFIG").unwrap_or_else(|| {
@@ -164,16 +176,19 @@ fn run(flags: Flags) -> Result<(), Failure> {
     Err(internal(&running.wait()))
 }
 
+#[cfg(target_os = "linux")]
 fn env_path(name: &str) -> Option<PathBuf> {
     std::env::var_os(name)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
 }
 
+#[cfg(target_os = "linux")]
 fn home() -> PathBuf {
     env_path("HOME").unwrap_or_default()
 }
 
+#[cfg(target_os = "linux")]
 fn own_cgroup() -> Option<PathBuf> {
     let text = fs::read_to_string("/proc/self/cgroup").ok()?;
     let path = text.lines().find_map(|line| line.strip_prefix("0::"))?;

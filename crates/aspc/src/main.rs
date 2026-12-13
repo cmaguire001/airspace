@@ -298,6 +298,7 @@ fn dispatch(ctx: &Ctx, command: Verb) -> Done {
         Verb::Dashboard(cli::DashboardCommand::Token { rotate }) => {
             control_cmd::dashboard_token(ctx, rotate)
         }
+        Verb::State(cli::StateCommand::PurgeLegacy { yes }) => local::purge_legacy(&ctx.paths, yes),
         Verb::Top { interval, once } => top::top(ctx, &interval, once),
         Verb::Report { days } => report_cmd::report(ctx, days),
         Verb::Repro(args) => repro_cmd::repro(ctx, args),
@@ -563,7 +564,9 @@ fn follow(
             Response::Error { code, message } => {
                 let failure = unconfirmed(client::error_failure(&code, &message));
                 match failure.code {
-                    ExitCode::SubmissionConflict | ExitCode::OutcomeUnknown => return Err(failure),
+                    ExitCode::SubmissionConflict
+                    | ExitCode::OutcomeUnknown
+                    | ExitCode::ResultTruncated => return Err(failure),
                     ExitCode::UnknownId | ExitCode::Internal if observer && token.is_some() => {
                         return Err(Failure::new(ExitCode::OutcomeUnknown, message));
                     }

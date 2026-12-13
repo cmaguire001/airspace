@@ -1,9 +1,9 @@
 use std::ffi::OsString;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
+use std::{fs, io};
 
 use airspace_decl::GoList;
 use airspace_engine::{CallerKind, Engine, EngineDeps, EngineError};
@@ -12,7 +12,7 @@ use airspace_model::{EnforcementMode, HostFacts, MachineConfig, RequestId, WallI
 use airspace_proto::{ExitCode, Message, Request, Response};
 use jiff::tz::TimeZone;
 
-use crate::{Conn, Connect, Ctx, Failure};
+use crate::{Conn, Connect, Ctx, Done, Failure};
 
 const POLL: Duration = Duration::from_millis(20);
 const BUSY_RETRY: Duration = Duration::from_millis(200);
@@ -20,6 +20,24 @@ const BUSY_RETRY: Duration = Duration::from_millis(200);
 pub struct Paths {
     pub state_dir: PathBuf,
     pub config: PathBuf,
+}
+
+pub fn purge_legacy(paths: &Paths, yes: bool) -> Done {
+    if !yes {
+        return Err(Failure::usage("state purge-legacy requires --yes"));
+    }
+    let path = paths.state_dir.join("legacy-quarantine");
+    match fs::remove_dir_all(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(Failure::new(
+                ExitCode::Internal,
+                format!("purge {}: {error}", path.display()),
+            ));
+        }
+    }
+    Ok(ExitCode::Success)
 }
 
 impl Paths {
@@ -176,9 +194,10 @@ pub struct LocalEvents<'a> {
 impl LocalEvents<'_> {
     pub fn cancel(&mut self, id: String) -> Result<(), Failure> {
         let id = RequestId(id);
-        self.engine
-            .cancel(&id)
-            .map_err(|error| engine_failure(&error))?;
+        match self.engine.cancel(&id) {
+            Ok(()) | Err(EngineError::TooLate(_)) => {}
+            Err(error) => return Err(engine_failure(&error)),
+        }
         while self.engine.cancelling(&id) {
             self.engine.tick().map_err(|error| engine_failure(&error))?;
             std::thread::sleep(POLL);
