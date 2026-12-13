@@ -21,6 +21,7 @@ use airspace_proto::Outcome;
 use jiff::tz::TimeZone;
 
 pub use engine::Engine;
+pub use requests::GateLint;
 
 pub type Stdio = [OwnedFd; 3];
 

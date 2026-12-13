@@ -893,6 +893,50 @@ fn unresolved_gate_acceptance_never_claims_the_gate_did_not_start() {
 }
 
 #[test]
+fn recovery_preserves_definitive_gate_errors() {
+    for (code, exit, reaccepted) in [("lint_unknown", 70, false), ("decl_invalid", 65, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = UnixListener::bind(dir.path().join("sock")).unwrap();
+        let child = launch(
+            dir.path(),
+            &["gate", "--submission-token", "stable", "--", "true"],
+        );
+        let (mut stream, request) = accept(&socket);
+        let accepted = Message::Response(Response::Accepted {
+            run: false,
+            id: "g-stable".into(),
+            state: AcceptedState::Queued,
+        });
+        write_line(&mut stream, &accepted).unwrap();
+        drop(stream);
+        let (mut retry, attach) = accept(&socket);
+        assert_eq!(
+            attach,
+            Request::AttachSubmission {
+                fingerprint: request.submission_fingerprint(),
+                submission_token: "stable".into(),
+            }
+        );
+        if reaccepted {
+            write_line(&mut retry, &accepted).unwrap();
+        }
+        write_line(
+            &mut retry,
+            &Message::Response(Response::Error {
+                code: code.into(),
+                message: "gate rejected".into(),
+            }),
+        )
+        .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(exit), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.ends_with(&format!("ERROR_CODE={code}\n")));
+        assert!(!stderr.contains("SUBMISSION_TOKEN="));
+    }
+}
+
+#[test]
 fn a_token_conflict_is_definite_during_recovery_and_interruption() {
     for interrupted in [false, true] {
         let dir = tempfile::tempdir().unwrap();

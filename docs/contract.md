@@ -169,7 +169,7 @@ exit 69 because they need a running daemon. With no daemon, `aspc status --line`
 | 65 | `decl_invalid` | `airspace.toml`, `airspace.serial.toml` or `machine.toml` failed validation. |
 | 69 | `daemon_unreachable` | Connection or hello failed before the operation was sent. No local work ran. |
 | 70 | `internal` | An airspace bug, an unreadable state directory, or a daemon error code with no explicit CLI mapping, including `forbidden` and `token_required` (see the note below). |
-| 70 | `lint_unknown` | An older gate plan lacks the untracked lint verdict needed to confirm a pass. |
+| 70 | `lint_unknown` | A test file could not be checked, or an older plan lacks the untracked lint verdict needed to confirm a pass. |
 | 71 | `resource_interrupted` | The gate failed only through resource interruptions (a memory cap hit twice, a setup hook failure), never through a test failure. |
 | 72 | `outcome_unknown` | The operation may have taken effect and its outcome could not be confirmed. |
 | 75 | `queued` | `--fail-fast` and the request could not start; the id is on stdout. |
@@ -505,7 +505,10 @@ note     = "A parallel-only failure may be a real race in product code, not only
 - Output: human `path:line:col: <severity> <rule>: <message>`; `--json` is an array of
   `{path,line,col,rule,severity,message}`. Exit 1 when any error-severity finding remains.
 - During `aspc gate --base REV`, the engine checks test files changed since REV and untracked
-  test files that Git does not ignore. It saves the findings with the plan and the result.
+  test files that Git does not ignore. It uses the original filename bytes and displays invalid
+  UTF-8 with replacement characters. Each input must be a readable regular file containing UTF-8.
+  A symlink, missing file or unreadable input returns 70 (`lint_unknown`) before submission.
+  The engine saves the findings with the plan and the result.
   With `[lint] gate = "fail"` an error stops the gate before launch. The report has
   `outcome: "failed"`, `exit_code: 1`, `steps: []` and the findings in `lint`. Attach returns
   the same `lint_failed` verdict even after files change or the daemon restarts. For older

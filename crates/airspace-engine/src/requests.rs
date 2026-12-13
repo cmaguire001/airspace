@@ -1,11 +1,15 @@
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
+use std::io::Read as _;
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
-use airspace_decl::{LintGate, RepoDecl, ResourceDecl, SerialFile, load_repo};
+use airspace_decl::{LintGate, ResourceDecl, SerialFile, load_repo};
 use airspace_gate::{
     CancelReason, GateOptions, GatePlan, GateRun, GateSource, PortLease, Program, Prove,
     RunContext, ShardId, ShardOutcome, ShardSpec, SplitMix64, plan_prove, plan_repro,
@@ -18,6 +22,7 @@ use airspace_proto::{
 use airspace_sched::{ResourceKind, ResourceUse};
 use airspace_store::{LedgerRecord, RequestResult, RunManifest};
 use jiff::Timestamp;
+use rustix::fs::{Mode, OFlags};
 
 use crate::engine::{add_ms, elapsed, millis};
 use crate::exec::{Job, Relay, StopReason, atomic_write};
@@ -284,7 +289,20 @@ impl Engine {
         if !matches!(request, Request::SubmitGate { .. }) {
             return Err(bad("expected submit_gate"));
         }
-        self.submit_planned(request)
+        self.submit_planned(request, None)
+    }
+
+    pub fn submit_linted_gate(
+        &mut self,
+        request: Request,
+        lint: GateLint,
+    ) -> Result<RequestId, EngineError> {
+        if !matches!(&request, Request::SubmitGate { repo, base: Some(base), .. }
+            if Path::new(repo) == lint.repo && base == &lint.base)
+        {
+            return Err(bad("lint does not match gate repository and base"));
+        }
+        self.submit_planned(request, Some(lint))
     }
 
     pub fn submit_prove(&mut self, request: Request) -> Result<RequestId, EngineError> {
@@ -305,7 +323,7 @@ impl Engine {
         if let Some(id) = self.existing_submission(&request)? {
             return Ok(id);
         }
-        let id = self.submit_planned(request)?;
+        let id = self.submit_planned(request, None)?;
         self.audit("serial_prove", caller)?;
         Ok(id)
     }
@@ -314,10 +332,14 @@ impl Engine {
         if !matches!(request, Request::SubmitRepro { .. }) {
             return Err(bad("expected submit_repro"));
         }
-        self.submit_planned(request)
+        self.submit_planned(request, None)
     }
 
-    fn submit_planned(&mut self, request: Request) -> Result<RequestId, EngineError> {
+    fn submit_planned(
+        &mut self,
+        request: Request,
+        lint: Option<GateLint>,
+    ) -> Result<RequestId, EngineError> {
         self.refresh_time();
         request.validate().map_err(bad)?;
         if let Some(id) = self.existing_submission(&request)? {
@@ -336,7 +358,7 @@ impl Engine {
             self.request_id(RequestKind::Gate)
         };
         let seed = SplitMix64::new(fingerprint(id.as_str(), &[])).next_u64();
-        let gate = self.build_gate(&id, &request, seed, self.time.wall)?;
+        let gate = self.build_gate(&id, &request, seed, self.time.wall, lint)?;
         gate.manifest.write(&self.deps.state_dir)?;
         self.save_gate_plan(&id, &gate)?;
         self.insert_request(
@@ -487,6 +509,7 @@ impl Engine {
         request: &Request,
         seed: u64,
         submitted: Timestamp,
+        lint: Option<GateLint>,
     ) -> Result<Gate, EngineError> {
         let GateLocation {
             repo,
@@ -507,8 +530,17 @@ impl Engine {
         let (plan, prove) =
             self.plan_gate(request, seed, &source, &serial, original_manifest.as_ref())?;
         let lint = match request {
-            Request::SubmitGate { base, .. } => {
-                lint_changed(&repo, base.as_deref(), declaration.as_ref())?
+            Request::SubmitGate {
+                base: Some(base), ..
+            } if !self.replaying => {
+                let mut findings = match lint {
+                    Some(lint) => lint.findings,
+                    None => lint_changed(&repo, base)?,
+                };
+                if let Some(decl) = &declaration {
+                    findings.retain(|finding| !decl.lint.allow.contains(&finding.rule));
+                }
+                findings
             }
             _ => Vec::new(),
         };
@@ -1412,14 +1444,26 @@ fn plan_error(error: airspace_gate::PlanError) -> EngineError {
     }
 }
 
-fn lint_changed(
-    repo: &Path,
-    base: Option<&str>,
-    declaration: Option<&RepoDecl>,
-) -> Result<Vec<LintFinding>, EngineError> {
-    let Some(base) = base else {
-        return Ok(Vec::new());
-    };
+pub struct GateLint {
+    repo: PathBuf,
+    base: String,
+    findings: Vec<LintFinding>,
+}
+
+impl GateLint {
+    pub fn scan(repo: &Path, base: &str) -> Result<Self, EngineError> {
+        if !repo.is_absolute() {
+            return Err(bad("repository must be an absolute path"));
+        }
+        Ok(Self {
+            repo: repo.to_owned(),
+            base: base.to_owned(),
+            findings: lint_changed(repo, base)?,
+        })
+    }
+}
+
+fn lint_changed(repo: &Path, base: &str) -> Result<Vec<LintFinding>, EngineError> {
     let mut paths = Vec::new();
     for args in [
         &[
@@ -1439,24 +1483,37 @@ fn lint_changed(
         }
         paths.extend(output.stdout);
     }
-    let allowed = declaration.map_or(&[][..], |decl| decl.lint.allow.as_slice());
     let mut findings = Vec::new();
     for path in paths
         .split(|byte| *byte == 0)
-        .filter_map(|path| std::str::from_utf8(path).ok())
+        .map(|bytes| Path::new(OsStr::from_bytes(bytes)))
         .filter(|path| airspace_lint::is_test_file(path))
     {
-        if !Path::new(path)
+        if !path
             .components()
             .all(|part| matches!(part, Component::Normal(_)))
         {
-            continue;
+            return Err(EngineError::LintUnknown);
         }
-        match fs::read_to_string(repo.join(path)) {
-            Ok(text) => findings.extend(airspace_lint::lint_file(path, &text, allowed)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
+        let text = read_lint_input(&repo.join(path)).map_err(|_| EngineError::LintUnknown)?;
+        findings.extend(airspace_lint::lint_file(path, &text, &[]));
     }
     Ok(findings)
+}
+
+fn read_lint_input(path: &Path) -> std::io::Result<String> {
+    let before = fs::symlink_metadata(path)?;
+    if !before.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    // The path can be replaced by a symlink or FIFO between lstat and open.
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let mut file = fs::File::from(rustix::fs::open(path, flags, Mode::empty())?);
+    let opened = file.metadata()?;
+    if !opened.is_file() || (before.dev(), before.ino()) != (opened.dev(), opened.ino()) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(text)
 }

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::{self, Thread};
 
-use airspace_engine::{CallerKind, Engine, EngineError, Stdio};
+use airspace_engine::{CallerKind, Engine, EngineError, GateLint, Stdio};
 use airspace_model::RequestId;
 use airspace_proto::{Message, Request, Response, is_write, remote_allowed};
 use airspace_store::{read_or_mint_token, token_matches};
@@ -42,9 +42,14 @@ pub(crate) struct Dispatched {
 }
 
 enum Command {
+    HasSubmission {
+        token: String,
+        reply: Sender<bool>,
+    },
     Serve {
         caller: CallerKind,
         request: Box<Request>,
+        lint: Option<Result<GateLint, EngineError>>,
         stdio: Option<Stdio>,
         reply: Sender<Dispatched>,
     },
@@ -85,14 +90,18 @@ fn engine_loop(engine: &mut Engine, inbox: &Receiver<Command>, stop: &AtomicBool
         stop.store(false, Ordering::SeqCst);
         loop {
             match inbox.try_recv() {
+                Ok(Command::HasSubmission { token, reply }) => {
+                    let _ = reply.send(engine.submission_id(&token, None).is_ok());
+                }
                 Ok(Command::Serve {
                     caller,
                     request,
+                    lint,
                     stdio,
                     reply,
                 }) => {
                     let token = request.submission_token().map(str::to_owned);
-                    let dispatched = match serve(engine, caller, *request, stdio) {
+                    let dispatched = match serve(engine, caller, *request, stdio, lint) {
                         Ok((events, Some(id))) => {
                             generation += 1;
                             attachments.insert(id.clone(), generation);
@@ -145,6 +154,7 @@ fn serve(
     caller: CallerKind,
     request: Request,
     stdio: Option<Stdio>,
+    lint: Option<Result<GateLint, EngineError>>,
 ) -> Result<(Receiver<Message>, Option<RequestId>), EngineError> {
     if matches!(request, Request::SubmitRun { .. }) && stdio.is_none() {
         return Err(EngineError::BadRequest(
@@ -175,7 +185,13 @@ fn serve(
                 (id, stdio)
             }
             Request::SubmitRun { .. } => (engine.submit_run(request, stdio.unwrap())?, None),
-            Request::SubmitGate { .. } => (engine.submit_gate(request)?, None),
+            Request::SubmitGate { .. } => {
+                let id = match lint {
+                    Some(lint) => engine.submit_linted_gate(request, lint?)?,
+                    None => engine.submit_gate(request)?,
+                };
+                (id, None)
+            }
             Request::SerialProve { .. } => (engine.submit_prove_as(request, caller)?, None),
             Request::SubmitRepro { .. } => (engine.submit_repro(request)?, None),
             Request::Attach { id } => (RequestId(id), stdio),
@@ -262,14 +278,39 @@ impl EngineHandle {
             }
             _ => {}
         }
+        // Scan on the connection thread. The engine checks the token again before using the scan.
+        let lint = match &request {
+            Request::SubmitGate {
+                repo,
+                base: Some(base),
+                submission_token,
+                ..
+            } if !self.has_submission(submission_token.as_deref())? => {
+                Some(GateLint::scan(Path::new(repo), base))
+            }
+            _ => None,
+        };
         let (reply, dispatched) = mpsc::channel();
         self.send(Command::Serve {
             caller,
             request: Box::new(request),
+            lint,
             stdio,
             reply,
         })?;
         dispatched.recv().map_err(|_| ServeError::EngineStopped)
+    }
+
+    fn has_submission(&self, token: Option<&str>) -> Result<bool, ServeError> {
+        let Some(token) = token else {
+            return Ok(false);
+        };
+        let (reply, known) = mpsc::channel();
+        self.send(Command::HasSubmission {
+            token: token.to_owned(),
+            reply,
+        })?;
+        known.recv().map_err(|_| ServeError::EngineStopped)
     }
 
     fn refuse_remote(

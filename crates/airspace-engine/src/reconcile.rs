@@ -417,7 +417,7 @@ impl Engine {
             return Ok(Some(gate));
         }
         let seed = saved.as_ref().map_or(0, |manifest| manifest.seed);
-        match self.build_gate(id, request, seed, submitted) {
+        match self.build_gate(id, request, seed, submitted, None) {
             Ok(mut gate) => {
                 if let Some(manifest) = saved {
                     gate.manifest = manifest;

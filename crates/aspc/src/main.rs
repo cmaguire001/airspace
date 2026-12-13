@@ -555,8 +555,8 @@ fn follow(
                     return Err(client::error_failure(&code, &message));
                 }
                 if token.is_some()
-                    && (id.is_some()
-                        || (observer && matches!(code.as_str(), "unknown_id" | "internal"))
+                    && ((observer || id.is_some())
+                        && matches!(code.as_str(), "unknown_id" | "internal")
                         || matches!(code.as_str(), "daemon_unreachable" | "outcome_unknown"))
                 {
                     return Err(Failure::new(ExitCode::OutcomeUnknown, message));

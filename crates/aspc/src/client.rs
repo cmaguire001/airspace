@@ -343,13 +343,10 @@ pub fn recover(
                         *original = conn;
                         return Ok(Message::Response(reply));
                     }
-                    Response::Error {
-                        ref code,
-                        ref message,
-                    } if code == "submission_conflict" => {
-                        return Err(error_failure(code, message));
-                    }
                     Response::Error { ref code, .. } if code == "unknown_id" => {}
+                    Response::Error { code, message } => {
+                        return Err(error_failure(&code, &message));
+                    }
                     _ => break,
                 }
             }

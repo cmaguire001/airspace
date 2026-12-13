@@ -1,6 +1,8 @@
+use std::ffi::OsStr;
 use std::fs;
 use std::io::BufReader;
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -21,7 +23,7 @@ impl Fixture {
         Self(tempfile::tempdir().unwrap())
     }
 
-    fn path(&self, name: &str) -> PathBuf {
+    fn path(&self, name: impl AsRef<Path>) -> PathBuf {
         self.0.path().join(name)
     }
 
@@ -657,6 +659,11 @@ fn submission_attach_keeps_the_untracked_lint_verdict() {
     fs::remove_file(fixture.path("server_test.go")).unwrap();
     drop(daemon);
     let _daemon = fixture.daemon();
+    fs::write(fixture.path("server_test.go"), [0xff]).unwrap();
+    let retry = fixture.aspc(&["gate", "--base", "HEAD", "--submission-token", "lint"]);
+    error(&retry, 1, "lint_failed");
+    let fresh = fixture.aspc(&["gate", "--base", "HEAD", "--submission-token", "fresh"]);
+    error(&fresh, 70, "lint_unknown");
     let attach = fixture.aspc(&[
         "attach",
         "--submission-token",
@@ -690,6 +697,53 @@ fn lint_fixture() -> (Fixture, Daemon) {
     }
     fs::write(fixture.path("airspace.toml"), "version = 1\n[steps.unit]\nrun = 'true'\n[gates]\ndefault = ['unit']\n[lint]\ngate = 'fail'\n").unwrap();
     (fixture, daemon)
+}
+
+#[test]
+fn untracked_fifo_symlink_cannot_block_the_engine() {
+    let (fixture, _daemon) = lint_fixture();
+    assert!(
+        fixture
+            .command("mkfifo", &["pipe"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    symlink("pipe", fixture.path("pipe_test.go")).unwrap();
+    let bounded = |args: &[&str]| {
+        fixture
+            .command(
+                "timeout",
+                &[
+                    "--foreground",
+                    "--signal=KILL",
+                    "5s",
+                    env!("CARGO_BIN_EXE_aspc"),
+                ],
+            )
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let gate = bounded(&["gate", "--base", "HEAD"]);
+    let status = bounded(&["status", "--json"]);
+    assert!(status.status.success(), "{status:?}");
+    error(&gate, 70, "lint_unknown");
+}
+
+#[test]
+fn untracked_non_utf8_test_path_is_linted() {
+    let (fixture, _daemon) = lint_fixture();
+    fs::write(
+        fixture.path(OsStr::from_bytes(b"server-\xff_test.go")),
+        "package x\nfunc TestX() { net.Listen(\"tcp\", \":8080\") }\n",
+    )
+    .unwrap();
+    let gate = fixture.aspc(&["gate", "--base", "HEAD", "--report", "report"]);
+    error(&gate, 1, "lint_failed");
+    let report: Value = serde_json::from_slice(&fs::read(fixture.path("report")).unwrap()).unwrap();
+    assert_eq!(report["lint"][0]["rule"], "fixed-port");
+    assert_eq!(report["steps"], json!([]));
 }
 
 #[test]
