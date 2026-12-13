@@ -940,7 +940,7 @@ fn run(ctx: &Ctx, args: RunArgs) -> Done {
         if ctx.no_local {
             ctx.connect()?;
         }
-        return run_direct(&args.command, args.report.as_deref());
+        return run_direct(ctx, &args.command, args.report.as_deref());
     }
     let conn = match ctx.connect()? {
         Connect::Ready(conn) => conn,
@@ -952,7 +952,7 @@ fn run(ctx: &Ctx, args: RunArgs) -> Done {
                 "aspc: no daemon at {}; running the command directly, unmanaged",
                 ctx.socket.display()
             );
-            return run_direct(&args.command, args.report.as_deref());
+            return run_direct(ctx, &args.command, args.report.as_deref());
         }
     };
     let cwd = ctx
@@ -1001,7 +1001,11 @@ fn follow_with_stdio(
     )
 }
 
-fn run_direct(command: &[String], report: Option<&Path>) -> Done {
+fn run_direct(ctx: &Ctx, command: &[String], report: Option<&Path>) -> Done {
+    // A broken machine config must not stop a command that runs without the daemon.
+    let grace = ctx
+        .config()
+        .map_or(Duration::from_secs(10), |config| config.stop.grace);
     let (program, args) = command
         .split_first()
         .ok_or_else(|| Failure::usage("run needs a command after --"))?;
@@ -1010,7 +1014,7 @@ fn run_direct(command: &[String], report: Option<&Path>) -> Done {
     let started = Instant::now();
     let status = child
         .spawn()
-        .and_then(|mut child| interrupt::wait_direct(&mut child))
+        .and_then(|mut child| interrupt::wait_direct(&mut child, grace))
         .map_err(|error| spawn_failure(program, &error))?;
     let interrupted = interrupt::pending();
     let exit_code = interrupted

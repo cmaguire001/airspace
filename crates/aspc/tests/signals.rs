@@ -10,11 +10,13 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::{Pid, Signal, kill_process};
 
 fn launch(dir: &Path, args: &[&str]) -> Child {
-    fs::write(
-        dir.join("machine.toml"),
-        "[enforcement]\nconflicts = []\n[stop]\ngrace = '100ms'\n",
-    )
-    .unwrap();
+    if !dir.join("machine.toml").exists() {
+        fs::write(
+            dir.join("machine.toml"),
+            "[enforcement]\nconflicts = []\n[stop]\ngrace = '100ms'\n",
+        )
+        .unwrap();
+    }
     Command::new(env!("CARGO_BIN_EXE_aspc"))
         .args(args)
         .current_dir(dir)
@@ -64,7 +66,7 @@ fn accept(listener: &UnixListener) -> (UnixStream, Request) {
 }
 
 fn wait(child: &mut Child, signal: Signal) {
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(8);
     loop {
         if let Some(status) = child.try_wait().unwrap() {
             assert_eq!(status.code(), Some(128 + signal.as_raw()));
@@ -185,6 +187,31 @@ fn interrupt_local(args: &[&str], decl: &str, signal: Signal) {
         assert!(ledger.contains("\"outcome\":\"cancelled\""));
         assert!(!path.join("unwanted").exists());
     }
+}
+
+#[test]
+fn a_direct_child_gets_the_stop_grace_to_clean_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    fs::write(
+        path.join("work"),
+        "trap 'sleep 1; : > cleaned; exit 0' TERM; : > started; sleep 30 & wait",
+    )
+    .unwrap();
+    fs::write(
+        path.join("machine.toml"),
+        "[enforcement]\nconflicts = []\n[stop]\ngrace = '5s'\n",
+    )
+    .unwrap();
+    let mut child = launch(path, &["run", "--", "sh", "work"]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !path.join("started").exists() {
+        assert!(child.try_wait().unwrap().is_none() && Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    kill_process(Pid::from_child(&child), Signal::TERM).unwrap();
+    wait(&mut child, Signal::TERM);
+    assert!(path.join("cleaned").exists());
 }
 
 #[test]
