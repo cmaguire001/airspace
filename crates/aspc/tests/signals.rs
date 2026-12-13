@@ -246,3 +246,12 @@ fn a_held_local_gate_records_cancellation_before_exit() {
         );
     }
 }
+
+#[test]
+fn setup_that_traps_term_cannot_leave_a_child_running() {
+    interrupt_local(
+        &["gate"],
+        "version = 1\n[resources.db]\nsetup = \"trap 'exit 0' TERM; sh work & wait\"\n[steps.unit]\nuses = ['db']\nrun = 'touch unwanted'\n[gates]\ndefault = ['unit']\n",
+        Signal::TERM,
+    );
+}

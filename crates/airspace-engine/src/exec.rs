@@ -968,6 +968,8 @@ impl Engine {
                 groups.kill(leaf)?;
             }
         } else {
+            // A shell can trap TERM and exit successfully while its children ignore the signal.
+            let _ = File::create_new(airspace_host::stop_marker(&running.exit));
             self.signal_owned_session(running, Signal::TERM)?;
         }
         running.stop = Some(Stop {

@@ -19,6 +19,10 @@ const EXIT_SPAWN_FAILED: i32 = 125;
 const EXIT_USAGE: i32 = 64;
 const EXIT_INTERNAL: i32 = 70;
 
+pub fn stop_marker(exit_file: &Path) -> PathBuf {
+    exit_file.with_extension("stop")
+}
+
 /// Body of the hidden `__shim EXIT_FILE COMMAND` subcommand; `args` follow `__shim`. Runs
 /// `COMMAND` under `/bin/sh -c`, waits for it, writes its [`ExitRecord`] to `EXIT_FILE` and
 /// returns the status the shim process should exit with.
@@ -65,8 +69,8 @@ where
         }
     };
     // The scheduler can verify session ownership only while the shim lives.
-    if status.signal().is_some()
-        && rustix::process::getsid(None) == Ok(rustix::process::getpid())
+    if rustix::process::getsid(None) == Ok(rustix::process::getpid())
+        && (fs::remove_file(stop_marker(&exit_file)).is_ok() || status.signal().is_some())
         && let Ok(host) = LinuxHost::new()
     {
         let _ = host.signal_session(std::process::id(), Signal::KILL);

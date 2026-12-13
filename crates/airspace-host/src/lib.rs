@@ -16,7 +16,7 @@ use std::sync::{Mutex, PoisonError};
 use airspace_model::HostFacts;
 
 pub use cgroup::CgroupFs;
-pub use shim::shim_main;
+pub use shim::{shim_main, stop_marker};
 pub use traits::*;
 
 use procfs::ProcFs;
