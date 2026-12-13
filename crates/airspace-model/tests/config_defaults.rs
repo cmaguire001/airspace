@@ -645,7 +645,7 @@ mod workspace {
         ("airspace-term", "airspace-proto", "insta"),
         (
             "airspace-web",
-            "airspace-model airspace-proto airspace-server httparse jiff rustix serde serde_json",
+            "airspace-model airspace-proto airspace-server airspace-store httparse jiff rustix serde serde_json",
             "airspace-decl airspace-engine airspace-host tempfile",
         ),
         (

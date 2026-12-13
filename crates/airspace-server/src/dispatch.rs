@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::thread::{self, Thread};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
 use airspace_engine::{CallerKind, Engine, EngineError, GateLint, HistorySource, Stdio};
@@ -29,7 +29,7 @@ pub struct EngineHandle {
     engine: Thread,
     token_file: Arc<Path>,
     history: Arc<HistorySource>,
-    history_workers: Arc<HistoryWorkers>,
+    history_workers: Arc<Mutex<HistoryWorkers>>,
 }
 
 // Identifies one streaming attachment, so a stale disconnect cannot detach a newer client.
@@ -212,36 +212,26 @@ fn serve(
 }
 
 const HISTORY_WORKERS: usize = 2;
+const HISTORY_ABANDONED_LIMIT: usize = 4;
+const HISTORY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 struct HistoryWorkers {
-    active: Mutex<usize>,
-    available: Condvar,
+    active: usize,
+    abandoned: Vec<JoinHandle<()>>,
 }
 
 impl HistoryWorkers {
-    fn acquire(&self, wait: bool) -> Option<HistorySlot<'_>> {
-        let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
-        if wait {
-            active = self
-                .available
-                .wait_while(active, |active| *active >= HISTORY_WORKERS)
-                .unwrap_or_else(PoisonError::into_inner);
+    fn acquire(&mut self) -> bool {
+        self.abandoned.retain(|thread| !thread.is_finished());
+        // Each admitted reader reserves room to be abandoned if its filesystem call stalls.
+        if self.active >= HISTORY_WORKERS
+            || self.active + self.abandoned.len() >= HISTORY_ABANDONED_LIMIT
+        {
+            return false;
         }
-        if *active >= HISTORY_WORKERS {
-            return None;
-        }
-        *active += 1;
-        Some(HistorySlot(self))
-    }
-}
-
-struct HistorySlot<'a>(&'a HistoryWorkers);
-
-impl Drop for HistorySlot<'_> {
-    fn drop(&mut self) {
-        *self.0.active.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
-        self.0.available.notify_one();
+        self.active += 1;
+        true
     }
 }
 
@@ -323,19 +313,9 @@ impl EngineHandle {
                 );
             }
             Request::History { days } => {
-                let Some(_worker) = self.history_workers.acquire(caller == CallerKind::Local)
-                else {
-                    return refused("engine_busy", "dashboard history readers are busy");
-                };
-                let reply = match self
-                    .history
-                    .read(*days, deadline.filter(|_| caller == CallerKind::Remote))
-                {
-                    Ok(history) => Message::Response(Response::History(Box::new(history))),
-                    Err(error) => error_message(error.code(), error.to_string()),
-                };
+                let deadline = deadline.unwrap_or_else(|| Instant::now() + HISTORY_TIMEOUT);
                 return Ok(Dispatched {
-                    events: single(reply),
+                    events: single(self.history_reply(*days, deadline)),
                     attachment: None,
                 });
             }
@@ -375,6 +355,57 @@ impl EngineHandle {
             reply,
         })?;
         dispatched.recv().map_err(|_| ServeError::EngineStopped)
+    }
+
+    fn history_reply(&self, days: u32, deadline: Instant) -> Message {
+        let timed_out = || error_message("history_timeout", "history scan timed out");
+        if Instant::now() >= deadline {
+            return timed_out();
+        }
+        if !self
+            .history_workers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .acquire()
+        {
+            return error_message("engine_busy", "history busy: reader capacity exhausted");
+        }
+
+        let source = Arc::clone(&self.history);
+        let (send, receive) = mpsc::channel();
+        let spawned = thread::Builder::new()
+            .name("airspace-history".into())
+            .spawn(move || {
+                let reply = match source.read(days, Some(deadline)) {
+                    Ok(history) => Message::Response(Response::History(Box::new(history))),
+                    Err(error) => error_message(error.code(), error.to_string()),
+                };
+                let _ = send.send(reply);
+            });
+        let (reply, abandoned) = match spawned {
+            Ok(thread) => {
+                match receive.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(reply) if Instant::now() < deadline => (reply, None),
+                    Ok(_) => (timed_out(), None),
+                    Err(RecvTimeoutError::Timeout) => (timed_out(), Some(thread)),
+                    Err(RecvTimeoutError::Disconnected) => {
+                        (error_message("internal", "history reader stopped"), None)
+                    }
+                }
+            }
+            Err(error) => (
+                error_message("internal", format!("cannot start history reader: {error}")),
+                None,
+            ),
+        };
+
+        let mut workers = self
+            .history_workers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        workers.active -= 1;
+        workers.abandoned.extend(abandoned);
+        reply
     }
 
     fn has_submission(&self, token: Option<&str>) -> Result<bool, ServeError> {

@@ -138,7 +138,9 @@ struct ScanFile {
 impl Read for ScanFile {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         self.scan.check()?;
-        self.file.read(bytes)
+        let read = self.file.read(bytes)?;
+        self.scan.check()?;
+        Ok(read)
     }
 }
 

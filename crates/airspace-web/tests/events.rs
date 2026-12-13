@@ -127,27 +127,6 @@ impl Stream {
         (name.into(), data)
     }
 
-    fn optional_event(&mut self, timeout: Duration) -> Option<(String, Value)> {
-        self.0.get_ref().set_read_timeout(Some(timeout)).unwrap();
-        let ready = match self.0.fill_buf() {
-            Ok(bytes) => !bytes.is_empty(),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                false
-            }
-            Err(error) => panic!("{error}"),
-        };
-        self.0
-            .get_ref()
-            .set_read_timeout(Some(Duration::from_secs(4)))
-            .unwrap();
-        ready.then(|| self.next_event())
-    }
-
     fn silent(&mut self, timeout: Duration) {
         self.0.get_ref().set_read_timeout(Some(timeout)).unwrap();
         let error = self.0.read(&mut [0]).unwrap_err();
@@ -273,9 +252,10 @@ fn disappearing_gates_query_each_id_once_and_report_the_result() {
     let mut gone = status_fixture();
     gone.sampled_at = NEXT.into();
     gone.gates.retain(|gate| gate.id == "g-91c0");
-    gone.gates[0].started_at =
-        Some((jiff::Timestamp::now() - jiff::SignedDuration::from_secs(30)).to_string());
-    let next = gone.clone();
+    gone.gates[0].started_at = Some("2026-12-11T14:51:30-06:00".into());
+    let mut next = gone.clone();
+    next.sampled_at = LATER.into();
+    next.host.name = "new-host".into();
     let script: Vec<_> = reading(status_fixture())
         .into_iter()
         .chain(reading(gone))
@@ -291,12 +271,18 @@ fn disappearing_gates_query_each_id_once_and_report_the_result() {
         .chain(reading(next))
         .collect();
     let expected: Vec<_> = script.iter().map(|(request, _)| request.clone()).collect();
-    let backend = ScriptedBackend::script(script);
+    let backend = ScriptedBackend::script(script).with_time(SAMPLE.parse().unwrap());
     let mut stream = Stream::open(run(&backend), "%2Fgates");
     assert_eq!(ids(&stream.event("regions")), ["header", "gates"]);
     let shrunk = stream.event("regions");
     assert_eq!(shrunk["sampled_at"], NEXT);
     assert_eq!(ids(&shrunk), ["gates"]);
+    assert!(
+        shrunk["regions"][0]["html"]
+            .as_str()
+            .unwrap()
+            .contains(">30s</time>")
+    );
     let failed = stream.event("toast");
     let html = failed["html"].as_str().unwrap();
     assert!(html.contains("g-7f3a</code> failed · 3m 02s"));
@@ -312,13 +298,9 @@ fn disappearing_gates_query_each_id_once_and_report_the_result() {
         )
     );
     assert!(html.contains(">5m 55s</b>"));
-    backend.wait_for_calls(expected.len());
-    if let Some(rollover) = stream.optional_event(Duration::from_millis(180)) {
-        assert_eq!(rollover.0, "regions");
-        assert_eq!(rollover.1["sampled_at"], NEXT);
-        assert_eq!(ids(&rollover.1), ["gates"]);
-    }
-    stream.silent(Duration::from_millis(180));
+    let following = stream.event("regions");
+    assert_eq!(following["sampled_at"], LATER);
+    assert_eq!(ids(&following), ["header"]);
     backend.assert_calls(&expected);
 }
 

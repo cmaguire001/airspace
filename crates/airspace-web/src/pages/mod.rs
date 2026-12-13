@@ -64,6 +64,7 @@ pub struct Region {
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum PageError {
+    Unauthorized,
     NotFound,
     Backend(QueryError),
 }

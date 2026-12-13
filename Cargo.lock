@@ -166,6 +166,7 @@ dependencies = [
  "airspace-model",
  "airspace-proto",
  "airspace-server",
+ "airspace-store",
  "httparse",
  "jiff",
  "rustix",

@@ -10,6 +10,7 @@ use std::time::Duration;
 use rustix::io::Errno;
 use rustix::net::sockopt::set_socket_linger;
 
+use crate::auth::Sessions;
 use crate::backend::Backend;
 use crate::http::{Limits, Response, read_request};
 use crate::pages::Reach;
@@ -20,6 +21,8 @@ pub struct WebConfig {
     pub lan: Option<SocketAddr>,
     pub config_path: PathBuf,
     pub zone: jiff::tz::TimeZone,
+    pub session_absolute_timeout: Duration,
+    pub session_idle_timeout: Duration,
 }
 
 #[derive(Debug)]
@@ -56,6 +59,7 @@ struct Server {
     reach: Reach,
     authorities: Vec<String>,
     limits: Limits,
+    sessions: Sessions,
     connections: AtomicUsize,
 }
 
@@ -83,6 +87,7 @@ pub fn serve(config: WebConfig, backend: impl Backend) -> Result<WebRunning, Web
             bound: bound.clone(),
             lan_on: config.lan.is_some(),
         },
+        sessions: Sessions::new(config.session_absolute_timeout, config.session_idle_timeout),
         config,
         limits: Limits::default(),
         connections: AtomicUsize::new(0),
@@ -199,6 +204,7 @@ fn handle(mut stream: TcpStream, server: &Server) {
             &server.config,
             &server.reach,
             &server.authorities,
+            &server.sessions,
         ),
         Err(error) => Response::text(error.status(), error.to_string()),
     };

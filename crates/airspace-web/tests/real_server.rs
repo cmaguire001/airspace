@@ -1,11 +1,11 @@
 mod support;
 
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, PipeReader, Read, Write};
 use std::net::SocketAddr;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -57,17 +57,22 @@ impl Daemon {
     }
 
     fn with_clock(clock: Arc<dyn Clock>) -> Self {
+        Self::with_machine(clock, MACHINE)
+    }
+
+    fn with_machine(clock: Arc<dyn Clock>, machine_toml: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
         let config = dir.path().join("machine.toml");
-        fs::write(&config, MACHINE).unwrap();
+        fs::write(&config, machine_toml).unwrap();
         let facts = HostFacts {
             name: "fake".into(),
             threads: 8,
             mem_total: 16 * GIB,
             l3_cpu0: CpuList::parse("0-7").unwrap(),
         };
-        let machine = MachineConfig::resolve_with_state_dir(Some(MACHINE), &facts, &state).unwrap();
+        let machine =
+            MachineConfig::resolve_with_state_dir(Some(machine_toml), &facts, &state).unwrap();
         let host = Arc::new(FakeHost::new(
             facts,
             HostSnapshot {
@@ -80,6 +85,7 @@ impl Daemon {
             },
         ));
         let server = ServerConfig::new(dir.path().join("run/aspc.sock"), &machine, &state);
+        let dashboard = machine.dashboard.clone();
         let engine = Engine::open(EngineDeps {
             state_dir: state,
             config_path: config.clone(),
@@ -100,6 +106,8 @@ impl Daemon {
             WebConfig {
                 listen: "127.0.0.1:0".parse().unwrap(),
                 lan: None,
+                session_absolute_timeout: dashboard.session_absolute_timeout,
+                session_idle_timeout: dashboard.session_idle_timeout,
                 config_path: config.clone(),
                 zone: TimeZone::UTC,
             },
@@ -250,40 +258,137 @@ fn a_dashboard_token_does_not_allow_socket_submission_tokens_on_serial_prove() {
     assert_eq!(body(&response)["code"], "forbidden");
 }
 
+fn login(addr: SocketAddr, token: &str, origin: &str) -> HttpResponse {
+    post(
+        addr,
+        "/login",
+        &[
+            ("Origin", origin),
+            ("Content-Type", "application/x-www-form-urlencoded"),
+        ],
+        format!("token={token}").as_bytes(),
+    )
+}
+
+fn session(addr: SocketAddr, token: &str) -> String {
+    let response = login(addr, token, &format!("http://{addr}"));
+    assert_eq!(response.status, 303);
+    response
+        .header("set-cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned()
+}
+
+fn profile_read(addr: SocketAddr, header: &str) -> u16 {
+    exchange(
+        addr,
+        format!("GET /profiles HTTP/1.1\r\nHost: {addr}\r\n{header}\r\n\r\n").as_bytes(),
+    )
+    .status
+}
+
+fn session_status(addr: SocketAddr, cookie: &str) -> u16 {
+    profile_read(addr, &format!("Cookie: {cookie}"))
+}
+
+#[test]
+fn login_issues_a_session_and_rejects_a_bearer_cookie() {
+    let daemon = Daemon::start();
+    let token = daemon.mint();
+    let cookie = session(daemon.web, &token);
+    let id = cookie.strip_prefix("airspace_session=").unwrap();
+    assert_eq!(id.len(), 64);
+    assert!(id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert!(id != token, "the cookie carried the bearer token");
+    assert_eq!(session_status(daemon.web, &cookie), 200);
+    let bearer_cookie = format!("airspace_session={token}");
+    assert_eq!(session_status(daemon.web, &bearer_cookie), 401);
+    let write = post(
+        daemon.web,
+        "/api/hold_starts",
+        &[
+            ("Origin", &format!("http://{}", daemon.web)),
+            ("Content-Type", "application/json"),
+            ("Cookie", &bearer_cookie),
+        ],
+        b"{}",
+    );
+    assert_eq!(write.status, 401);
+}
+
+#[test]
+fn absolute_and_idle_session_expiry_return_unauthorized() {
+    for key in ["session_absolute_timeout", "session_idle_timeout"] {
+        let machine = format!("{MACHINE}\n[dashboard]\n{key} = '0s'\n");
+        let daemon = Daemon::with_machine(Arc::new(fake_clock()), &machine);
+        let cookie = session(daemon.web, &daemon.mint());
+        assert_eq!(session_status(daemon.web, &cookie), 401, "{key}");
+    }
+}
+
+#[test]
+fn logout_revokes_only_its_session() {
+    let daemon = Daemon::start();
+    let token = daemon.mint();
+    let cookie = session(daemon.web, &token);
+    let other = session(daemon.web, &token);
+    assert_eq!(session_status(daemon.web, &cookie), 200);
+    let response = post(
+        daemon.web,
+        "/logout",
+        &[("Origin", "http://unknown.example"), ("Cookie", &cookie)],
+        b"",
+    );
+    assert_eq!(response.status, 403);
+    assert_eq!(session_status(daemon.web, &cookie), 200);
+    let response = post(
+        daemon.web,
+        "/logout",
+        &[
+            ("Origin", &format!("http://{}", daemon.web)),
+            ("Cookie", &cookie),
+        ],
+        b"",
+    );
+    assert_eq!(response.status, 303);
+    assert!(response.header("set-cookie").contains("Max-Age=0"));
+    assert_eq!(session_status(daemon.web, &cookie), 401);
+    assert_eq!(session_status(daemon.web, &other), 200);
+}
+
+#[test]
+fn the_session_table_evicts_the_oldest_session() {
+    let daemon = Daemon::start();
+    let token = daemon.mint();
+    let cookies: Vec<_> = (0..65).map(|_| session(daemon.web, &token)).collect();
+    assert_eq!(session_status(daemon.web, &cookies[0]), 401);
+    assert_eq!(session_status(daemon.web, &cookies[1]), 200);
+    assert_eq!(session_status(daemon.web, cookies.last().unwrap()), 200);
+}
+
 #[test]
 fn browser_login_authenticates_reads_and_writes_across_navigation() {
     let daemon = Daemon::start();
     let token = daemon.mint();
     let addr = daemon.web;
     let origin = format!("http://{addr}");
-    let form = format!("token={token}");
-    let login = |origin: &str| {
-        post(
-            addr,
-            "/login",
-            &[
-                ("Origin", origin),
-                ("Content-Type", "application/x-www-form-urlencoded"),
-            ],
-            form.as_bytes(),
-        )
-    };
-    assert_eq!(login("http://unknown.example").status, 403);
-    let response = login(&origin);
+    assert_eq!(login(addr, &token, "http://unknown.example").status, 403);
+    let response = login(addr, &token, &origin);
     assert_eq!(response.status, 303);
     assert_eq!(response.header("location"), "/");
     assert!(!response.text().contains(&token));
     let cookie = response.header("set-cookie");
     assert!(cookie.contains("; HttpOnly; SameSite=Strict"));
     let cookie = cookie.split(';').next().unwrap();
-    let read = |header: &str| {
-        exchange(
-            addr,
-            format!("GET /profiles HTTP/1.1\r\nHost: {addr}\r\n{header}\r\n\r\n").as_bytes(),
-        )
-    };
-    assert_eq!(read(&format!("Cookie: {cookie}")).status, 200);
-    assert_eq!(read(&format!("Authorization: Bearer {token}")).status, 200);
+    let other = session(addr, &token);
+    assert!(cookie != other, "logins must create independent sessions");
+    assert_eq!(session_status(addr, cookie), 200);
+    assert_eq!(
+        profile_read(addr, &format!("Authorization: Bearer {token}")),
+        200
+    );
     let mut stream = connect(addr);
     write!(
         stream,
@@ -304,12 +409,15 @@ fn browser_login_authenticates_reads_and_writes_across_navigation() {
     assert_eq!(write(&[("Origin", "http://unknown.example")]).status, 403);
     assert_eq!(write(&[("Origin", &origin)]).status, 200);
     assert!(daemon.starts_held());
-    assert!(matches!(
-        daemon.local(Request::DashboardToken { rotate: true }),
-        Response::Token { .. }
-    ));
+    let Response::Token { token: rotated } = daemon.local(Request::DashboardToken { rotate: true })
+    else {
+        panic!("expected a rotated token");
+    };
     read_event(&mut stream, "signed-out");
-    assert_eq!(read(&format!("Cookie: {cookie}")).status, 401);
+    assert_eq!(session_status(addr, cookie), 401);
+    assert_eq!(session_status(addr, &other), 401);
+    assert_eq!(session_status(addr, &session(addr, &rotated)), 200);
+    assert_eq!(session_status(addr, cookie), 401);
 }
 
 fn read_event(stream: &mut impl BufRead, name: &str) {
@@ -325,10 +433,17 @@ fn read_event(stream: &mut impl BufRead, name: &str) {
 }
 
 fn request_socket(daemon: &Daemon, request: Request) -> Option<Message> {
-    let mut socket = UnixStream::connect(daemon.dir.path().join("run/aspc.sock")).unwrap();
-    socket
-        .set_read_timeout(Some(Duration::from_millis(250)))
-        .unwrap();
+    socket_reply(
+        &daemon.dir.path().join("run/aspc.sock"),
+        request,
+        Duration::from_millis(250),
+    )
+    .expect("socket request stalled during the archive read")
+}
+
+fn socket_reply(path: &Path, request: Request, timeout: Duration) -> io::Result<Option<Message>> {
+    let mut socket = UnixStream::connect(path)?;
+    socket.set_read_timeout(Some(timeout))?;
     let hello = Request::Hello {
         proto: airspace_proto::PROTOCOL,
         client: "test".into(),
@@ -341,7 +456,7 @@ fn request_socket(daemon: &Daemon, request: Request) -> Option<Message> {
         Some(Message::Response(Response::Hello { .. }))
     ));
     airspace_proto::write_line(socket.get_mut(), &Message::Request(request)).unwrap();
-    airspace_proto::read_line(&mut socket).expect("socket request stalled during the archive read")
+    airspace_proto::read_line(&mut socket)
 }
 
 #[test]
@@ -385,13 +500,24 @@ fn history_archive_cannot_stall_socket_status_or_cancel() {
         std::thread::sleep(Duration::from_millis(10));
     }
     drop(writer);
-    check_history_worker_limit_and_timeout();
 }
 
 struct HistoryClock {
     clock: FakeClock,
     entered: Sender<()>,
-    resume: Mutex<Receiver<()>>,
+    paused: PipeReader,
+    remaining: Mutex<usize>,
+}
+
+impl HistoryClock {
+    fn take_read(&self) -> bool {
+        let mut remaining = self.remaining.lock().unwrap();
+        if let Some(next) = remaining.checked_sub(1) {
+            *remaining = next;
+            return true;
+        }
+        false
+    }
 }
 
 impl Clock for HistoryClock {
@@ -400,21 +526,27 @@ impl Clock for HistoryClock {
     }
 
     fn wall(&self) -> SystemTime {
-        if std::thread::current().name() == Some("airspace-http-dispatch") {
+        if matches!(
+            std::thread::current().name(),
+            Some("airspace-http-dispatch" | "airspace-conn" | "airspace-history")
+        ) && self.take_read()
+        {
             let _ = self.entered.send(());
-            let _ = self.resume.lock().unwrap().recv();
+            let _ = (&self.paused).read(&mut [0]).unwrap();
         }
         self.clock.wall()
     }
 }
 
-fn check_history_worker_limit_and_timeout() {
+#[test]
+fn stalled_history_reads_release_slots_and_leave_controls_responsive() {
     let (entered, entering) = mpsc::channel();
-    let (resume, paused) = mpsc::channel();
+    let (paused, resume) = io::pipe().unwrap();
     let daemon = Daemon::with_clock(Arc::new(HistoryClock {
         clock: fake_clock(),
         entered,
-        resume: Mutex::new(paused),
+        paused,
+        remaining: Mutex::new(2),
     }));
     let id = daemon.queued_gate();
     let addr = daemon.web;
@@ -425,7 +557,11 @@ fn check_history_worker_limit_and_timeout() {
         );
         exchange(addr, request.as_bytes()).status
     };
-    let pending = [get_history.clone(), get_history.clone()].map(std::thread::spawn);
+    let pending_http = std::thread::spawn(get_history.clone());
+    let path = daemon.dir.path().join("run/aspc.sock");
+    let pending_socket = std::thread::spawn(move || {
+        socket_reply(&path, Request::History { days: 7 }, Duration::from_secs(7))
+    });
     for _ in 0..2 {
         entering.recv_timeout(Duration::from_secs(1)).unwrap();
     }
@@ -448,19 +584,77 @@ fn check_history_worker_limit_and_timeout() {
         matches!(request_socket(&daemon, Request::Cancel { id }), Some(Message::Response(Response::Applied { op, .. })) if op == "cancel")
     );
 
-    for request in pending {
-        assert_eq!(request.join().unwrap(), 503);
-    }
+    assert_eq!(pending_http.join().unwrap(), 503);
+    assert!(matches!(
+        request_socket(&daemon, Request::History { days: 7 }),
+        Some(Message::Response(Response::History(_)))
+    ));
+    assert!(matches!(
+        pending_socket.join().unwrap(),
+        Ok(Some(Message::Response(Response::Error { message, .. })))
+            if message.contains("history scan timed out")
+    ));
+    assert_eq!(get_history(), 200);
     drop(resume);
-    let deadline = Instant::now() + Duration::from_millis(250);
+}
+
+#[test]
+fn history_refuses_work_at_the_abandoned_reader_limit_and_recovers() {
+    let (entered, entering) = mpsc::channel();
+    let (paused, resume) = io::pipe().unwrap();
+    let daemon = Daemon::with_clock(Arc::new(HistoryClock {
+        clock: fake_clock(),
+        entered,
+        paused,
+        remaining: Mutex::new(4),
+    }));
+    for _ in 0..4 {
+        let handle = daemon.running.handle.clone();
+        let pending = std::thread::Builder::new()
+            .name("airspace-http-dispatch".into())
+            .spawn(move || {
+                let deadline = Instant::now() + Duration::from_millis(250);
+                let events = handle
+                    .dispatch_before(
+                        Caller::Remote { token: None },
+                        Message::Request(Request::History { days: 7 }),
+                        deadline,
+                    )
+                    .unwrap();
+                events.recv_timeout(Duration::from_secs(1)).unwrap()
+            })
+            .unwrap();
+        entering.recv_timeout(Duration::from_secs(1)).unwrap();
+        let start = Instant::now();
+        while !pending.is_finished() {
+            assert!(
+                start.elapsed() < Duration::from_secs(1),
+                "dispatch exceeded the history deadline"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(
+            pending.join().unwrap(),
+            Message::Response(Response::Error { message, .. }) if message.contains("history scan timed out")
+        ));
+    }
+    assert!(matches!(
+        request_socket(&daemon, Request::History { days: 7 }),
+        Some(Message::Response(Response::Error { code, message })) if code == "engine_busy" && message.contains("history busy")
+    ));
+    drop(resume);
+    let until = Instant::now() + Duration::from_secs(1);
     loop {
-        if get_history() == 200 {
+        if matches!(
+            request_socket(&daemon, Request::History { days: 7 }),
+            Some(Message::Response(Response::History(_)))
+        ) {
             break;
         }
         assert!(
-            Instant::now() < deadline,
-            "expired history workers kept their slots"
+            Instant::now() < until,
+            "released history readers kept their slots"
         );
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(5));
     }
 }

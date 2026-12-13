@@ -60,6 +60,7 @@ pub(crate) fn route<'a>(
     config: &WebConfig,
     reach: &Reach,
     authorities: &[String],
+    sessions: &'a auth::Sessions,
 ) -> Response<'a> {
     let IncomingRequest {
         request,
@@ -68,17 +69,20 @@ pub(crate) fn route<'a>(
     let Some(host) = request.header("host").filter(|host| {
         authorities
             .iter()
-            .any(|authority| host.eq_ignore_ascii_case(authority))
+            .any(|authority| auth::same_authority(host, authority))
     }) else {
         return Response::text(421, "Unrecognized dashboard host");
     };
     let not_found = || Response::html(404, states::not_found(&request.path));
     if request.method == "POST" {
         if request.path == "/login" {
-            return auth::login(&request, backend.as_ref(), host);
+            return auth::login(&request, backend.as_ref(), sessions, host);
+        }
+        if request.path == "/logout" {
+            return sessions.logout(&request, host);
         }
         if request.path.starts_with("/api/") {
-            return api::handle(&request, backend, host);
+            return api::handle(&request, backend, sessions, host);
         }
     }
     if request.method != "GET" {
@@ -88,15 +92,13 @@ pub(crate) fn route<'a>(
         return asset;
     }
     let ctx = Ctx {
-        now: jiff::Timestamp::now(),
+        now: backend.dashboard_now(),
         zone: config.zone.clone(),
         reach: reach.clone(),
         config_path: config.config_path.clone(),
         host: Some(host.to_owned()),
     };
-    let authorized = auth::bearer(&request)
-        .or_else(|| auth::cookie(&request))
-        .filter(|token| backend.dashboard_token_matches(token));
+    let authorized = auth::Access::new(&request, backend.as_ref(), sessions);
     if request.path == "/events" {
         let mut paths = request.query.iter().filter(|(key, _)| key == "view");
         let Some((_, path)) = paths.next().filter(|_| paths.next().is_none()) else {
@@ -105,7 +107,7 @@ pub(crate) fn route<'a>(
         let Some((View::Page(render), params)) = view(path) else {
             return Response::html(404, states::not_found(path));
         };
-        let Some(token) = authorized.map(str::to_owned) else {
+        let Some(access) = authorized else {
             return Response::text(401, "Dashboard token required");
         };
         let Some(peer) = event_peer else {
@@ -116,18 +118,18 @@ pub(crate) fn route<'a>(
             .into_iter()
             .filter(|(key, _)| key != "view")
             .collect();
-        return events::response(backend, ctx, render, params, query, (peer, token));
+        return events::response(backend, ctx, render, params, query, (peer, access));
     }
     let Some((view, params)) = view(&request.path) else {
         return not_found();
     };
 
-    if authorized.is_none() {
+    let Some(access) = authorized else {
         return match view {
             View::FullLog => Response::text(401, "Dashboard token required"),
             _ => Response::html(401, shell::login(false)),
         };
-    }
+    };
 
     let snapshot = match read_snapshot(backend) {
         Ok(snapshot) => snapshot,
@@ -145,7 +147,8 @@ pub(crate) fn route<'a>(
                 params,
                 query,
             };
-            gate::full_log(&page_request, writer).map_err(|error| page_error(&error, &ctx, &path))
+            gate::stream_log(&page_request, writer, || access.valid())
+                .map_err(|error| page_error(&error, &ctx, &path))
         });
     }
 
@@ -167,7 +170,91 @@ pub(crate) fn route<'a>(
 
 fn page_error(error: &PageError, ctx: &Ctx, path: &str) -> Response<'static> {
     match error {
+        PageError::Unauthorized => Response::text(401, "Dashboard session expired or revoked"),
         PageError::NotFound => Response::html(404, states::not_found(path)),
+        PageError::Backend(QueryError::Refused { code, message })
+            if code == "engine_busy" && path == "/history" =>
+        {
+            Response::text(503, message.as_bytes().to_vec())
+        }
         PageError::Backend(_) => Response::html(503, states::lost_contact(ctx, None)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::http::Request;
+
+    struct Unavailable;
+
+    impl Backend for Unavailable {
+        fn dispatch(
+            &self,
+            _: airspace_server::Caller,
+            _: Message,
+        ) -> Result<std::sync::mpsc::Receiver<Message>, airspace_server::ServeError> {
+            Err(airspace_server::ServeError::EngineStopped)
+        }
+    }
+
+    #[test]
+    fn omitted_http_port_matches_port_eighty_in_host_and_origin() {
+        let config = WebConfig {
+            listen: "127.0.0.1:80".parse().unwrap(),
+            lan: None,
+            session_absolute_timeout: Duration::from_secs(12 * 3600),
+            session_idle_timeout: Duration::from_secs(3600),
+            config_path: "unused".into(),
+            zone: jiff::tz::TimeZone::UTC,
+        };
+        let reach = Reach {
+            bound: vec![config.listen],
+            lan_on: false,
+        };
+        let backend: Arc<dyn Backend> = Arc::new(Unavailable);
+        let sessions =
+            auth::Sessions::new(config.session_absolute_timeout, config.session_idle_timeout);
+        for (host, origin, port, expected) in [
+            ("localhost", "http://localhost:80", 80, 415),
+            ("localhost:80", "http://localhost", 80, 415),
+            ("localhost", "http://localhost", 7461, 421),
+            ("localhost:7461:80", "http://localhost:7461", 7461, 421),
+            ("localhost:7461", "http://localhost:7461:80", 7461, 403),
+        ] {
+            let incoming = IncomingRequest {
+                request: Request {
+                    method: "POST".into(),
+                    path: "/login".into(),
+                    query: vec![],
+                    headers: vec![
+                        ("host".into(), host.as_bytes().to_vec()),
+                        ("origin".into(), origin.as_bytes().to_vec()),
+                    ],
+                    body: vec![],
+                },
+                event_peer: None,
+            };
+            let response = route(
+                incoming,
+                &backend,
+                &config,
+                &reach,
+                &[format!("localhost:{port}")],
+                &sessions,
+            );
+            let mut wire = Vec::new();
+            response.write_to(&mut wire).unwrap();
+            let status: u16 = std::str::from_utf8(&wire)
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert_eq!(status, expected);
+        }
     }
 }

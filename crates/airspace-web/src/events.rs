@@ -10,6 +10,7 @@ use rustix::io::Errno;
 use rustix::net::{RecvFlags, recv};
 use serde_json::json;
 
+use crate::auth::Access;
 use crate::backend::{Backend, query};
 use crate::html::Html;
 use crate::http::{Limits, Response};
@@ -50,14 +51,14 @@ impl Drop for Slot {
     }
 }
 
-pub(crate) fn response(
-    backend: &Arc<dyn Backend>,
+pub(crate) fn response<'a>(
+    backend: &'a Arc<dyn Backend>,
     ctx: Ctx,
     render: Render,
     params: Vec<String>,
     query: Vec<(String, String)>,
-    (peer, token): (TcpStream, String),
-) -> Response<'_> {
+    (peer, access): (TcpStream, Access<'a>),
+) -> Response<'a> {
     let Some(slot) = Slot::acquire(ctx.reach.bound[0]) else {
         return Response::text(503, "Too many open event streams");
     };
@@ -70,7 +71,7 @@ pub(crate) fn response(
             render,
             &params,
             &query,
-            (&peer, &token),
+            (&peer, &access),
         )
     })
 }
@@ -82,7 +83,7 @@ fn stream(
     render: Render,
     params: &[String],
     query: &[(String, String)],
-    (peer, token): (&TcpStream, &str),
+    (peer, access): (&TcpStream, &Access<'_>),
 ) -> io::Result<()> {
     let mut feed = Feed {
         writer,
@@ -100,7 +101,7 @@ fn stream(
         if !peer_open(peer) {
             return Ok(());
         }
-        if !backend.dashboard_token_matches(token) {
+        if !access.valid() {
             return feed.send("signed-out", &json!({}));
         }
         let now = Instant::now();
@@ -110,7 +111,7 @@ fn stream(
         if now < poll_at {
             continue;
         }
-        ctx.now = jiff::Timestamp::now();
+        ctx.now = backend.dashboard_now();
         if let Ok(snapshot) = read_snapshot(backend) {
             last.record_contact(&mut feed, &snapshot.status.sampled_at)?;
             let page = render(&PageRequest {
@@ -120,7 +121,7 @@ fn stream(
                 params: params.to_vec(),
                 query: query.to_vec(),
             });
-            if !backend.dashboard_token_matches(token) {
+            if !access.valid() {
                 return feed.send("signed-out", &json!({}));
             }
             if let Ok(page) = page {

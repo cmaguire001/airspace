@@ -7,7 +7,7 @@ use airspace_proto::{Message, Response as DaemonResponse};
 use airspace_server::Caller;
 use serde_json::{Value, json};
 
-use crate::auth::{bearer, cookie, same_origin};
+use crate::auth::{Sessions, bearer, cookie, same_origin};
 use crate::backend::Backend;
 use crate::http::{Request, Response};
 
@@ -30,6 +30,7 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) fn handle(
     request: &Request,
     backend: &Arc<dyn Backend>,
+    sessions: &Sessions,
     trusted_host: &str,
 ) -> Response<'static> {
     let op = request.path.strip_prefix("/api/").unwrap_or_default();
@@ -50,7 +51,9 @@ pub(crate) fn handle(
         return refuse(400, "bad_request", "the body does not describe this write");
     };
     let caller = Caller::Remote {
-        token: bearer.or(session).map(str::to_owned),
+        token: bearer
+            .map(str::to_owned)
+            .or_else(|| session.and_then(|id| sessions.token(backend.as_ref(), id, true))),
     };
     answer(dispatch(backend, caller, message))
 }

@@ -1,8 +1,9 @@
 mod support;
 
 use std::io::{BufRead, BufReader, Write};
+use std::sync::mpsc;
 
-use airspace_proto::{Request, Response};
+use airspace_proto::{Message, Request, Response};
 use support::{
     ScriptedBackend, connect, exchange, get, log_backend, log_read, log_reply, profiles_fixture,
     run, status_fixture,
@@ -107,4 +108,49 @@ fn unknown_hosts_are_rejected_before_pages_logs_events_and_writes() {
         statuses.push(response.status);
     }
     assert_eq!(statuses, [421, 421, 421, 421]);
+}
+
+#[test]
+fn logout_during_a_pending_download_discards_the_chunk() {
+    let (release, pending) = mpsc::channel();
+    let backend = log_backend([(log_read(0, 6), support::Reply::Wait(pending))]);
+    let addr = run(&backend);
+    let origin = format!("http://{addr}");
+    let login = support::post(
+        addr,
+        "/login",
+        &[
+            ("Origin", &origin),
+            ("Content-Type", "application/x-www-form-urlencoded"),
+        ],
+        format!("token={}", support::LOGIN_TOKEN).as_bytes(),
+    );
+    assert_eq!(login.status, 303);
+    let cookie = login
+        .header("set-cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let request = format!(
+        "GET /gates/g-91c0/log/unit%20+%20test/6 HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie}\r\n\r\n"
+    );
+    let download = std::thread::spawn(move || exchange(addr, request.as_bytes()));
+    backend.wait_for_calls(3);
+    let logout = support::post(
+        addr,
+        "/logout",
+        &[("Origin", &origin), ("Cookie", &cookie)],
+        b"",
+    );
+    let support::Reply::Document(chunk) =
+        log_reply(0, 6, LOG_SECRET.into(), true, LOG_SECRET.len() as u64)
+    else {
+        unreachable!();
+    };
+    release.send(Message::Response(chunk)).unwrap();
+    let response = download.join().unwrap();
+    assert_eq!(response.status, 401);
+    assert!(!response.text().contains(LOG_SECRET));
+    assert_eq!(logout.status, 303);
 }

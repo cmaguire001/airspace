@@ -147,6 +147,8 @@ fn run(flags: Flags) -> Result<(), Failure> {
     let web = WebConfig {
         listen: dashboard.listen,
         lan: dashboard.lan,
+        session_absolute_timeout: dashboard.session_absolute_timeout,
+        session_idle_timeout: dashboard.session_idle_timeout,
         config_path: config_path.clone(),
         zone: TimeZone::system(),
     };
@@ -172,6 +174,11 @@ fn run(flags: Flags) -> Result<(), Failure> {
     if dashboard.enabled {
         match airspace_web::serve(web, running.handle.clone()) {
             Ok(web) => {
+                if dashboard.lan.is_some() {
+                    eprintln!(
+                        "airspaced: warning: dashboard LAN listener uses plain HTTP; session cookies travel in cleartext"
+                    );
+                }
                 for addr in web.bound {
                     eprintln!("airspaced: dashboard http://{addr}");
                 }

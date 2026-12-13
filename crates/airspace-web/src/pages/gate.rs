@@ -976,12 +976,23 @@ fn tail_text(
 }
 
 pub fn full_log(request: &PageRequest<'_>, writer: &mut dyn Write) -> Result<(), PageError> {
+    stream_log(request, writer, || true)
+}
+
+pub(crate) fn stream_log(
+    request: &PageRequest<'_>,
+    writer: &mut dyn Write,
+    authorized: impl Fn() -> bool,
+) -> Result<(), PageError> {
     let [id, step, shard] = request.params.as_slice() else {
         return Err(PageError::NotFound);
     };
     let shard = shard_number(shard).ok_or(PageError::NotFound)?;
     let mut offset = 0;
     loop {
+        if !authorized() {
+            return Err(PageError::Unauthorized);
+        }
         let reply = query(
             request.backend,
             Message::Request(Request::Log {
@@ -992,6 +1003,9 @@ pub fn full_log(request: &PageRequest<'_>, writer: &mut dyn Write) -> Result<(),
                 max_bytes: MAX_LOG_BYTES,
             }),
         );
+        if !authorized() {
+            return Err(PageError::Unauthorized);
+        }
         let chunk = match reply {
             Ok(Message::Response(Response::Log(chunk)))
                 if chunk.id == *id

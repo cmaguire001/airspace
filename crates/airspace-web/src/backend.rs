@@ -11,6 +11,10 @@ pub trait Backend: Send + Sync + 'static {
         false
     }
 
+    fn dashboard_now(&self) -> jiff::Timestamp {
+        jiff::Timestamp::now()
+    }
+
     fn dispatch(&self, caller: Caller, request: Message) -> Result<Receiver<Message>, ServeError>;
 
     fn dispatch_read(

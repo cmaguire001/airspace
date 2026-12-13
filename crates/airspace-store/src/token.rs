@@ -31,7 +31,7 @@ pub fn read_or_mint_token(path: &Path, rotate: bool) -> io::Result<String> {
     }
 
     private_dir(parent_dir(path))?;
-    let token = mint()?;
+    let token = mint_token()?;
     let mut pending = PendingFile::create(path)?;
     pending.file.write_all(token.as_bytes())?;
     pending.file.sync_all()?;
@@ -58,9 +58,16 @@ pub fn token_matches(path: &Path, presented: &str) -> bool {
         return false;
     }
 
+    secret_eq(&expected, presented.as_bytes())
+}
+
+pub fn secret_eq(expected: &[u8], presented: &[u8]) -> bool {
+    if expected.len() != presented.len() {
+        return false;
+    }
     // Keep the fixed-length comparison from being rewritten as an early-exit comparison.
     let mut differences = 0;
-    for (left, right) in expected.into_iter().zip(presented.bytes()) {
+    for (left, right) in expected.iter().zip(presented) {
         differences |= black_box(left ^ right);
     }
     black_box(differences) == 0
@@ -90,7 +97,7 @@ fn invalid_token() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid dashboard token file")
 }
 
-fn mint() -> io::Result<String> {
+pub fn mint_token() -> io::Result<String> {
     let mut bytes = [0; TOKEN_BYTES];
     let mut remaining = &mut bytes[..];
     while !remaining.is_empty() {

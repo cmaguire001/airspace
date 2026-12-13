@@ -15,6 +15,7 @@ use airspace_server::{Caller, ServeError};
 use airspace_web::{Backend, WebConfig, serve};
 
 pub const TEST_AUTH: &str = "Authorization: Bearer unit-test-token";
+pub const LOGIN_TOKEN: &str = "abababababababababababababababababababababababababababababababab";
 pub const TEST_TOKEN: &str = "unit-test-token";
 
 pub enum Reply {
@@ -40,7 +41,7 @@ struct Script {
 }
 
 #[derive(Clone, Default)]
-pub struct ScriptedBackend(Arc<Mutex<Script>>);
+pub struct ScriptedBackend(Arc<Mutex<Script>>, Option<jiff::Timestamp>);
 
 impl ScriptedBackend {
     pub fn reading() -> Self {
@@ -57,10 +58,18 @@ impl ScriptedBackend {
     }
 
     pub fn script(replies: impl IntoIterator<Item = (Request, Reply)>) -> Self {
-        Self(Arc::new(Mutex::new(Script {
-            replies: replies.into_iter().collect(),
-            ..Script::default()
-        })))
+        Self(
+            Arc::new(Mutex::new(Script {
+                replies: replies.into_iter().collect(),
+                ..Script::default()
+            })),
+            None,
+        )
+    }
+
+    pub fn with_time(mut self, now: jiff::Timestamp) -> Self {
+        self.1 = Some(now);
+        self
     }
 
     pub fn assert_calls(&self, expected: &[Request]) {
@@ -88,7 +97,11 @@ impl ScriptedBackend {
 
 impl Backend for ScriptedBackend {
     fn dashboard_token_matches(&self, token: &str) -> bool {
-        token == TEST_TOKEN
+        token == TEST_TOKEN || token == LOGIN_TOKEN
+    }
+
+    fn dashboard_now(&self) -> jiff::Timestamp {
+        self.1.unwrap_or_else(jiff::Timestamp::now)
     }
 
     fn dispatch(&self, caller: Caller, request: Message) -> Result<Receiver<Message>, ServeError> {
@@ -199,6 +212,8 @@ pub fn config() -> WebConfig {
     WebConfig {
         listen: "127.0.0.1:0".parse().unwrap(),
         lan: None,
+        session_absolute_timeout: Duration::from_secs(12 * 3600),
+        session_idle_timeout: Duration::from_secs(3600),
         config_path: "unused-machine.toml".into(),
         zone: jiff::tz::TimeZone::UTC,
     }

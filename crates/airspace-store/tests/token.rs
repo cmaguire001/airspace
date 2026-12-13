@@ -2,6 +2,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::thread;
+use std::time::Duration;
 
 use airspace_model::DashboardConfig;
 use airspace_store::{read_or_mint_token, token_matches, token_path};
@@ -16,6 +17,8 @@ fn token_path_uses_state_directory_for_automatic_paths() {
         listen: "127.0.0.1:7461".parse().unwrap(),
         lan: None,
         token_file: PathBuf::new(),
+        session_absolute_timeout: Duration::from_secs(12 * 3600),
+        session_idle_timeout: Duration::from_secs(3600),
     };
     assert_eq!(
         token_path(&config, state.path()),

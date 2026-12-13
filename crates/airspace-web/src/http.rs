@@ -316,7 +316,7 @@ impl<'a> Response<'a> {
         }
     }
 
-    pub(crate) fn login(cookie: String) -> Self {
+    pub(crate) fn redirect_with_cookie(cookie: String) -> Self {
         Self {
             location: Some("/".into()),
             set_cookie: Some(cookie),
