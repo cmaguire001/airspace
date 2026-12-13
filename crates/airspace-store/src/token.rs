@@ -5,6 +5,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use airspace_model::DashboardConfig;
+use rustix::fs::{Mode, OFlags, open};
 use rustix::io::Errno;
 use rustix::rand::{GetRandomFlags, getrandom};
 
@@ -74,10 +75,16 @@ pub fn secret_eq(expected: &[u8], presented: &[u8]) -> bool {
 }
 
 fn read_token_bytes(path: &Path) -> io::Result<[u8; TOKEN_LEN]> {
+    let file = File::from(open(
+        path,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    if !file.metadata()?.is_file() {
+        return Err(invalid_token());
+    }
     let mut bytes = Vec::with_capacity(TOKEN_LEN + 1);
-    File::open(path)?
-        .take((TOKEN_LEN + 1) as u64)
-        .read_to_end(&mut bytes)?;
+    file.take((TOKEN_LEN + 1) as u64).read_to_end(&mut bytes)?;
     bytes.try_into().map_err(|_| invalid_token())
 }
 

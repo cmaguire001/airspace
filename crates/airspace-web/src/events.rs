@@ -62,6 +62,9 @@ pub(crate) fn response<'a>(
     let Some(slot) = Slot::acquire(ctx.reach.bound[0]) else {
         return Response::text(503, "Too many open event streams");
     };
+    if !access.check(true) {
+        return Response::text(401, "Dashboard token required");
+    }
     Response::stream("text/event-stream", move |writer| {
         let _slot = slot;
         stream(
@@ -113,7 +116,6 @@ fn stream(
         }
         ctx.now = backend.dashboard_now();
         if let Ok(snapshot) = read_snapshot(backend) {
-            last.record_contact(&mut feed, &snapshot.status.sampled_at)?;
             let page = render(&PageRequest {
                 backend,
                 snapshot: &snapshot,
@@ -124,13 +126,14 @@ fn stream(
             if !access.valid() {
                 return feed.send("signed-out", &json!({}));
             }
+            last.record_contact(&mut feed, &snapshot.status.sampled_at)?;
             if let Ok(page) = page {
                 let regions = std::iter::once(shell::header(&snapshot, &ctx))
                     .chain(page.regions)
                     .collect::<Vec<_>>();
                 last.update_regions(&mut feed, &snapshot.status.sampled_at, regions)?;
             }
-            last.update_gates(
+            if !last.update_gates(
                 &mut feed,
                 backend,
                 &ctx,
@@ -140,9 +143,14 @@ fn stream(
                     .into_iter()
                     .map(|gate| gate.id)
                     .collect(),
-            )?;
-        } else {
+                access,
+            )? {
+                return Ok(());
+            }
+        } else if access.valid() {
             last.lose_contact(&mut feed, ctx.now)?;
+        } else {
+            return Ok(());
         }
         poll_at = Instant::now() + POLL;
     }
@@ -218,20 +226,29 @@ impl Reading {
         backend: &Arc<dyn Backend>,
         ctx: &Ctx,
         gates: BTreeSet<String>,
-    ) -> io::Result<()> {
+        access: &Access<'_>,
+    ) -> io::Result<bool> {
         for id in self.gates.difference(&gates) {
-            if let Ok(Message::Response(DaemonResponse::GateDetail(detail))) = query(
+            let toast = match query(
                 backend,
                 Message::Request(Request::GateDetail { id: id.clone() }),
-            ) && detail.id == *id
-                && detail.state == GateState::Finished
-            {
-                let toast = states::gate_finished(&detail, ctx);
+            ) {
+                Ok(Message::Response(DaemonResponse::GateDetail(detail)))
+                    if detail.id == *id && detail.state == GateState::Finished =>
+                {
+                    Some(states::gate_finished(&detail, ctx))
+                }
+                _ => None,
+            };
+            if !access.valid() {
+                return Ok(false);
+            }
+            if let Some(toast) = toast {
                 feed.send("toast", &json!({ "html": toast.as_str() }))?;
             }
         }
         self.gates = gates;
-        Ok(())
+        Ok(true)
     }
 }
 

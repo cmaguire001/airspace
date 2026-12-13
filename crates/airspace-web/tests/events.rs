@@ -2,6 +2,7 @@ mod support;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use airspace_proto::{ProfilesDoc, Request, Response, StatusDoc};
@@ -78,18 +79,25 @@ struct Stream(BufReader<TcpStream>);
 
 impl Stream {
     fn request(addr: SocketAddr, view: &str) -> Self {
+        Self::request_with(addr, view, support::TEST_AUTH)
+    }
+
+    fn request_with(addr: SocketAddr, view: &str, auth: &str) -> Self {
         let mut socket = connect(addr);
         write!(
             socket,
-            "GET /events?view={view} HTTP/1.1\r\nHost: {addr}\r\n{}\r\n\r\n",
-            support::TEST_AUTH
+            "GET /events?view={view} HTTP/1.1\r\nHost: {addr}\r\n{auth}\r\n\r\n"
         )
         .unwrap();
         Self(BufReader::new(socket))
     }
 
     fn open(addr: SocketAddr, view: &str) -> Self {
-        let mut stream = Self::request(addr, view);
+        Self::open_with(addr, view, support::TEST_AUTH)
+    }
+
+    fn open_with(addr: SocketAddr, view: &str, auth: &str) -> Self {
+        let mut stream = Self::request_with(addr, view, auth);
         assert_eq!(stream.line(), "HTTP/1.1 200 OK");
         let mut headers = Vec::new();
         loop {
@@ -302,6 +310,42 @@ fn disappearing_gates_query_each_id_once_and_report_the_result() {
     assert_eq!(following["sampled_at"], LATER);
     assert_eq!(ids(&following), ["header"]);
     backend.assert_calls(&expected);
+}
+
+#[test]
+fn logout_during_gate_detail_closes_events_without_a_toast() {
+    let mut before = status_fixture();
+    before.gates.retain(|gate| gate.id == "g-a210");
+    let mut after = before.clone();
+    after.gates.clear();
+    after.sampled_at = NEXT.into();
+    let (request, Reply::Document(detail)) = finished("g-a210", "passed", 182_000, &[]) else {
+        panic!("expected gate detail")
+    };
+    let (release, pending) = mpsc::channel();
+    let backend = ScriptedBackend::script(
+        reading(before)
+            .into_iter()
+            .chain(reading(after))
+            .chain([(request, Reply::Wait(pending))]),
+    );
+    let addr = run(&backend);
+    let cookie = support::session(addr, support::LOGIN_TOKEN);
+    let mut stream = Stream::open_with(addr, "%2Fgates", &format!("Cookie: {cookie}"));
+    stream.event("regions");
+    stream.event("regions");
+    backend.wait_for_calls(5);
+    assert_eq!(support::logout(addr, &cookie), 303);
+    release
+        .send(airspace_proto::Message::Response(detail))
+        .unwrap();
+
+    let mut remaining = Vec::new();
+    stream.0.read_to_end(&mut remaining).unwrap();
+    assert!(
+        remaining.is_empty(),
+        "the stream emitted a frame after logout"
+    );
 }
 
 #[test]

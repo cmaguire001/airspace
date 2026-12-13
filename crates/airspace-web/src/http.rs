@@ -258,6 +258,12 @@ type StreamBody<'a> = Box<dyn FnOnce(&mut dyn Write) -> Result<(), StreamError> 
 enum Body<'a> {
     Bytes(Cow<'static, [u8]>),
     Stream(StreamBody<'a>),
+    Guarded(Box<GuardedBody<'a>>),
+}
+
+struct GuardedBody<'a> {
+    check: Box<dyn FnOnce() -> Option<Response<'static>> + 'a>,
+    body: Body<'a>,
 }
 
 pub struct Response<'a> {
@@ -356,7 +362,25 @@ impl<'a> Response<'a> {
         self
     }
 
+    pub(crate) fn before_write(
+        mut self,
+        check: impl FnOnce() -> Option<Response<'static>> + 'a,
+    ) -> Self {
+        self.body = Body::Guarded(Box::new(GuardedBody {
+            check: Box::new(check),
+            body: self.body,
+        }));
+        self
+    }
+
     pub fn write_to(self, writer: &mut dyn Write) -> io::Result<()> {
+        if let Body::Guarded(guarded) = self.body {
+            let GuardedBody { check, body } = *guarded;
+            if let Some(response) = check() {
+                return response.write_to(writer);
+            }
+            return Self { body, ..self }.write_to(writer);
+        }
         let mut head = format!(
             "HTTP/1.1 {} {}\r\nConnection: close\r\nContent-Type: {}\r\nCache-Control: {}\r\n{SECURITY_HEADERS}",
             self.status,
@@ -373,6 +397,7 @@ impl<'a> Response<'a> {
         }
 
         match self.body {
+            Body::Guarded(_) => unreachable!(),
             Body::Bytes(bytes) => {
                 write!(writer, "{head}Content-Length: {}\r\n\r\n", bytes.len())?;
                 writer.write_all(&bytes)

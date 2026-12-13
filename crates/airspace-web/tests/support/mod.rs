@@ -248,6 +248,60 @@ pub fn post(addr: SocketAddr, path: &str, headers: &[(&str, &str)], body: &[u8])
     exchange(addr, &request)
 }
 
+pub fn session(addr: SocketAddr, token: &str) -> String {
+    let response = post(
+        addr,
+        "/login",
+        &[
+            ("Origin", &format!("http://{addr}")),
+            ("Content-Type", "application/x-www-form-urlencoded"),
+        ],
+        format!("token={token}").as_bytes(),
+    );
+    assert_eq!(response.status, 303);
+    response
+        .header("set-cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .into()
+}
+
+pub fn logout(addr: SocketAddr, cookie: &str) -> u16 {
+    post(
+        addr,
+        "/logout",
+        &[("Origin", &format!("http://{addr}")), ("Cookie", cookie)],
+        b"",
+    )
+    .status
+}
+
+pub fn session_get(addr: SocketAddr, path: &str, cookie: &str) -> HttpResponse {
+    exchange(
+        addr,
+        format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie}\r\n\r\n").as_bytes(),
+    )
+}
+
+pub struct Pause(Mutex<Option<(Sender<()>, Receiver<()>)>>);
+
+impl Pause {
+    pub fn new() -> (Self, Receiver<()>, Sender<()>) {
+        let (entered, waiting) = mpsc::channel();
+        let (release, paused) = mpsc::channel();
+        (Self(Mutex::new(Some((entered, paused)))), waiting, release)
+    }
+
+    pub fn once(&self) {
+        let pause = self.0.lock().unwrap().take();
+        if let Some((entered, paused)) = pause {
+            let _ = entered.send(());
+            let _ = paused.recv_timeout(Duration::from_secs(5));
+        }
+    }
+}
+
 pub fn exchange(addr: SocketAddr, request: &[u8]) -> HttpResponse {
     let mut stream = connect(addr);
     stream.write_all(request).unwrap();

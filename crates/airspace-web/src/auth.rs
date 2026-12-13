@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use airspace_store::token::{mint_token, secret_eq};
@@ -11,15 +11,16 @@ use crate::pages::shell;
 const COOKIE: &str = "airspace_session";
 const SESSION_LIMIT: usize = 64;
 
+#[derive(Clone)]
 pub(crate) struct Sessions {
     absolute_timeout: Duration,
     idle_timeout: Duration,
-    table: Mutex<SessionTable>,
+    table: Arc<Mutex<SessionTable>>,
 }
 
 #[derive(Default)]
 struct SessionTable {
-    token: String,
+    token: Arc<str>,
     sessions: VecDeque<Session>,
 }
 
@@ -45,8 +46,12 @@ impl Sessions {
         Self {
             absolute_timeout,
             idle_timeout,
-            table: Mutex::default(),
+            table: Arc::default(),
         }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, SessionTable> {
+        self.table.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn prune(&self, table: &mut SessionTable, now: Instant) {
@@ -57,14 +62,20 @@ impl Sessions {
     }
 
     fn create(&self, backend: &dyn Backend, token: &str) -> Response<'static> {
-        let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
-        if !backend.dashboard_token_matches(token) {
-            return Response::html(401, shell::login(true));
-        }
+        let mut table = loop {
+            let previous = Arc::clone(&self.lock().token);
+            if !backend.dashboard_token_matches(token) {
+                return Response::html(401, shell::login(true));
+            }
+            let table = self.lock();
+            if Arc::ptr_eq(&previous, &table.token) {
+                break table;
+            }
+        };
 
         if !secret_eq(table.token.as_bytes(), token.as_bytes()) {
             table.sessions.clear();
-            token.clone_into(&mut table.token);
+            table.token = Arc::from(token);
         }
         let now = Instant::now();
         self.prune(&mut table, now);
@@ -88,26 +99,53 @@ impl Sessions {
         Response::redirect_with_cookie(cookie)
     }
 
-    pub(crate) fn token(&self, backend: &dyn Backend, id: &str, refresh: bool) -> Option<String> {
-        let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
-        let index = table.find(id)?;
-        if !backend.dashboard_token_matches(&table.token) {
+    pub(crate) fn token(&self, backend: &dyn Backend, id: &str, refresh: bool) -> Option<Arc<str>> {
+        let token = {
+            let table = self.lock();
+            table.find(id)?;
+            Arc::clone(&table.token)
+        };
+        let matches = backend.dashboard_token_matches(&token);
+
+        let mut table = self.lock();
+        if !Arc::ptr_eq(&token, &table.token) {
+            return None;
+        }
+        if !matches {
             *table = SessionTable::default();
             return None;
         }
-
         let now = Instant::now();
-        let session = &mut table.sessions[index];
+        let session = self.live_session(&mut table, id, now)?;
+        if refresh {
+            session.last_used = now;
+        }
+        Some(token)
+    }
+
+    pub(crate) fn touch(&self, id: &str) {
+        let mut table = self.lock();
+        let now = Instant::now();
+        if let Some(session) = self.live_session(&mut table, id, now) {
+            session.last_used = now;
+        }
+    }
+
+    fn live_session<'a>(
+        &self,
+        table: &'a mut SessionTable,
+        id: &str,
+        now: Instant,
+    ) -> Option<&'a mut Session> {
+        let index = table.find(id)?;
+        let session = &table.sessions[index];
         if now.duration_since(session.created) >= self.absolute_timeout
             || now.duration_since(session.last_used) >= self.idle_timeout
         {
             table.sessions.remove(index);
             return None;
         }
-        if refresh {
-            session.last_used = now;
-        }
-        Some(table.token.clone())
+        table.sessions.get_mut(index)
     }
 
     pub(crate) fn logout(&self, request: &Request, host: &str) -> Response<'static> {
@@ -115,7 +153,7 @@ impl Sessions {
             return Response::text(403, "The request came from another site");
         }
         if let Some(id) = cookie(request) {
-            let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut table = self.lock();
             if let Some(index) = table.find(id) {
                 table.sessions.remove(index);
             }
@@ -153,14 +191,14 @@ impl<'a> Access<'a> {
             sessions,
             credential,
         };
-        access.check(true).then_some(access)
+        access.valid().then_some(access)
     }
 
     pub(crate) fn valid(&self) -> bool {
         self.check(false)
     }
 
-    fn check(&self, refresh: bool) -> bool {
+    pub(crate) fn check(&self, refresh: bool) -> bool {
         match &self.credential {
             Credential::Bearer(token) => self.backend.dashboard_token_matches(token),
             Credential::Session(id) => self.sessions.token(self.backend, id, refresh).is_some(),
@@ -223,4 +261,83 @@ pub(crate) fn login(
         || Response::html(401, shell::login(true)),
         |token| sessions.create(backend, token),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, mpsc};
+
+    use airspace_proto::Message;
+    use airspace_server::{Caller, ServeError};
+
+    use super::*;
+    use crate::http::IncomingRequest;
+    use crate::pages::Reach;
+    use crate::routes::route;
+    use crate::server::WebConfig;
+
+    struct TokenReader;
+
+    impl Backend for TokenReader {
+        fn dashboard_token_matches(&self, _: &str) -> bool {
+            true
+        }
+
+        fn dispatch(&self, _: Caller, _: Message) -> Result<mpsc::Receiver<Message>, ServeError> {
+            panic!("a missing route must not query the daemon");
+        }
+    }
+
+    #[test]
+    fn a_missing_route_does_not_extend_session_idle_expiry() {
+        let config = WebConfig {
+            listen: "127.0.0.1:80".parse().unwrap(),
+            lan: None,
+            session_absolute_timeout: Duration::from_secs(7200),
+            session_idle_timeout: Duration::from_secs(3600),
+            config_path: "unused".into(),
+            zone: jiff::tz::TimeZone::UTC,
+        };
+        let reach = Reach {
+            bound: vec![config.listen],
+            lan_on: false,
+        };
+        let backend: Arc<dyn Backend> = Arc::new(TokenReader);
+        let sessions = Sessions::new(config.session_absolute_timeout, config.session_idle_timeout);
+        sessions.create(backend.as_ref(), "synthetic bearer");
+        let (cookie, idle_since) = {
+            let mut table = sessions.table.lock().unwrap();
+            let session = table.sessions.front_mut().unwrap();
+            session.last_used -= Duration::from_secs(3500);
+            (format!("{COOKIE}={}", session.id), session.last_used)
+        };
+        let request = Request {
+            method: "GET".into(),
+            path: "/missing".into(),
+            query: vec![],
+            headers: vec![
+                ("host".into(), b"localhost".to_vec()),
+                ("cookie".into(), cookie.into_bytes()),
+            ],
+            body: vec![],
+        };
+        let mut wire = Vec::new();
+        route(
+            IncomingRequest {
+                request,
+                event_peer: None,
+            },
+            &backend,
+            &config,
+            &reach,
+            &["localhost".into()],
+            &sessions,
+        )
+        .write_to(&mut wire)
+        .unwrap();
+
+        assert!(wire.starts_with(b"HTTP/1.1 404 "));
+        let table = sessions.table.lock().unwrap();
+        assert_eq!(table.sessions.front().unwrap().last_used, idle_since);
+    }
 }

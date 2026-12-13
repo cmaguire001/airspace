@@ -976,13 +976,13 @@ fn tail_text(
 }
 
 pub fn full_log(request: &PageRequest<'_>, writer: &mut dyn Write) -> Result<(), PageError> {
-    stream_log(request, writer, || true)
+    stream_log(request, writer, |_| true)
 }
 
 pub(crate) fn stream_log(
     request: &PageRequest<'_>,
     writer: &mut dyn Write,
-    authorized: impl Fn() -> bool,
+    authorized: impl Fn(bool) -> bool,
 ) -> Result<(), PageError> {
     let [id, step, shard] = request.params.as_slice() else {
         return Err(PageError::NotFound);
@@ -990,7 +990,7 @@ pub(crate) fn stream_log(
     let shard = shard_number(shard).ok_or(PageError::NotFound)?;
     let mut offset = 0;
     loop {
-        if !authorized() {
+        if !authorized(false) {
             return Err(PageError::Unauthorized);
         }
         let reply = query(
@@ -1003,27 +1003,26 @@ pub(crate) fn stream_log(
                 max_bytes: MAX_LOG_BYTES,
             }),
         );
-        if !authorized() {
-            return Err(PageError::Unauthorized);
-        }
         let chunk = match reply {
             Ok(Message::Response(Response::Log(chunk)))
                 if chunk.id == *id
                     && chunk.step == *step
                     && chunk.shard == shard
-                    && chunk.offset == offset =>
+                    && chunk.offset == offset
+                    && (chunk.eof || !chunk.data.is_empty()) =>
             {
-                chunk
+                Ok(chunk)
             }
             Err(QueryError::Refused { code, .. }) if code == "unknown_id" => {
-                return Err(PageError::NotFound);
+                Err(PageError::NotFound)
             }
-            Err(error) => return Err(error.into()),
-            Ok(_) => return Err(QueryError::Unavailable.into()),
+            Err(error) => Err(error.into()),
+            Ok(_) => Err(QueryError::Unavailable.into()),
         };
-        if !chunk.eof && chunk.data.is_empty() {
-            return Err(QueryError::Unavailable.into());
+        if !authorized(offset == 0 && chunk.is_ok()) {
+            return Err(PageError::Unauthorized);
         }
+        let chunk = chunk?;
         writer
             .write_all(chunk.data.as_bytes())
             .map_err(|_| QueryError::Unavailable)?;

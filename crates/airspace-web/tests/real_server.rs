@@ -5,7 +5,7 @@ use std::io::{self, BufRead, BufReader, PipeReader, Read, Write};
 use std::net::SocketAddr;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -15,8 +15,8 @@ use airspace_host::Clock;
 use airspace_host::fake::{FakeClock, FakeHost, FakePorts, FakeSpawner};
 use airspace_model::{CounterIds, CpuList, HostFacts, HostSnapshot, MachineConfig, PressureSample};
 use airspace_proto::{Message, Request, Response};
-use airspace_server::{Caller, Running, ServerConfig, start};
-use airspace_web::{WebConfig, serve};
+use airspace_server::{Caller, EngineHandle, Running, ServeError, ServerConfig, start};
+use airspace_web::{Backend, WebConfig, serve};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use serde_json::{Value, json};
@@ -229,6 +229,67 @@ fn hold_starts_over_http_obeys_the_servers_token_rule() {
         panic!("a local hold_starts applies");
     };
     assert_eq!(body(&held), json!({"op": op, "detail": detail}));
+}
+
+struct PausedWrite {
+    handle: EngineHandle,
+    pause: support::Pause,
+}
+
+impl Backend for PausedWrite {
+    fn dashboard_token_matches(&self, token: &str) -> bool {
+        if std::thread::current().name() == Some("airspace-http-write") {
+            self.pause.once();
+        }
+        self.handle.dashboard_token_matches(token)
+    }
+
+    fn dispatch(&self, caller: Caller, request: Message) -> Result<Receiver<Message>, ServeError> {
+        self.pause.once();
+        self.handle.dispatch(caller, request)
+    }
+}
+
+#[test]
+fn logout_before_write_dispatch_leaves_scheduler_unchanged() {
+    let daemon = Daemon::start();
+    let (pause, waiting, release) = support::Pause::new();
+    let addr = serve(
+        support::config(),
+        PausedWrite {
+            handle: daemon.running.handle.clone(),
+            pause,
+        },
+    )
+    .unwrap()
+    .bound[0];
+    let cookie = session(addr, &daemon.mint());
+    let write_cookie = cookie.clone();
+    let write = std::thread::spawn(move || {
+        post(
+            addr,
+            "/api/hold_starts",
+            &[
+                ("Origin", &format!("http://{addr}")),
+                ("Content-Type", "application/json"),
+                ("Cookie", &write_cookie),
+            ],
+            b"{}",
+        )
+        .status
+    });
+    waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+    let logout = support::logout(addr, &cookie);
+    release.send(()).unwrap();
+    let status = write.join().unwrap();
+    let Some(Message::Response(Response::Status(scheduler))) =
+        request_socket(&daemon, Request::Status {})
+    else {
+        panic!("expected scheduler status over the Unix socket");
+    };
+    assert_eq!(logout, 303);
+    assert!(scheduler.holds.starts.is_none());
+    assert_eq!(status, 401);
 }
 
 #[test]

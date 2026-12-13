@@ -50,12 +50,20 @@ pub(crate) fn handle(
     let Some(message) = parse(&request.body, op) else {
         return refuse(400, "bad_request", "the body does not describe this write");
     };
-    let caller = Caller::Remote {
-        token: bearer
-            .map(str::to_owned)
-            .or_else(|| session.and_then(|id| sessions.token(backend.as_ref(), id, true))),
+    let credential = match (bearer, session) {
+        (None, Some(id)) => WriteCredential::Session(sessions.clone(), id.to_owned()),
+        (bearer, _) => WriteCredential::Bearer(bearer.map(str::to_owned)),
     };
-    answer(dispatch(backend, caller, message))
+    let outcome = dispatch(backend, credential, message);
+    if let (None, Some(id), Outcome::Reply(reply)) = (bearer, session, &outcome)
+        && matches!(
+            reply.as_ref(),
+            Message::Response(DaemonResponse::Applied { .. } | DaemonResponse::Accepted { .. })
+        )
+    {
+        sessions.touch(id);
+    }
+    answer(outcome)
 }
 
 fn refuse(status: u16, code: &str, message: &str) -> Response<'static> {
@@ -80,33 +88,46 @@ fn is_json(content_type: Option<&str>) -> bool {
     })
 }
 
+enum WriteCredential {
+    Bearer(Option<String>),
+    Session(Sessions, String),
+}
+
 enum Outcome {
     Reply(Box<Message>),
     Closed,
     Unavailable,
     NoAnswer,
+    Unauthorized,
 }
 
-fn dispatch(backend: &Arc<dyn Backend>, caller: Caller, message: Message) -> Outcome {
+fn dispatch(backend: &Arc<dyn Backend>, credential: WriteCredential, message: Message) -> Outcome {
     let deadline = Instant::now() + REPLY_TIMEOUT;
     let backend = Arc::clone(backend);
     let (send, first) = mpsc::channel();
     let spawned = thread::Builder::new()
         .name("airspace-http-write".into())
         .spawn(move || {
-            let events = match backend.dispatch(caller, message) {
-                Ok(events) => events,
-                Err(error) => {
-                    let _ = send.send(Err(error));
-                    return;
+            let token = match credential {
+                WriteCredential::Bearer(token) => token,
+                WriteCredential::Session(sessions, id) => {
+                    let Some(token) = sessions.token(backend.as_ref(), &id, false) else {
+                        let _ = send.send(Outcome::Unauthorized);
+                        return;
+                    };
+                    Some(token.to_string())
                 }
             };
+            let Ok(events) = backend.dispatch(Caller::Remote { token }, message) else {
+                let _ = send.send(Outcome::Unavailable);
+                return;
+            };
             let Ok(reply) = events.recv() else {
-                let _ = send.send(Ok(None));
+                let _ = send.send(Outcome::Closed);
                 return;
             };
             let streams = matches!(reply, Message::Response(DaemonResponse::Accepted { .. }));
-            let _ = send.send(Ok(Some(reply)));
+            let _ = send.send(Outcome::Reply(Box::new(reply)));
             // Dropping the receiver early would detach the request and cancel it after the grace.
             if streams {
                 drain(&events);
@@ -116,9 +137,8 @@ fn dispatch(backend: &Arc<dyn Backend>, caller: Caller, message: Message) -> Out
         return Outcome::Unavailable;
     }
     match first.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        Ok(Ok(Some(reply))) => Outcome::Reply(Box::new(reply)),
-        Ok(Ok(None)) => Outcome::Closed,
-        Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => Outcome::Unavailable,
+        Ok(outcome) => outcome,
+        Err(RecvTimeoutError::Disconnected) => Outcome::Unavailable,
         Err(RecvTimeoutError::Timeout) => Outcome::NoAnswer,
     }
 }
@@ -148,6 +168,13 @@ fn answer(outcome: Outcome) -> Response<'static> {
         },
         Outcome::Closed | Outcome::Unavailable => {
             return refuse(503, "daemon_unavailable", "the daemon is not answering");
+        }
+        Outcome::Unauthorized => {
+            return refuse(
+                401,
+                "token_required",
+                "remote writes require the dashboard token",
+            );
         }
         Outcome::NoAnswer => {
             return refuse(

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use airspace_proto::{Message, Request as DaemonRequest, Response as DaemonResponse};
 
 use crate::backend::{Backend, QueryError, query};
-use crate::http::{IncomingRequest, Response};
+use crate::http::{IncomingRequest, Request, Response};
 use crate::pages::{
     Ctx, Page, PageError, PageRequest, Reach, Snapshot, gate, history, now, profiles, shell, states,
 };
@@ -98,7 +98,6 @@ pub(crate) fn route<'a>(
         config_path: config.config_path.clone(),
         host: Some(host.to_owned()),
     };
-    let authorized = auth::Access::new(&request, backend.as_ref(), sessions);
     if request.path == "/events" {
         let mut paths = request.query.iter().filter(|(key, _)| key == "view");
         let Some((_, path)) = paths.next().filter(|_| paths.next().is_none()) else {
@@ -107,7 +106,7 @@ pub(crate) fn route<'a>(
         let Some((View::Page(render), params)) = view(path) else {
             return Response::html(404, states::not_found(path));
         };
-        let Some(access) = authorized else {
+        let Some(access) = auth::Access::new(&request, backend.as_ref(), sessions) else {
             return Response::text(401, "Dashboard token required");
         };
         let Some(peer) = event_peer else {
@@ -124,19 +123,33 @@ pub(crate) fn route<'a>(
         return not_found();
     };
 
-    let Some(access) = authorized else {
+    let Some(access) = auth::Access::new(&request, backend.as_ref(), sessions) else {
         return match view {
             View::FullLog => Response::text(401, "Dashboard token required"),
             _ => Response::html(401, shell::login(false)),
         };
     };
 
+    page_response(request, backend, ctx, &view, params, access)
+}
+
+fn page_response<'a>(
+    request: Request,
+    backend: &'a Arc<dyn Backend>,
+    ctx: Ctx,
+    view: &View,
+    params: Vec<String>,
+    access: auth::Access<'a>,
+) -> Response<'a> {
+    let path = request.path;
     let snapshot = match read_snapshot(backend) {
         Ok(snapshot) => snapshot,
-        Err(error) => return page_error(&error.into(), &ctx, &request.path),
+        Err(error) => {
+            return page_error(&error.into(), &ctx, &path)
+                .before_write(move || (!access.valid()).then(session_expired));
+        }
     };
 
-    let path = request.path;
     let query = request.query;
     if let View::FullLog = view {
         return Response::try_stream("text/plain; charset=utf-8", move |writer| {
@@ -147,7 +160,7 @@ pub(crate) fn route<'a>(
                 params,
                 query,
             };
-            gate::stream_log(&page_request, writer, || access.valid())
+            gate::stream_log(&page_request, writer, |refresh| access.check(refresh))
                 .map_err(|error| page_error(&error, &ctx, &path))
         });
     }
@@ -165,12 +178,19 @@ pub(crate) fn route<'a>(
         View::Latest => gate::latest(&page_request).map(Response::redirect),
         View::FullLog => unreachable!(),
     };
-    response.unwrap_or_else(|error| page_error(&error, &ctx, &path))
+    let refresh = response.is_ok();
+    response
+        .unwrap_or_else(|error| page_error(&error, &ctx, &path))
+        .before_write(move || (!access.check(refresh)).then(session_expired))
+}
+
+fn session_expired() -> Response<'static> {
+    Response::text(401, "Dashboard session expired or revoked")
 }
 
 fn page_error(error: &PageError, ctx: &Ctx, path: &str) -> Response<'static> {
     match error {
-        PageError::Unauthorized => Response::text(401, "Dashboard session expired or revoked"),
+        PageError::Unauthorized => session_expired(),
         PageError::NotFound => Response::html(404, states::not_found(path)),
         PageError::Backend(QueryError::Refused { code, message })
             if code == "engine_busy" && path == "/history" =>
@@ -186,7 +206,6 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::http::Request;
 
     struct Unavailable;
 
