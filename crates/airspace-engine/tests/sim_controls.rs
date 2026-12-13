@@ -490,3 +490,39 @@ fn guard_report_proposal_survives_reopen_and_can_be_dismissed() {
     assert_eq!(serial.proposals, [] as [airspace_proto::PendingProposal; 0]);
     assert_eq!(serial.entries, [] as [airspace_proto::SerialProposal; 0]);
 }
+
+#[test]
+fn cancellation_preserves_an_exit_recorded_before_the_next_tick() {
+    let sim = Sim::new("", None);
+    let mut engine = sim.open();
+    let mut request = sim.run(1, 1, false, true);
+    let Request::SubmitRun {
+        submission_token, ..
+    } = &mut request
+    else {
+        unreachable!()
+    };
+    *submission_token = Some("already-exited".into());
+    let fingerprint = request.submission_fingerprint().unwrap();
+    let id = engine.submit_run(request, sim.stdio()).unwrap();
+    let owner = engine.attach(id, None).unwrap();
+    sim.tick(&mut engine, 1);
+    sim.finish(sim.spawner.spawns()[0].pid, 0);
+
+    let cancel = engine
+        .cancel_and_wait(
+            Request::CancelSubmission {
+                submission_token: "already-exited".into(),
+                fingerprint,
+            },
+            airspace_engine::CallerKind::Local,
+        )
+        .unwrap();
+    sim.tick(&mut engine, 1);
+    assert_eq!(outcome(&cancel), (Outcome::Passed, 0));
+    assert_eq!(outcome(&owner), (Outcome::Passed, 0));
+    assert_eq!(
+        sim.spawner.signals(),
+        [] as [(u32, airspace_host::Signal); 0]
+    );
+}

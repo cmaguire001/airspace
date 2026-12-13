@@ -18,6 +18,7 @@ impl<'de> Deserialize<'de> for Message {
         #[serde(untagged)]
         enum Wire {
             Request(Request),
+            GateFinishedSummary(GateFinishedSummary),
             Response(Response),
         }
 
@@ -25,6 +26,9 @@ impl<'de> Deserialize<'de> for Message {
             Wire::Request(request) => {
                 request.validate().map_err(de::Error::custom)?;
                 Ok(Self::Request(request))
+            }
+            Wire::GateFinishedSummary(summary) => {
+                Ok(Self::Response(Response::GateFinishedSummary(summary)))
             }
             Wire::Response(response) => Ok(Self::Response(response)),
         }
@@ -435,6 +439,40 @@ pub enum Response {
         id: String,
         result: Box<GateResult>,
     },
+    #[serde(untagged)]
+    GateFinishedSummary(GateFinishedSummary),
+}
+
+impl Response {
+    pub fn ends_follow(&self) -> bool {
+        matches!(
+            self,
+            Self::RunFinished { .. }
+                | Self::GateFinished { .. }
+                | Self::GateFinishedSummary(_)
+                | Self::Error { .. }
+        )
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename = "gate_finished")]
+pub struct GateFinishedSummary {
+    pub id: String,
+    pub result: TruncatedGateResult,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TruncatedGateResult {
+    #[serde(flatten)]
+    pub summary: Box<GateResult>,
+    pub ledger_record: LedgerRecordRef,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LedgerRecordRef {
+    pub path: String,
+    pub id: String,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

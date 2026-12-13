@@ -31,7 +31,7 @@ use airspace_model::{
 };
 use airspace_proto::{
     ExitCode, GateResult, Guard, Message, Outcome, PROTOCOL, Request, Response, RunResult,
-    Severity, Threads,
+    Severity, Threads, TruncatedGateResult,
 };
 use airspace_term::{Level, render_guard, render_progress};
 use clap::Parser as _;
@@ -39,7 +39,7 @@ use clap::error::ErrorKind;
 use serde::Serialize;
 
 use crate::cli::{Cli, Command as Verb, GateArgs, GuardArg, HookCommand, PrintLogs, RunArgs};
-use crate::client::{Conn, Connect};
+use crate::client::{Conn, Connect, Recovery};
 use crate::local::{Backend, LocalEvents, Paths};
 
 #[derive(Debug)]
@@ -348,9 +348,10 @@ impl StdHandles {
 
 pub enum Stream<'a> {
     Daemon {
-        conn: Conn,
+        conn: Box<Conn>,
         socket: PathBuf,
         grace: Duration,
+        recovery: Recovery,
         stdio: Option<StdHandles>,
         fingerprint: Option<String>,
     },
@@ -368,9 +369,10 @@ impl Stream<'_> {
             .config()
             .map_or(Duration::from_secs(30), |config| config.queue.client_grace);
         Self::Daemon {
-            conn,
+            conn: Box::new(conn),
             socket: ctx.socket.clone(),
             grace,
+            recovery: Recovery::new(grace),
             fingerprint,
             stdio,
         }
@@ -382,9 +384,10 @@ impl Stream<'_> {
             Self::Daemon {
                 conn,
                 socket,
-                grace,
+                recovery,
                 fingerprint,
                 stdio,
+                ..
             } => {
                 if let Ok(Some(message)) = conn.recv() {
                     return Ok(Some(message));
@@ -411,7 +414,7 @@ impl Stream<'_> {
                     conn,
                     socket,
                     request,
-                    *grace,
+                    recovery,
                     stdio.as_ref().map(StdHandles::fds),
                 )
                 .map(Some)
@@ -452,7 +455,7 @@ impl Stream<'_> {
                         Failure::new(ExitCode::OutcomeUnknown, "missing submission fingerprint")
                     })?,
                 };
-                client::recover(conn, socket, request, *grace, None).map(Some)
+                client::recover(conn, socket, request, &mut Recovery::new(*grace), None).map(Some)
             }
         }
     }
@@ -518,18 +521,25 @@ fn follow(
                 return Ok(ExitCode::Command(128 + signal.as_raw()));
             }
             match &next {
-                Ok(Some(Message::Response(
-                    Response::Error { .. }
-                    | Response::GateFinished { .. }
-                    | Response::RunFinished { .. },
-                ))) => {}
+                Ok(Some(Message::Response(reply))) if reply.ends_follow() => {}
                 Ok(Some(Message::Response(Response::Accepted { id: accepted, .. }))) => {
                     next = stream.cancel(Some(accepted), token);
                 }
                 _ => next = stream.cancel(id.as_deref(), token),
             }
         }
-        let Some(message) = next? else {
+        let daemon = matches!(stream, Stream::Daemon { .. });
+        let unconfirmed = |error: Failure| {
+            if daemon
+                && id.is_some()
+                && matches!(error.code, ExitCode::Internal | ExitCode::UnknownId)
+            {
+                Failure::new(ExitCode::OutcomeUnknown, error.message)
+            } else {
+                error
+            }
+        };
+        let Some(message) = next.map_err(unconfirmed)? else {
             return Err(Failure::new(
                 ExitCode::Internal,
                 "the request's event stream ended without a result",
@@ -551,21 +561,21 @@ fn follow(
                 id = Some(accepted);
             }
             Response::Error { code, message } => {
-                if code == "submission_conflict" {
-                    return Err(client::error_failure(&code, &message));
+                let failure = unconfirmed(client::error_failure(&code, &message));
+                match failure.code {
+                    ExitCode::SubmissionConflict | ExitCode::OutcomeUnknown => return Err(failure),
+                    ExitCode::UnknownId | ExitCode::Internal if observer && token.is_some() => {
+                        return Err(Failure::new(ExitCode::OutcomeUnknown, message));
+                    }
+                    _ => interrupt::check()?,
                 }
-                if token.is_some()
-                    && ((observer || id.is_some())
-                        && matches!(code.as_str(), "unknown_id" | "internal")
-                        || matches!(code.as_str(), "daemon_unreachable" | "outcome_unknown"))
-                {
-                    return Err(Failure::new(ExitCode::OutcomeUnknown, message));
-                }
-                interrupt::check()?;
-                return Err(client::error_failure(&code, &message));
+                return Err(failure);
             }
             Response::GateFinished { result, .. } => {
                 return finish_gate(ctx, stream, *result, options);
+            }
+            Response::GateFinishedSummary(summary) => {
+                return finish_gate_summary(ctx, &summary.result, options);
             }
             Response::RunFinished {
                 id,
@@ -590,7 +600,7 @@ fn follow(
             }
             event => {
                 if ctx.json && json_events && is_gate_event(&event) {
-                    ctx.print_json(&event)?;
+                    ctx.print_json(&event).map_err(unconfirmed)?;
                 }
                 if let Some(line) = render_progress(&event, ctx.err_level) {
                     eprintln!("{line}");
@@ -708,6 +718,24 @@ fn finish_gate(
     let code = gate_exit(&result, options.prove.is_some());
     if code == ExitCode::Queued && !ctx.json {
         println!("{}", result.id);
+    }
+    Ok(code)
+}
+
+fn finish_gate_summary(ctx: &Ctx, result: &TruncatedGateResult, options: &Follow) -> Done {
+    eprintln!(
+        "aspc: gate {} result abbreviated. See request_finished in {}",
+        result.ledger_record.id, result.ledger_record.path,
+    );
+    if ctx.json {
+        ctx.print_json(result)?;
+    }
+    if let Some(path) = &options.report {
+        write_report(path, result)?;
+    }
+    let code = gate_exit(&result.summary, options.prove.is_some());
+    if code == ExitCode::Queued && !ctx.json {
+        println!("{}", result.summary.id);
     }
     Ok(code)
 }

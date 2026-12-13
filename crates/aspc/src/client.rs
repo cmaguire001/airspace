@@ -1,5 +1,5 @@
 use std::ffi::OsString;
-use std::io::{self, BufReader, ErrorKind, IoSlice, Read, Write};
+use std::io::{self, BufRead as _, BufReader, ErrorKind, IoSlice, Read, Write};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::MetadataExt as _;
@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use airspace_proto::{
-    ExitCode, MIN_PROTOCOL, Message, PROTOCOL, Request, Response, read_line, write_line,
+    ExitCode, MAX_LINE_BYTES, MIN_PROTOCOL, Message, PROTOCOL, Request, Response, read_line,
+    write_line,
 };
 use rustix::net::{
     AddressFamily, SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketAddrUnix,
@@ -38,6 +39,27 @@ pub fn socket_path(explicit: Option<&Path>, get: impl Fn(&str) -> Option<OsStrin
 }
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(1);
+const INITIAL_BACKOFF: Duration = Duration::from_millis(100);
+const DRAIN_BUDGET: Duration = Duration::from_millis(50);
+
+#[cfg(target_os = "linux")]
+fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+    Ok(rustix::net::sockopt::socket_peercred(stream)?.uid.as_raw())
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+    use std::os::fd::AsRawFd as _;
+
+    let (mut uid, mut gid) = (0, 0);
+    // The stream owns the descriptor, and both output pointers remain writable for the call.
+    if unsafe { libc::getpeereid(stream.as_raw_fd(), &raw mut uid, &raw mut gid) } == 0 {
+        Ok(uid)
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
 
 pub struct DeadlineStream {
     stream: UnixStream,
@@ -56,6 +78,19 @@ impl DeadlineStream {
         )?;
         rustix::net::connect(&socket, &SocketAddrUnix::new(path)?)?;
         let stream = UnixStream::from(socket);
+        let uid = peer_uid(&stream).map_err(|error| {
+            io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!("cannot verify daemon UID: {error}"),
+            )
+        })?;
+        let caller = rustix::process::geteuid().as_raw();
+        if uid != caller {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!("daemon UID {uid} differs from caller UID {caller}"),
+            ));
+        }
         stream.set_nonblocking(false)?;
         Ok(Self {
             stream,
@@ -110,6 +145,8 @@ impl Write for DeadlineStream {
 
 pub struct Conn {
     reader: BufReader<DeadlineStream>,
+    partial: Vec<u8>,
+    accepted: bool,
     pub server_version: String,
     pub pid: u32,
 }
@@ -150,6 +187,8 @@ fn connect_until(path: &Path, deadline: Instant, interruptible: bool) -> Result<
     stream.interruptible = interruptible;
     let mut conn = Conn {
         reader: BufReader::new(stream),
+        partial: Vec::new(),
+        accepted: false,
         server_version: String::new(),
         pid: 0,
     };
@@ -245,24 +284,44 @@ impl Conn {
     }
 
     pub fn recv(&mut self) -> io::Result<Option<Message>> {
-        read_line(&mut self.reader)
+        let remaining = MAX_LINE_BYTES + 1 - self.partial.len();
+        (&mut self.reader)
+            .take(remaining as u64)
+            .read_until(b'\n', &mut self.partial)?;
+        let message = read_line(&mut self.partial.as_slice());
+        self.partial.clear();
+        self.accepted |= matches!(
+            &message,
+            Ok(Some(Message::Response(Response::Accepted { .. })))
+        );
+        message
     }
 
-    fn pending_reply(&mut self) -> Option<Response> {
-        use rustix::event::{PollFd, PollFlags, Timespec, poll};
-        let ready = poll(
-            &mut [PollFd::new(&self.reader.get_ref().stream, PollFlags::IN)],
-            Some(&Timespec::default()),
-        )
-        .ok()?;
-        if ready == 0 && self.reader.buffer().is_empty() {
-            return None;
+    fn pending_terminal(&mut self) -> Option<Response> {
+        let stream = self.reader.get_mut();
+        stream.interruptible = false;
+        stream.stream.set_nonblocking(true).ok()?;
+        let until = Instant::now() + DRAIN_BUDGET;
+        while Instant::now() < until {
+            match self.recv() {
+                Ok(Some(Message::Response(Response::Error { code, message })))
+                    if self.accepted
+                        && matches!(
+                            code.as_str(),
+                            "internal" | "unknown_id" | "daemon_unreachable"
+                        ) =>
+                {
+                    return Some(Response::Error {
+                        code: "outcome_unknown".into(),
+                        message,
+                    });
+                }
+                Ok(Some(Message::Response(reply))) if reply.ends_follow() => return Some(reply),
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
         }
-        self.reader.get_mut().interruptible = false;
-        match self.recv() {
-            Ok(Some(Message::Response(reply))) => Some(reply),
-            _ => None,
-        }
+        None
     }
 }
 
@@ -306,28 +365,62 @@ pub fn check(response: Response) -> Result<Response, Failure> {
     }
 }
 
+pub struct Recovery {
+    grace: Duration,
+    started: Option<Instant>,
+    retry_after: Option<Instant>,
+    backoff: Duration,
+}
+
+impl Recovery {
+    pub fn new(grace: Duration) -> Self {
+        Self {
+            grace,
+            started: None,
+            retry_after: None,
+            backoff: INITIAL_BACKOFF,
+        }
+    }
+
+    fn next_deadline(&mut self) -> Option<Instant> {
+        let now = Instant::now();
+        let started = *self.started.get_or_insert(now);
+        let limit = started
+            .checked_add(self.grace)
+            .unwrap_or_else(|| now + HELLO_TIMEOUT);
+        if let Some(retry_after) = self.retry_after {
+            let delay = retry_after.min(limit).saturating_duration_since(now);
+            std::thread::sleep(delay);
+            if Instant::now() >= limit {
+                return None;
+            }
+        }
+        let now = Instant::now();
+        self.retry_after = Some(now + self.backoff);
+        self.backoff = (self.backoff * 2).min(HELLO_TIMEOUT);
+        let hello = now + HELLO_TIMEOUT;
+        Some(if self.grace.is_zero() {
+            hello
+        } else {
+            hello.min(limit)
+        })
+    }
+}
+
 pub fn recover(
     original: &mut Conn,
     path: &Path,
     request: Request,
-    grace: Duration,
+    recovery: &mut Recovery,
     stdio: Option<[BorrowedFd<'_>; 3]>,
 ) -> Result<Message, Failure> {
     let cancelling = matches!(request, Request::CancelSubmission { .. });
-    let started = Instant::now();
     let message = Message::Request(request);
-    loop {
+    while let Some(deadline) = recovery.next_deadline() {
         if !cancelling {
             crate::interrupt::check()?;
         }
-        let budget = if grace.is_zero() {
-            HELLO_TIMEOUT
-        } else {
-            grace.saturating_sub(started.elapsed()).min(HELLO_TIMEOUT)
-        };
-        if let Ok(Connect::Ready(mut conn)) =
-            connect_until(path, Instant::now() + budget, !cancelling)
-        {
+        if let Ok(Connect::Ready(mut conn)) = connect_until(path, deadline, !cancelling) {
             let sent = match stdio {
                 Some(stdio) => conn.send_with_stdio(&message, stdio),
                 None => conn.send(&message),
@@ -336,35 +429,34 @@ pub fn recover(
                 && let Ok(Some(Message::Response(reply))) = conn.recv()
             {
                 match reply {
-                    Response::RunFinished { .. } | Response::GateFinished { .. } => {
-                        return Ok(Message::Response(reply));
-                    }
                     Response::Accepted { .. } if !cancelling => {
                         *original = conn;
                         return Ok(Message::Response(reply));
                     }
                     Response::Error { ref code, .. } if code == "unknown_id" => {}
                     Response::Error { code, message } => {
-                        return Err(error_failure(&code, &message));
+                        if !cancelling {
+                            return Err(error_failure(&code, &message));
+                        }
+                        if let Some(reply) = original.pending_terminal() {
+                            return Ok(Message::Response(reply));
+                        }
+                        if code == "submission_conflict" && !original.accepted {
+                            return Err(error_failure(&code, &message));
+                        }
+                        return Err(Failure::new(ExitCode::OutcomeUnknown, message));
                     }
+                    reply if reply.ends_follow() => return Ok(Message::Response(reply)),
                     _ => break,
                 }
             }
         }
-        if cancelling
-            && let Some(
-                reply @ (Response::Error { .. }
-                | Response::RunFinished { .. }
-                | Response::GateFinished { .. }),
-            ) = original.pending_reply()
-        {
+        if cancelling && let Some(reply) = original.pending_terminal() {
             return Ok(Message::Response(reply));
         }
-        let remaining = grace.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            break;
-        }
-        std::thread::sleep(remaining.min(Duration::from_millis(100)));
+    }
+    if cancelling && let Some(reply) = original.pending_terminal() {
+        return Ok(Message::Response(reply));
     }
     let action = if cancelling { "cancel" } else { "reattach" };
     Err(Failure::new(

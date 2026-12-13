@@ -103,6 +103,7 @@ pub(crate) fn add_ms(ts: Timestamp, ms: u64) -> Option<Timestamp> {
 impl Engine {
     pub fn open(deps: EngineDeps) -> Result<Self, EngineError> {
         let lock = lock_state_dir(&deps.state_dir)?;
+        crate::reconcile::clean_legacy_artifacts(&deps.state_dir)?;
         let (ledger, records) = Ledger::open(&deps.state_dir)?;
         let facts = deps.host.facts()?;
         let boot_id = deps.host.boot_id()?;

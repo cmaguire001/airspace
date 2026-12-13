@@ -20,6 +20,99 @@ use crate::{Engine, EngineError};
 
 pub(crate) const WAIT_LOG: &str = "waits.jsonl";
 
+pub(crate) fn clean_legacy_artifacts(state_dir: &Path) -> Result<(), EngineError> {
+    for entry in artifact_dir(&state_dir.join("runs"))?.into_iter().flatten() {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let plan_path = entry.path().join("plan.json");
+        let manifest_path = entry.path().join("manifest.json");
+        if let Some(bytes) = artifact_bytes(&plan_path)? {
+            clean_legacy_plan(&plan_path, &bytes)?;
+        }
+        if let Some(bytes) = artifact_bytes(&manifest_path)? {
+            let mut manifest: RunManifest = serde_json::from_slice(&bytes)?;
+            if manifest.shards.iter().any(|shard| !shard.env.is_empty()) {
+                for shard in &mut manifest.shards {
+                    shard.env.clear();
+                }
+                crate::exec::atomic_write(
+                    &manifest_path,
+                    &airspace_store::record_bytes(&manifest)?,
+                )?;
+            }
+        }
+    }
+    for entry in artifact_dir(&state_dir.join("hooks"))?
+        .into_iter()
+        .flatten()
+    {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if entry.file_type()?.is_file()
+            && name.ends_with(".log")
+            && !name.ends_with(".teardown.log")
+        {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn artifact_dir(path: &Path) -> io::Result<Option<fs::ReadDir>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => fs::read_dir(path).map(Some),
+        Ok(_) => Err(io::Error::other(format!(
+            "expected a directory at {}",
+            path.display()
+        ))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn artifact_bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => fs::read(path).map(Some),
+        Ok(_) => Err(io::Error::other(format!(
+            "expected a regular file at {}",
+            path.display()
+        ))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn clean_legacy_plan(path: &Path, bytes: &[u8]) -> Result<(), EngineError> {
+    use serde_json::Value;
+
+    let mut value: Value = serde_json::from_slice(bytes)?;
+    let plans = std::iter::once(&value["plan"])
+        .chain(value["prove"]["plans"].as_array().into_iter().flatten());
+    let has_env = plans
+        .flat_map(|plan| plan["steps"].as_array().into_iter().flatten())
+        .flat_map(|step| step["shards"].as_array().into_iter().flatten())
+        .any(|shard| shard.get("env").is_some());
+    let declaration = value.get_mut("declaration").map(Value::take);
+    if declaration.as_ref().is_none_or(Value::is_null) && !has_env {
+        return Ok(());
+    }
+    let mut plan: StoredGate = serde_json::from_value(value)?;
+    if let Some(text) = declaration.as_ref().and_then(Value::as_str) {
+        let declaration =
+            airspace_decl::parse_repo(text, &path.with_file_name(airspace_decl::REPO_FILE))?;
+        plan.resources = declaration
+            .resources
+            .into_iter()
+            .map(|(name, resource)| (name, StoredResource(resource)))
+            .collect();
+    }
+    crate::exec::atomic_write(path, &airspace_store::record_bytes(&plan)?)?;
+    Ok(())
+}
+
 #[derive(Default)]
 struct Replay {
     ready: HashMap<RequestId, Vec<ShardSpec>>,
@@ -690,8 +783,6 @@ fn result_id(result: &RequestResult) -> RequestId {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct StoredGate {
-    #[serde(skip_serializing)]
-    declaration: Option<String>,
     #[serde(default)]
     resources: BTreeMap<String, StoredResource>,
     plan: StoredPlan,
@@ -855,7 +946,6 @@ impl Engine {
         gate: &crate::requests::Gate,
     ) -> Result<(), EngineError> {
         let plan = StoredGate {
-            declaration: None,
             resources: gate
                 .resources
                 .iter()
@@ -891,13 +981,6 @@ impl Engine {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        let declaration = plan
-            .declaration
-            .as_deref()
-            .map(|text| {
-                airspace_decl::parse_repo(text, &manifest.repo.join(airspace_decl::REPO_FILE))
-            })
-            .transpose()?;
         let gate_plan = plan.plan.into();
         let prove = plan.prove.map(|prove| crate::requests::ProveRun {
             step: prove.step,
@@ -908,15 +991,11 @@ impl Engine {
         });
         Ok(Some(crate::requests::Gate {
             repo: manifest.repo.clone(),
-            resources: declaration.map_or_else(
-                || {
-                    plan.resources
-                        .into_iter()
-                        .map(|(name, resource)| (name, resource.0))
-                        .collect()
-                },
-                |decl| decl.resources,
-            ),
+            resources: plan
+                .resources
+                .into_iter()
+                .map(|(name, resource)| (name, resource.0))
+                .collect(),
             run: self.gate_run(&gate_plan, id, submitted, plan.max_requeues),
             plan: gate_plan,
             manifest,

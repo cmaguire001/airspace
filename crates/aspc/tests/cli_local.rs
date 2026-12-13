@@ -922,3 +922,15 @@ fn reserved_setup_key_is_never_recorded_or_echoed() {
         assert!(!text.contains("AIRSPACE_PRIVATE_752") && !text.contains("secret-736"));
     }
 }
+
+#[test]
+fn oversized_setup_stdout_fails_without_launching_the_shard() {
+    let env = setup_fixture(
+        "printf '#'; head -c 1048576 /dev/zero | tr '\\000' x; printf '\\nTOKEN=private-732\\n'",
+    );
+    let output = env.aspc(&["gate", "--json"]);
+    assert_eq!(output.status.code(), Some(71), "{output:?}");
+    assert!(!env.repo.join("ran").exists());
+    assert!(stdout(&output).contains("setup stdout exceeds"));
+    assert!(!stdout(&output).contains("private-732"));
+}

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Seek as _, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -141,7 +141,56 @@ pub(crate) struct Stop {
 pub(crate) struct HookProcess {
     pub(crate) running: Running,
     pub(crate) action: HookAction,
-    output: Option<File>,
+    output: Option<SetupCapture>,
+}
+
+const MAX_SETUP_STDOUT: usize = 64 * 1024;
+
+struct SetupCapture {
+    reader: Option<File>,
+    bytes: Vec<u8>,
+    error: Option<&'static str>,
+}
+
+impl SetupCapture {
+    fn pipe() -> io::Result<(Self, OwnedFd)> {
+        let (reader, writer) = pipe_with(PipeFlags::CLOEXEC)?;
+        fcntl_setfl(&reader, fcntl_getfl(&reader)? | OFlags::NONBLOCK)?;
+        Ok((
+            Self {
+                reader: Some(reader.into()),
+                bytes: Vec::new(),
+                error: None,
+            },
+            writer,
+        ))
+    }
+
+    fn drain(&mut self) {
+        let Some(reader) = &mut self.reader else {
+            return;
+        };
+        let remaining = MAX_SETUP_STDOUT + 1 - self.bytes.len();
+        match reader.take(remaining as u64).read_to_end(&mut self.bytes) {
+            Ok(_) => self.reader = None,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(_) => {
+                self.reader = None;
+                self.error = Some("unreadable setup output");
+            }
+        }
+        if self.bytes.len() > MAX_SETUP_STDOUT {
+            self.reader = None;
+            self.error = Some("setup stdout exceeds 64 KiB");
+        }
+    }
+
+    fn finish(self) -> Result<String, &'static str> {
+        if let Some(error) = self.error {
+            return Err(error);
+        }
+        String::from_utf8(self.bytes).map_err(|_| "unreadable setup output")
+    }
 }
 
 pub(crate) enum HookAction {
@@ -813,12 +862,36 @@ impl Engine {
             .map(|(id, _)| id.clone())
             .collect();
         for id in ids {
-            let mut running = self.jobs.get_mut(&id).unwrap().running.take().unwrap();
-            let poll = self.poll_process(&id, &mut running);
-            self.jobs.get_mut(&id).unwrap().running = Some(running);
-            if let ProcessState::Finished(exit) = poll? {
-                self.finish_process(&id, exit.as_ref(), None)?;
+            self.poll_job(&id)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn poll_completed_jobs(
+        &mut self,
+        request: &airspace_model::RequestId,
+    ) -> Result<(), EngineError> {
+        let running: Vec<_> = self
+            .jobs
+            .values()
+            .filter(|job| job.spec.request == *request && job.running.is_some())
+            .map(|job| job.spec.id.clone())
+            .collect();
+        for id in running {
+            let process = self.jobs[&id].running.as_ref().unwrap();
+            if self.deps.spawner.read_exit(&process.exit)?.is_some() {
+                self.poll_job(&id)?;
             }
+        }
+        Ok(())
+    }
+
+    fn poll_job(&mut self, id: &JobId) -> Result<(), EngineError> {
+        let mut running = self.jobs.get_mut(id).unwrap().running.take().unwrap();
+        let poll = self.poll_process(id, &mut running);
+        self.jobs.get_mut(id).unwrap().running = Some(running);
+        if let ProcessState::Finished(exit) = poll? {
+            self.finish_process(id, exit.as_ref(), None)?;
         }
         Ok(())
     }
@@ -1293,18 +1366,17 @@ impl Engine {
         let exit = dir.join(format!("{id}.exit.json"));
         let (stdio, output) = match action {
             HookAction::Setup { .. } => {
-                let file = File::from(rustix::fs::memfd_create(
-                    "airspace-setup",
-                    rustix::fs::MemfdFlags::CLOEXEC,
-                )?);
+                let (capture, stdout) = SetupCapture::pipe()?;
                 let stdio = JobStdio::Handed {
                     stdin: File::open("/dev/null")?.into(),
-                    stdout: file.try_clone()?.into(),
+                    stdout,
                     stderr: io::stderr().as_fd().try_clone_to_owned()?,
                 };
-                (stdio, Some(file))
+                (stdio, Some(capture))
             }
-            HookAction::Teardown(_) => (JobStdio::Log(dir.join(format!("{id}.log"))), None),
+            HookAction::Teardown(_) => {
+                (JobStdio::Log(dir.join(format!("{id}.teardown.log"))), None)
+            }
         };
         let leaf = if self.enforcement.doc.state == EnforcementState::Cgroup {
             Some(self.deps.cgroups.as_ref().unwrap().create_leaf(
@@ -1376,7 +1448,11 @@ impl Engine {
                 HookAction::Setup { .. } => self.deps.config.resources.setup_timeout,
                 HookAction::Teardown(_) => self.deps.config.resources.teardown_timeout,
             };
-            let ProcessState::Finished(exit) = self.poll_hook(process, timeout)? else {
+            let state = self.poll_hook(process, timeout)?;
+            if let Some(output) = &mut hook.output {
+                output.drain();
+            }
+            let ProcessState::Finished(exit) = state else {
                 self.hooks.push(hook);
                 continue;
             };
@@ -1385,15 +1461,15 @@ impl Engine {
             }
             match hook.action {
                 HookAction::Setup { job, instance } => {
-                    let mut file = hook.output.expect("setup output");
                     let mut stop = process.stop.map(|stop| stop_detail(stop.reason).into());
-                    let stdout = file
-                        .rewind()
-                        .and_then(|()| io::read_to_string(file))
-                        .unwrap_or_else(|_| {
-                            stop.get_or_insert_with(|| "unreadable setup output".into());
-                            String::new()
-                        });
+                    let stdout =
+                        hook.output
+                            .expect("setup output")
+                            .finish()
+                            .unwrap_or_else(|error| {
+                                stop.get_or_insert_with(|| error.into());
+                                String::new()
+                            });
                     let output = HookOutput {
                         exit_code: exit.as_ref().and_then(|exit| exit.exit_code),
                         stdout,

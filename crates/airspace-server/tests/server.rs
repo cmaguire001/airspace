@@ -1005,3 +1005,83 @@ fn conflicting_token_cannot_follow_or_cancel_the_original_submission() {
     fixture.finish(pid, 0);
     assert_eq!(owner.recv_until("run_finished")["outcome"], "passed");
 }
+
+#[test]
+fn oversized_gate_result_fits_socket_and_keeps_full_ledger_record() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.repo.join("airspace.toml"),
+        "version = 1\n[steps.unit]\nrun = 'true'\n[gates]\ndefault = ['unit']\n[lint]\ngate = 'fail'\n",
+    )
+    .unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.test",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "base",
+        ],
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&fixture.repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    fs::write(
+        fixture.repo.join("large_test.go"),
+        format!(
+            "package large\n{}",
+            "var _ = \"/tmp/shared\"\n".repeat(10_000)
+        ),
+    )
+    .unwrap();
+
+    let _running = fixture.start();
+    let mut owner = fixture.client();
+    owner.send(&json!({
+        "type":"submit_gate", "submission_token":"large", "repo":fixture.repo,
+        "gate":"default", "steps":[], "base":"HEAD", "env":{},
+        "fail_fast":false, "guard":"off"
+    }));
+    let id = owner.recv_until("accepted")["id"].clone();
+    let terminal = owner.recv_until("gate_finished");
+    assert!(Client::line(&terminal).len() <= airspace_proto::MAX_LINE_BYTES);
+    assert!(matches!(
+        serde_json::from_value::<airspace_proto::Message>(terminal.clone()).unwrap(),
+        airspace_proto::Message::Response(airspace_proto::Response::GateFinishedSummary(_))
+    ));
+    let result = &terminal["result"];
+    assert_eq!(result["id"], id);
+    assert_eq!(result["outcome"], "failed");
+    assert_eq!(result["exit_code"], 1);
+    assert_eq!(
+        result["ledger_record"]["path"],
+        json!(fixture.state.join("ledger.jsonl"))
+    );
+    assert_eq!(result["ledger_record"]["id"], id);
+    assert_eq!(result["lint"][0]["severity"], "error");
+
+    let mut follower = fixture.client();
+    follower.send(&json!({"type":"attach", "id":id}));
+    assert_eq!(&follower.recv_until("gate_finished")["result"], result);
+    let ledger = fs::read_to_string(fixture.state.join("ledger.jsonl")).unwrap();
+    let full = ledger
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|line| line["rec"]["type"] == "request_finished")
+        .unwrap();
+    assert_eq!(
+        full["rec"]["result"]["lint"].as_array().unwrap().len(),
+        10_000
+    );
+    assert!(full["rec"]["result"].get("ledger_record").is_none());
+}

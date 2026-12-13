@@ -100,7 +100,12 @@ fn engine_loop(engine: &mut Engine, inbox: &Receiver<Command>, stop: &AtomicBool
                     stdio,
                     reply,
                 }) => {
-                    let token = request.submission_token().map(str::to_owned);
+                    let token = match request.as_ref() {
+                        Request::CancelSubmission {
+                            submission_token, ..
+                        } => Some(submission_token.clone()),
+                        request => request.submission_token().map(str::to_owned),
+                    };
                     let dispatched = match serve(engine, caller, *request, stdio, lint) {
                         Ok((events, Some(id))) => {
                             generation += 1;

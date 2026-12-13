@@ -253,3 +253,47 @@ fn expired_result_does_not_release_the_submission_token() {
     assert_eq!(sim.spawner.spawns().len(), 1);
     check_files(&sim.state);
 }
+
+#[test]
+fn startup_removes_legacy_secrets_from_plans_manifests_and_hook_logs() {
+    let sim = Sim::new("", None);
+    let declaration = "version = 1\n[steps.unit]\nrun = 'true'\nenv = { EXTRA = 'private-template-331' }\n[gates]\ndefault = ['unit']\n";
+    sim.declaration(declaration);
+    let mut engine = sim.open();
+    let id = engine.submit_gate(sim.gate(Guard::Off)).unwrap();
+    sim.tick(&mut engine, 1);
+    sim.finish(sim.spawner.spawns()[0].pid, 0);
+    sim.tick(&mut engine, 1);
+    drop(engine);
+
+    let run = sim.state.join("runs").join(id.as_str());
+    let plan_path = run.join("plan.json");
+    let manifest_path = run.join("manifest.json");
+    let mut plan: serde_json::Value =
+        serde_json::from_slice(&fs::read(&plan_path).unwrap()).unwrap();
+    plan["declaration"] = serde_json::json!(declaration);
+    plan["plan"]["steps"][0]["shards"][0]["env"] =
+        serde_json::json!({"Recorded": { VARIABLES[0].0: VARIABLES[0].1 }});
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["shards"][0]["env"] = serde_json::json!({ VARIABLES[1].0: VARIABLES[1].1 });
+    fs::write(&plan_path, serde_json::to_vec(&plan).unwrap()).unwrap();
+    fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let hooks = sim.state.join("hooks");
+    fs::create_dir(&hooks).unwrap();
+    fs::write(
+        hooks.join("s-legacy.log"),
+        format!("{}={}\n", VARIABLES[0].0, VARIABLES[0].1),
+    )
+    .unwrap();
+
+    for _ in 0..2 {
+        let mut engine = sim.open();
+        check_files(&sim.state);
+        assert_eq!(
+            outcome(&engine.attach(id.clone(), None).unwrap()),
+            (Outcome::Passed, 0)
+        );
+        assert!(plan_path.is_file() && manifest_path.is_file());
+    }
+}

@@ -1097,6 +1097,8 @@ impl Engine {
         self.refresh_time();
         self.check_active(id)?;
         self.audit("cancel", caller)?;
+        self.poll_completed_jobs(id)?;
+        self.check_active(id)?;
         self.cancel_request(id, StopReason::Cancelled)
     }
 
