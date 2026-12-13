@@ -792,3 +792,82 @@ fn setup_environment_is_delivered_without_a_disk_copy() {
         assert!(!data.contains("hook-secret-824") && !data.contains("maple-342"));
     }
 }
+
+fn state_snapshot(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut contents = std::collections::BTreeMap::new();
+    for entry in fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            contents.extend(state_snapshot(&path));
+            contents.insert(path, Vec::new());
+        } else {
+            let bytes = fs::read(&path).unwrap();
+            contents.insert(path, bytes);
+        }
+    }
+    contents
+}
+
+#[test]
+fn no_local_never_reconciles_unfinished_work_or_edits_files() {
+    let env = Env::new("[profile]\ndefault = 'quiet'\n[profiles.quiet]\nnew_work = 'hold-all'\n");
+    env.declare(TWO_STEPS);
+    let queued = env.aspc(&["gate", "--fail-fast"]);
+    assert_eq!(queued.status.code(), Some(75));
+    let state = env.path("state");
+    let id = stdout(&queued);
+    let id = id.trim();
+    let ledger = fs::read_to_string(state.join("ledger.jsonl")).unwrap();
+    assert!(ledger.contains("job_queued") && !ledger.contains("request_finished"));
+    let saved = state_snapshot(&state);
+    let config = fs::read(env.path("machine.toml")).unwrap();
+    let commands: &[&[&str]] = &[
+        &["status", "--json"],
+        &["status"],
+        &["status", "--line"],
+        &["queue"],
+        &["why", id],
+        &["cancel", id],
+        &["attach", id],
+        &["doctor"],
+        &["profile"],
+        &["profile", "list"],
+        &["profile", "show"],
+        &["profile", "use", "desk"],
+        &["serial", "list"],
+        &[
+            "serial", "add", "--step", "unit", "--unit", "one", "--reason", "test",
+        ],
+        &["serial", "remove", "--step", "unit", "--unit", "one"],
+        &["serial", "dismiss", "--step", "unit", "--unit", "one"],
+        &["serial", "prove", "--step", "unit", "--unit", "one"],
+        &["config", "set", "profiles.quiet.max_threads", "2"],
+        &["dashboard", "token", "--rotate"],
+        &["hold", "starts"],
+        &["release", "starts"],
+        &["limit", id, "--threads", "1"],
+        &["gate"],
+        &["repro", id, "--shard", "1"],
+        &["top", "--once"],
+        &["version"],
+    ];
+    let run = env.aspc(&["run", "--no-local", "--", "touch", "unwanted"]);
+    assert_eq!(run.status.code(), Some(69));
+    assert!(!env.repo.join("unwanted").exists());
+    assert_eq!(state_snapshot(&state), saved);
+    for args in commands {
+        let output = env.command(args).arg("--no-local").output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(69),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert_eq!(stdout(&output), "");
+        assert_eq!(error_codes(&output), ["daemon_unreachable"]);
+        assert!(stderr(&output).contains("--no-local") && stderr(&output).contains("no daemon"));
+        assert_eq!(state_snapshot(&state), saved, "{args:?}");
+    }
+    assert_eq!(fs::read(env.path("machine.toml")).unwrap(), config);
+    assert!(!env.repo.join("airspace.serial.toml").exists());
+}

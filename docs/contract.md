@@ -57,6 +57,21 @@ units up to hours (`90s`, `10m`, `1h30m`, `250ms`); sizes accept `512MiB`, `4GiB
 byte count. A TIME for `--until` is `HH:MM` (local time today, or tomorrow when already past) or an
 RFC 3339 timestamp.
 
+Use `--no-local` before or after the verb, ahead of any `-- CMD`, to require a daemon.
+It applies to `status` (including `--line`), `queue`, `why`, `doctor`, `profile`, `serial`,
+`cancel`, `attach`, `hold`, `release`, `limit`, `config set`, `dashboard token`, `top`, `version`,
+`run`, `gate` and `repro`, including all subcommands. If no daemon answers, stdout stays
+empty and the command exits 69 with these two lines on stderr, even with `--json`.
+
+```text
+aspc: no daemon at <socket>; --no-local refuses the in-process engine
+ERROR_CODE=daemon_unreachable
+```
+
+This avoids opening the engine, replaying the ledger, starting cleanup, editing files or
+running a command directly. The state directory stays unchanged. Local-only commands
+(`check`, `lint`, `report`, `hook`) reject the flag with usage error 64.
+
 | Verb | Synopsis | Does |
 |---|---|---|
 | run | `aspc run [--threads N or A..B] [--mem SIZE] [--label TEXT] [--fail-fast] [--id ID] [--no-preempt] [--no-fallback] [--report FILE] -- CMD ARGS...` | Queues CMD as one job, runs it with the caller's cwd, environment and stdio when admitted, exits with its status. |
@@ -113,11 +128,11 @@ prove leaves the serial entry unchanged. Attach returns the recorded result. Res
 fresh id. A later in-process invocation also counts as a restart. Repro can reconstruct a
 shard that used only scheduler-generated variables.
 
-With no daemon reachable: `profile`, `config set`, `dashboard token` and the `serial` edits act on
+By default when no daemon answers, `profile`, `config set`, `dashboard token` and the `serial` edits act on
 the files directly (machine.toml, the state directory, `airspace.serial.toml`) and say so in one
 stderr line; `serial prove` and `repro` run in-process like `gate`; `hold`, `release` and `limit`
-exit 69, because they only mean something to a running daemon. `aspc status --line` never fails:
-with no daemon it prints `airspace off` and exits 0.
+exit 69 because they need a running daemon. With no daemon, `aspc status --line` prints
+`airspace off` and exits 0 unless `--no-local` is given.
 
 ## Exit codes
 | Code | Slug (stderr `ERROR_CODE=<slug>`) | Meaning |
@@ -489,7 +504,8 @@ The dashboard part adds `crates/airspace-web/` and mounts it in `airspaced`; it 
 - `aspc status --line`: `<free> idle · <n> running · <m> queued (<reason of the first queued>)`,
   dropping a zero `running` or `queued` part, then ` · <profile>` when it is not the default and
   ` · hold` while starts are held; `airspace off` with no daemon, `airspace skew` on a protocol
-  mismatch. One line, at most 60 columns, exit 0 always, answering within 500 ms.
+  mismatch. One line, at most 60 columns, exit 0 by default, answering within 500 ms.
+  With `--no-local`, an unavailable daemon gives exit 69 and no status line.
 - `aspc top` follows the identity sheet's board: a header (`airspace · <host> · <threads> threads ·
   <mem> · <profile> · <enforcement>`), a `cpu` row of one cell per thread with `<busy>/<threads>
   busy · <free> idle after <headroom> headroom`, a `mem` row with used, available and PSI, then

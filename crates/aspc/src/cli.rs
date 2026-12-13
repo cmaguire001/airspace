@@ -12,6 +12,9 @@ pub struct Cli {
     /// Print machine-readable JSON instead of human text.
     #[arg(long, global = true)]
     pub json: bool,
+    /// Require a daemon and exit 69 without local fallback if it is unreachable.
+    #[arg(long, global = true)]
+    pub no_local: bool,
     /// Daemon socket path (default: `$AIRSPACE_SOCKET` or the runtime directory).
     #[arg(long, global = true, value_name = "PATH")]
     pub socket: Option<PathBuf>,
@@ -154,9 +157,6 @@ pub struct GateArgs {
     pub label: Option<String>,
     #[arg(long, value_name = "NAME")]
     pub client: Option<String>,
-    /// Exit 69 instead of running the gate in-process when no daemon answers.
-    #[arg(long)]
-    pub no_local: bool,
     #[arg(long, value_name = "FILE")]
     pub report: Option<PathBuf>,
     /// Fallback single step when the repository does not declare the gate.

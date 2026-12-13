@@ -65,6 +65,7 @@ pub type Done = Result<ExitCode, Failure>;
 
 pub struct Ctx {
     pub json: bool,
+    pub no_local: bool,
     pub socket: PathBuf,
     pub paths: Paths,
     pub cwd: PathBuf,
@@ -79,10 +80,16 @@ fn env_var(name: &str) -> Option<OsString> {
 impl Ctx {
     pub fn connect(&self) -> Result<Connect, Failure> {
         let connect = client::connect(&self.socket)?;
-        if let Connect::Ready(conn) = &connect {
-            conn.warn_version();
+        match &connect {
+            Connect::Ready(conn) => conn.warn_version(),
+            Connect::Unreachable if self.no_local => return Err(self.local_refused()),
+            Connect::Unreachable => {}
         }
         Ok(connect)
+    }
+
+    pub fn local_refused(&self) -> Failure {
+        self.unreachable("--no-local refuses the in-process engine")
     }
 
     pub fn unreachable(&self, refusal: &str) -> Failure {
@@ -177,6 +184,16 @@ fn main() {
             exit(ExitCode::Usage);
         }
     };
+    if cli.no_local
+        && matches!(
+            cli.command,
+            Verb::Check(_) | Verb::Lint(_) | Verb::Report { .. } | Verb::Hook(_)
+        )
+    {
+        fail(&Failure::usage(
+            "--no-local requires a daemon-backed command",
+        ));
+    }
     if let Verb::Hook(HookCommand::PreToolUse) = cli.command {
         hook::pre_tool_use();
         std::process::exit(0);
@@ -192,6 +209,7 @@ fn main() {
     };
     let ctx = Ctx {
         json: cli.json,
+        no_local: cli.no_local,
         socket: client::socket_path(cli.socket.as_deref(), env_var),
         paths: Paths::from_env(env_var),
         cwd,
@@ -237,7 +255,7 @@ fn dispatch(ctx: &Ctx, command: Verb) -> Done {
         Verb::Gate(args) => gate(ctx, args),
         Verb::Attach(args) => attach(ctx, &args.id, args.report),
         Verb::Cancel { id } => cancel(ctx, id),
-        Verb::Status { line: true } => Ok(render::status_line(ctx)),
+        Verb::Status { line: true } => render::status_line(ctx),
         Verb::Status { line: false } => render::status(ctx),
         Verb::Queue => render::queue(ctx),
         Verb::Why { id } => render::why(ctx, id),
@@ -816,12 +834,10 @@ fn gate(ctx: &Ctx, args: GateArgs) -> Done {
         prove: None,
         json_events: true,
     };
-    submit_streaming(ctx, request, &options, args.no_local)
+    submit_streaming(ctx, request, &options)
 }
 
-/// Sends a gate, repro or prove request to the daemon, or runs it on the in-process engine
-/// when no daemon answers and `no_local` is unset, and follows it to its result.
-pub fn submit_streaming(ctx: &Ctx, request: Request, options: &Follow, no_local: bool) -> Done {
+pub fn submit_streaming(ctx: &Ctx, request: Request, options: &Follow) -> Done {
     match ctx.connect()? {
         Connect::Ready(mut conn) => {
             conn.send(&Message::Request(request)).map_err(|error| {
@@ -829,9 +845,6 @@ pub fn submit_streaming(ctx: &Ctx, request: Request, options: &Follow, no_local:
             })?;
             let mut stream = Stream::daemon(ctx, conn, None);
             follow(ctx, &mut stream, options, false)
-        }
-        Connect::Unreachable if no_local => {
-            Err(ctx.unreachable("--no-local refuses the in-process engine"))
         }
         Connect::Unreachable => {
             let mut engine = local::open_engine(&ctx.paths)?;
@@ -924,6 +937,9 @@ fn run(ctx: &Ctx, args: RunArgs) -> Done {
         })
         .transpose()?;
     if env_var("AIRSPACE_JOB_ID").is_some_and(|value| !value.is_empty()) {
+        if ctx.no_local {
+            ctx.connect()?;
+        }
         return run_direct(&args.command, args.report.as_deref());
     }
     let conn = match ctx.connect()? {

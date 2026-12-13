@@ -709,3 +709,40 @@ fn report_json_accepts_the_largest_day_count() {
         "memory":{"mode":"shadow","days_recorded":0,"days_required":7,"paused_starts":0,"waited_starts":0,"stops":[]}})
     );
 }
+
+#[test]
+fn no_local_uses_the_normal_daemon_exchange() {
+    for (args, request, reply) in [
+        (
+            vec!["status", "--json", "--no-local"],
+            json!({"type":"status"}),
+            status(),
+        ),
+        (
+            vec!["--no-local", "queue", "--json"],
+            json!({"type":"queue"}),
+            json!({"type":"queue","entries":[]}),
+        ),
+        (
+            vec!["why", "r-owner", "--no-local", "--json"],
+            json!({"type":"why","id":"r-owner"}),
+            json!({"type":"why","id":"r-owner","waits":[]}),
+        ),
+        (
+            vec!["cancel", "r-owner", "--json", "--no-local"],
+            json!({"type":"cancel","id":"r-owner"}),
+            json!({"type":"applied","op":"cancel","detail":"request cancelled"}),
+        ),
+    ] {
+        let output = scripted(&args, |mut peer| {
+            peer.send(json!({"type":"hello","proto":1,"min_proto":1,"server_version":env!("CARGO_PKG_VERSION"),"pid":1}));
+            peer.expect(&request);
+            peer.send(reply.clone());
+        });
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            reply
+        );
+    }
+}

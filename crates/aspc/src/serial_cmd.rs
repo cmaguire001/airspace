@@ -82,7 +82,7 @@ pub fn serial(ctx: &Ctx, command: SerialCommand) -> Done {
                 prove: Some((runs, seed)),
                 ..Follow::plain(PrintLogs::Failed, None)
             };
-            return submit_streaming(ctx, request, &options, false);
+            return submit_streaming(ctx, request, &options);
         }
     };
     let response = ctx.request(request)?;

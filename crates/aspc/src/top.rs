@@ -22,14 +22,24 @@ pub fn top(ctx: &Ctx, interval: &str, once: bool) -> Done {
         ));
     }
     let stdout = io::stdout();
+    let first = if ctx.no_local {
+        Some(
+            read_status(&ctx.socket, Instant::now() + STATUS_BUDGET)
+                .map_err(|_| ctx.local_refused())?,
+        )
+    } else {
+        None
+    };
     let result = if once || !stdout.is_terminal() {
-        let frame = read_status(&ctx.socket, Instant::now() + STATUS_BUDGET).map_or_else(
-            |_| render_offline(0, None, ctx.out_level),
-            |status| board(ctx, &status, &stdout),
-        );
+        let frame = first
+            .or_else(|| read_status(&ctx.socket, Instant::now() + STATUS_BUDGET).ok())
+            .map_or_else(
+                || render_offline(0, None, ctx.out_level),
+                |status| board(ctx, &status, &stdout),
+            );
         writeln!(stdout.lock(), "{frame}")
     } else {
-        live(ctx, interval, stdout)
+        live(ctx, interval, stdout, first)
     };
     result.map_err(|error| Failure::new(ExitCode::Internal, format!("top: {error}")))?;
     Ok(ExitCode::Success)
@@ -49,24 +59,31 @@ fn board(ctx: &Ctx, status: &StatusDoc, stdout: &io::Stdout) -> String {
     )
 }
 
-fn live(ctx: &Ctx, interval: Duration, stdout: io::Stdout) -> io::Result<()> {
+fn live(
+    ctx: &Ctx,
+    interval: Duration,
+    stdout: io::Stdout,
+    mut first: Option<Box<StatusDoc>>,
+) -> io::Result<()> {
     let mut terminal = Terminal::enter(io::stdin(), stdout)?;
     terminal.draw(&render_connecting(ctx.out_level))?;
     let started = Instant::now();
     let mut last_good = None;
     loop {
         let refresh = Instant::now();
-        let frame =
-            if let Ok(status) = read_status(&ctx.socket, refresh + interval.min(STATUS_BUDGET)) {
-                let frame = board(ctx, &status, &terminal.stdout);
-                last_good = Some((Instant::now(), status.sampled_at));
-                frame
-            } else {
-                let (since, time) = last_good.as_ref().map_or((started, None), |(since, time)| {
-                    (*since, Some(time.as_str()))
-                });
-                render_offline(since.elapsed().as_secs(), time, ctx.out_level)
-            };
+        let frame = if let Some(status) = first
+            .take()
+            .or_else(|| read_status(&ctx.socket, refresh + interval.min(STATUS_BUDGET)).ok())
+        {
+            let frame = board(ctx, &status, &terminal.stdout);
+            last_good = Some((Instant::now(), status.sampled_at));
+            frame
+        } else {
+            let (since, time) = last_good.as_ref().map_or((started, None), |(since, time)| {
+                (*since, Some(time.as_str()))
+            });
+            render_offline(since.elapsed().as_secs(), time, ctx.out_level)
+        };
         terminal.draw(&frame)?;
         if terminal.wait(refresh, interval)? {
             return Ok(());

@@ -10,10 +10,5 @@ pub fn repro(ctx: &Ctx, args: ReproArgs) -> Done {
         shard: args.shard,
         label: None,
     };
-    submit_streaming(
-        ctx,
-        request,
-        &Follow::plain(args.print_logs, args.report),
-        false,
-    )
+    submit_streaming(ctx, request, &Follow::plain(args.print_logs, args.report))
 }

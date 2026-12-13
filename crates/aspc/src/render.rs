@@ -34,7 +34,7 @@ fn unexpected(verb: &str) -> Failure {
 // Leave room in the status-bar deadline to render and write the reply.
 pub const STATUS_BUDGET: Duration = Duration::from_millis(475);
 
-pub fn status_line(ctx: &Ctx) -> ExitCode {
+pub fn status_line(ctx: &Ctx) -> Done {
     let deadline = Instant::now() + STATUS_BUDGET;
     let socket = ctx.socket.clone();
     let paths = local::Paths {
@@ -64,16 +64,18 @@ pub fn status_line(ctx: &Ctx) -> ExitCode {
                     level,
                 )
             }
-            Err(StatusError::Off) => render_line(LineInput::Off, level),
+            Err(StatusError::Off) => return,
             Err(StatusError::Skew) => render_line(LineInput::Skew, level),
         };
         let _ = send.send(line);
     });
-    let line = receive
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .unwrap_or_else(|_| render_line(LineInput::Off, level));
+    let line = match receive.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(line) => line,
+        Err(_) if ctx.no_local => return Err(ctx.local_refused()),
+        Err(_) => render_line(LineInput::Off, level),
+    };
     let _ = writeln!(io::stdout().lock(), "{line}");
-    ExitCode::Success
+    Ok(ExitCode::Success)
 }
 
 pub fn status_config(paths: &local::Paths, status: &StatusDoc) -> Option<MachineConfig> {
@@ -738,6 +740,7 @@ struct VersionDoc {
 pub fn version(ctx: &Ctx) -> Done {
     let daemon = match client::connect(&ctx.socket)? {
         Connect::Ready(conn) => Some((conn.server_version, conn.pid)),
+        Connect::Unreachable if ctx.no_local => return Err(ctx.local_refused()),
         Connect::Unreachable => None,
     };
     if ctx.json {
