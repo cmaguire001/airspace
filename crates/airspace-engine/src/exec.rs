@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write as _};
+use std::io::{self, Seek as _, Write as _};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -24,7 +24,7 @@ use rustix::pipe::{PipeFlags, pipe_with};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{elapsed, millis};
-use crate::requests::safe_component;
+use crate::requests::{MISSING_ENV, safe_component};
 use crate::{Engine, EngineError, Stdio};
 
 pub(crate) struct Job {
@@ -96,6 +96,7 @@ impl Job {
 }
 
 pub(crate) struct Finished {
+    pub(crate) reason: Option<String>,
     pub(crate) at: Timestamp,
     pub(crate) code: i32,
     pub(crate) outcome: Outcome,
@@ -140,7 +141,7 @@ pub(crate) struct Stop {
 pub(crate) struct HookProcess {
     pub(crate) running: Running,
     pub(crate) action: HookAction,
-    pub(crate) log: PathBuf,
+    output: Option<File>,
 }
 
 pub(crate) enum HookAction {
@@ -262,12 +263,9 @@ impl Engine {
             };
             let resource = resource.name.clone();
             let repo = job.spec.repo.as_deref().unwrap();
-            let decl = self.requests[&job.spec.request]
-                .gate
-                .as_ref()
-                .and_then(|gate| gate.declaration.as_ref());
-            let hook = decl
-                .and_then(|decl| decl.resources.get(&resource))
+            let gate = self.requests[&job.spec.request].gate.as_ref();
+            let hook = gate
+                .and_then(|gate| gate.resources.get(&resource))
                 .and_then(Hook::from_decl);
             let acquired = hook.as_ref().map(|hook| {
                 self.pools
@@ -328,7 +326,7 @@ impl Engine {
         let path = self.instance_path(name);
         atomic_write(
             &path,
-            &serde_json::to_vec(&(&record.repo, &record.resource, &record.teardown))?,
+            &airspace_store::record_bytes(&(&record.repo, &record.resource, &record.teardown))?,
         )?;
         self.append(LedgerRecord::InstanceCreated {
             ts: self.time.wall,
@@ -360,7 +358,10 @@ impl Engine {
             exit: process.exit.clone(),
             started: process.started,
         };
-        atomic_write(&self.setup_path(instance), &serde_json::to_vec(&record)?)?;
+        atomic_write(
+            &self.setup_path(instance),
+            &airspace_store::record_bytes(&record)?,
+        )?;
         Ok(())
     }
 
@@ -449,7 +450,7 @@ impl Engine {
         self.record_manifest(id, &launch)?;
         atomic_write(
             &dir.join(format!("{id}.launch.json")),
-            &serde_json::to_vec(&launch.record)?,
+            &airspace_store::record_bytes(&launch.record)?,
         )?;
         if let Some((threads, memory)) = leaf_settings {
             if let Some((_, decision)) = &memory {
@@ -476,7 +477,12 @@ impl Engine {
         if let Some(shard) = &job.shard {
             let request = self.requests.get_mut(&job.spec.request).unwrap();
             let gate = request.gate.as_mut().unwrap();
-            let item = shard.manifest(launch.spawn.env.clone(), launch.record.ports.clone());
+            let mut item = shard.manifest(launch.spawn.env.clone(), launch.record.ports.clone());
+            item.generated_env_only = job.spec.env.is_empty()
+                && job.hook_env.is_empty()
+                && match &shard.env {
+                    ShardEnv::Declared(values) | ShardEnv::Recorded(values) => values.is_empty(),
+                };
             if shard.kind != ShardKind::Guard {
                 if let Some(existing) = gate
                     .manifest
@@ -1021,7 +1027,12 @@ impl Engine {
             peak = peak.max(exit.max_rss_kib.saturating_mul(1024));
         }
         let (outcome, code, shard_outcome, reason) = self.classify_job(job, stop, exit, failure);
+        let missing = reason
+            .as_deref()
+            .filter(|r| *r == MISSING_ENV)
+            .map(str::to_owned);
         self.append(LedgerRecord::JobFinished {
+            reason: missing.clone(),
             ts: finished_at,
             job: id.clone(),
             outcome,
@@ -1062,6 +1073,7 @@ impl Engine {
         job.running = None;
         job.reservation = None;
         job.finished = Some(Finished {
+            reason: missing,
             at: finished_at,
             code,
             outcome,
@@ -1161,7 +1173,8 @@ impl Engine {
                     },
                 );
             }
-            let result = self.run_result(request_id, outcome, code, duration, peak);
+            let mut result = self.run_result(request_id, outcome, code, duration, peak);
+            result.reason.clone_from(&finished.reason);
             self.finish_request(request_id, RequestResult::Run(result))?;
         }
         Ok(())
@@ -1186,7 +1199,11 @@ impl Engine {
         if let Some((outcome, code, detail)) = failure {
             let shard = if outcome == Outcome::ResourceInterrupted {
                 ShardOutcome::Interrupted {
-                    kind: InterruptKind::Setup,
+                    kind: if detail == MISSING_ENV {
+                        InterruptKind::Environment
+                    } else {
+                        InterruptKind::Setup
+                    },
                     detail: detail.clone(),
                 }
             } else {
@@ -1272,7 +1289,21 @@ impl Engine {
         let dir = self.deps.state_dir.join("hooks");
         private_dir(&dir)?;
         let exit = dir.join(format!("{id}.exit.json"));
-        let log = dir.join(format!("{id}.log"));
+        let (stdio, output) = match action {
+            HookAction::Setup { .. } => {
+                let file = File::from(rustix::fs::memfd_create(
+                    "airspace-setup",
+                    rustix::fs::MemfdFlags::CLOEXEC,
+                )?);
+                let stdio = JobStdio::Handed {
+                    stdin: File::open("/dev/null")?.into(),
+                    stdout: file.try_clone()?.into(),
+                    stderr: file.try_clone()?.into(),
+                };
+                (stdio, Some(file))
+            }
+            HookAction::Teardown(_) => (JobStdio::Log(dir.join(format!("{id}.log"))), None),
+        };
         let leaf = if self.enforcement.doc.state == EnforcementState::Cgroup {
             Some(self.deps.cgroups.as_ref().unwrap().create_leaf(
                 id.as_str(),
@@ -1292,7 +1323,7 @@ impl Engine {
             command,
             cwd: cwd.to_path_buf(),
             env,
-            stdio: JobStdio::Log(log.clone()),
+            stdio,
             exit_file: exit.clone(),
             affinity: airspace_sched::affinity(&self.controls.profile, self.facts.threads),
             cgroup_procs: leaf.as_ref().map(|leaf| leaf.procs.clone()),
@@ -1312,7 +1343,7 @@ impl Engine {
                     oom_kills: 0,
                 },
                 action,
-                log,
+                output,
             }),
             Err(error) => {
                 if let Some(leaf) = leaf {
@@ -1352,9 +1383,11 @@ impl Engine {
             }
             match hook.action {
                 HookAction::Setup { job, instance } => {
+                    let mut file = hook.output.expect("setup output");
+                    file.rewind()?;
                     let output = HookOutput {
                         exit_code: exit.as_ref().and_then(|exit| exit.exit_code),
-                        stdout: fs::read_to_string(&hook.log).unwrap_or_default(),
+                        stdout: io::read_to_string(file).unwrap_or_default(),
                     };
                     let stop = process.stop.map(|stop| stop_detail(stop.reason).into());
                     self.finish_setup(&job, &instance, output, stop)?;

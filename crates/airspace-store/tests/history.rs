@@ -162,6 +162,7 @@ fn write_history_ledger(dir: &Path) {
         .append(LedgerRecord::RequestFinished {
             ts: ts("2026-12-10T13:00:00Z"),
             result: RequestResult::Run(RunResult {
+                reason: None,
                 proto: 1,
                 id: "r-1".into(),
                 outcome: Outcome::Passed,

@@ -195,7 +195,7 @@ fn delegated_controllers_create_leaf_without_memory_limits_in_shadow() {
 }
 
 #[test]
-fn queued_and_running_shards_keep_their_original_plans_after_repo_changes() {
+fn adopted_shard_finishes_but_next_step_requires_resubmission() {
     let sim = Sim::new("", None);
     sim.declaration("version = 1\n[steps.first]\nrun = 'first'\n[steps.next]\nrun = 'original-next'\nneeds = ['first']\n[gates]\ndefault = ['next']\n");
     let mut engine = sim.open();
@@ -213,14 +213,17 @@ fn queued_and_running_shards_keep_their_original_plans_after_repo_changes() {
     let events = engine.attach(id, None).unwrap();
     sim.finish(1000, 0);
     sim.tick(&mut engine, 1);
-    assert_eq!(sim.spawner.spawns()[1].command, "original-next");
-    sim.finish(1001, 0);
-    sim.tick(&mut engine, 1);
-    assert_eq!(outcome(&events), (Outcome::Passed, 0));
+    assert_eq!(sim.spawner.spawns().len(), 1);
+    assert_eq!(outcome(&events), (Outcome::ResourceInterrupted, 71));
+    assert!(
+        sim.rows("ledger.jsonl")
+            .iter()
+            .any(|row| row["rec"]["result"].to_string().contains("resubmit"))
+    );
 }
 
 #[test]
-fn lost_rerunnable_gate_shard_is_queued_again_and_non_rerunnable_finishes() {
+fn lost_shard_is_never_relaunched_from_disk() {
     for rerunnable in [false, true] {
         let sim = Sim::new("", None);
         sim.declaration(&format!("version = 1\n[steps.unit]\nrun = 'unit'\nrerunnable = {rerunnable}\n[gates]\ndefault = ['unit']\n"));
@@ -238,22 +241,8 @@ fn lost_rerunnable_gate_shard_is_queued_again_and_non_rerunnable_finishes() {
             sim.spawner.signals(),
             [] as [(u32, airspace_host::Signal); 0]
         );
-        if rerunnable {
-            assert_eq!(
-                sim.spawner
-                    .spawns()
-                    .iter()
-                    .map(|spawn| spawn.command.as_str())
-                    .collect::<Vec<_>>(),
-                ["unit", "unit"]
-            );
-            sim.finish(1001, 0);
-            sim.tick(&mut engine, 1);
-            assert_eq!(outcome(&events), (Outcome::Passed, 0));
-        } else {
-            assert_eq!(sim.spawner.spawns().len(), 1);
-            assert_eq!(outcome(&events), (Outcome::ResourceInterrupted, 71));
-        }
+        assert_eq!(sim.spawner.spawns().len(), 1);
+        assert_eq!(outcome(&events), (Outcome::ResourceInterrupted, 71));
     }
 }
 
@@ -271,10 +260,11 @@ fn restart_waits_for_running_setup_before_tearing_down_its_instance() {
     drop(engine);
 
     let mut engine = sim.open();
-    engine.attach(id, None).unwrap();
+    let events = engine.attach(id, None).unwrap();
     sim.tick(&mut engine, 1);
     assert_eq!(sim.spawner.spawns().len(), 1);
-    assert_eq!(engine.queue()[0].reason, "reconciling");
+    assert_eq!(engine.queue().len(), 0);
+    assert_eq!(outcome(&events), (Outcome::ResourceInterrupted, 71));
     sim.finish(setup.pid, 0);
     sim.tick(&mut engine, 1);
     let spawns = sim.spawner.spawns();
@@ -282,5 +272,5 @@ fn restart_waits_for_running_setup_before_tearing_down_its_instance() {
     assert_eq!(spawns[1].command, format!("drop {name}"));
     sim.finish(spawns[1].pid, 0);
     sim.tick(&mut engine, 1);
-    assert_eq!(sim.spawner.spawns()[2].command, format!("make {name}"));
+    assert_eq!(sim.spawner.spawns().len(), 2);
 }

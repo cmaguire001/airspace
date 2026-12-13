@@ -17,8 +17,10 @@ authority until the note is resolved.
 - State directory: `${AIRSPACE_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/airspace}`, mode
   0700, holding `engine.lock`, `ledger.jsonl`, `waits.jsonl`, `decisions.jsonl`,
   `utilisation.jsonl`, `estimates.json`, `dashboard.token` (0600, only once minted) and
-  `runs/<request-id>/` (shard logs, exit files, and `manifest.json`: every shard's units, rendered
-  environment, port blocks and seed, which `aspc repro` reads).
+  `runs/<request-id>/` (shard logs, exit files, the plan and a manifest of units, ports and seeds).
+- The engine keeps launch environments in memory. No variable names or values from submissions,
+  step templates or setup output are saved as environment data. Command arguments and job logs
+  are recorded verbatim. Older records are not rewritten.
 - Socket: `${AIRSPACE_SOCKET:-$XDG_RUNTIME_DIR/airspace/aspc.sock}`; when `XDG_RUNTIME_DIR` is unset,
   `/run/user/<uid>/airspace/aspc.sock`. The directory is 0700 and owned by the user; the socket is
   0600; the server rejects a peer whose SO_PEERCRED (the kernel-reported user ID of the connecting
@@ -74,7 +76,7 @@ RFC 3339 timestamp.
 | config | `aspc config set KEY VALUE` | Sets one dotted machine.toml key (for example `profiles.gaming.max_threads 12`), keeping comments; refuses a value that fails validation. |
 | dashboard | `aspc dashboard token [--rotate]` | Prints the dashboard write token, minting it when absent; `--rotate` replaces it. |
 | top | `aspc top [--interval DUR] [--once]` | Live board of host use, running and queued work, redrawn every `--interval` (1 s); `--once`, or stdout not a terminal, prints one frame. `q` or Ctrl-C quits. |
-| repro | `aspc repro ID --shard N [--step S] [--report FILE]` | Re-runs one shard of gate ID alone with the same units, environment, port blocks and seed; output and exit codes as `gate`. |
+| repro | `aspc repro ID --shard N [--step S] [--report FILE]` | Re-runs one shard with its units, port blocks and seed. A shard with custom environment inputs requires the original engine to still hold them. Otherwise resubmit the gate. |
 | report | `aspc report [--days N]` | Summary of the last N days (7): gates, hourly thread use, held windows, waiting added per day, slowest units, memory-model decisions. Reads the state directory directly, so it works with no daemon. |
 | doctor | `aspc doctor` | Runs the checks listed under Doctor and exits 1 if any check fails. |
 | hook | `aspc hook pre-tool-use` | Claude Code PreToolUse hook body (see Plugin). |
@@ -89,12 +91,20 @@ unreachable, `aspc run` runs CMD directly and unmanaged with a one-line stderr n
 exits 69 instead.
 
 `--fail-fast`: if the request cannot start at once, print its id and exit 75. The request stays
-queued and durable: a gate keeps running in the daemon when admitted and its result is kept for
+queued in that engine. A gate keeps running in the daemon when admitted and its result is kept for
 `result_retention` (24 h) for `aspc attach ID`; a `run` request becomes ready when admitted and
 waits `ready_hold` (2 min) for `aspc attach ID` to supply stdio before it expires with reason
 `not_attached`. Without `--fail-fast` the caller waits. A waiting caller whose connection drops
 (for example killed by its own timeout) leaves its request detached; a detached waiting request not
 re-attached within `client_grace` (30 s) is cancelled.
+
+After an engine restart, adopted jobs finish normally. Work that would require a fresh launch
+(including queued or ready runs, later gate steps, retries and remaining prove runs) ends with a
+reason asking the caller to resubmit. A run reports `error` (70) with an optional `reason` field.
+A gate records an `environment` resource interruption (71 when no test failed). An interrupted
+prove leaves the serial entry unchanged. Attach returns the recorded result. Resubmit with a
+fresh id. A later in-process invocation also counts as a restart. Repro can reconstruct a
+shard that used only scheduler-generated variables.
 
 With no daemon reachable: `profile`, `config set`, `dashboard token` and the `serial` edits act on
 the files directly (machine.toml, the state directory, `airspace.serial.toml`) and say so in one
@@ -214,7 +224,7 @@ full log of each failed shard follows on stderr under a line
 - Events (each carries `"id"`): `queued {position, of, reason, detail}`, `started {job, pid}`,
   `shard {step, shard, of, state, units, log, duration_ms?, exit_code?, reason?}` with state one of
   `queued|provisioning|running|passed|failed|interrupted|retrying|guard`, `preempted {reason}`,
-  and the terminal events `run_finished {outcome, exit_code, waited_ms, wall_ms, peak_bytes}` and
+  and the terminal events `run_finished {outcome, exit_code, waited_ms, wall_ms, peak_bytes, reason?}` and
   `gate_finished {result}` where `result` is the `gate_result` object above.
 - `status` object: `{"type":"status","server_version","proto","mode","enforcement":{"state":"advisory|cgroup","reason"},
   "memory_model":"shadow|enforce","pressure":"open|paused|stopping",

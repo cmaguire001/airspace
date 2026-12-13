@@ -349,6 +349,8 @@ pub enum Response {
     },
     RunFinished {
         id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
         outcome: Outcome,
         exit_code: i32,
         waited_ms: u64,
@@ -504,6 +506,8 @@ pub enum NeedKind {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename = "run_result")]
 pub struct RunResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     pub proto: u32,
     pub id: String,
     pub outcome: Outcome,

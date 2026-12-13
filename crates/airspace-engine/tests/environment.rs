@@ -1,0 +1,164 @@
+mod sim_support;
+
+use std::fs;
+use std::path::Path;
+
+use airspace_proto::{Guard, Outcome, Request};
+use sim_support::{Sim, outcome};
+
+const VARIABLES: [(&str, &str); 2] = [
+    ("SERVICE_API_TOKEN", "private-credential-729"),
+    ("FAVOURITE_TREE", "sequoia-493"),
+];
+
+fn check_files(dir: &Path) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            check_files(&path);
+        } else {
+            let bytes = fs::read(&path).unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            for needle in VARIABLES
+                .into_iter()
+                .flat_map(|(k, v)| [k, v])
+                .chain(["private-template-331"])
+            {
+                assert!(!text.contains(needle), "{needle} in {}", path.display());
+            }
+        }
+    }
+}
+
+#[test]
+fn run_environment_reaches_only_the_child() {
+    let sim = Sim::new("", None);
+    let mut engine = sim.open();
+    let mut request = sim.run(1, 1, false, true);
+    let Request::SubmitRun { env, .. } = &mut request else {
+        unreachable!()
+    };
+    for (key, value) in VARIABLES {
+        env.insert(key.into(), value.into());
+    }
+    let id = engine.submit_run(request, sim.stdio()).unwrap();
+    let events = engine.attach(id, None).unwrap();
+    sim.tick(&mut engine, 1);
+    let spawn = &sim.spawner.spawns()[0];
+    for (key, value) in VARIABLES {
+        assert_eq!(spawn.env[key], value);
+    }
+    sim.finish(spawn.pid, 0);
+    sim.tick(&mut engine, 1);
+    assert_eq!(outcome(&events), (Outcome::Passed, 0));
+    check_files(&sim.state);
+}
+
+#[test]
+fn gate_and_repro_keep_inputs_only_in_memory() {
+    let sim = Sim::new("", None);
+    sim.declaration("version = 1\n[steps.unit]\nrun = 'true'\nenv = { EXTRA = 'private-template-331' }\n[gates]\ndefault = ['unit']\n");
+    let mut engine = sim.open();
+    let mut request = sim.gate(Guard::Off);
+    let Request::SubmitGate { env, .. } = &mut request else {
+        unreachable!()
+    };
+    for (key, value) in VARIABLES {
+        env.insert(key.into(), value.into());
+    }
+    let id = engine.submit_gate(request).unwrap();
+    let repro = Request::SubmitRepro {
+        id: id.to_string(),
+        step: None,
+        shard: 1,
+        label: None,
+    };
+    for original in [true, false] {
+        let current = if original {
+            id.clone()
+        } else {
+            engine.submit_repro(repro.clone()).unwrap()
+        };
+        let events = engine.attach(current, None).unwrap();
+        sim.tick(&mut engine, 1);
+        let spawn = sim.spawner.spawns().pop().unwrap();
+        for (key, value) in VARIABLES {
+            assert_eq!(spawn.env[key], value);
+        }
+        assert_eq!(spawn.env["EXTRA"], "private-template-331");
+        sim.finish(spawn.pid, 0);
+        sim.tick(&mut engine, 1);
+        assert_eq!(outcome(&events), (Outcome::Passed, 0));
+        check_files(&sim.state);
+    }
+    drop(engine);
+    let error = sim.open().submit_repro(repro).unwrap_err().to_string();
+    assert!(
+        error.contains("environment") && error.contains("resubmit"),
+        "{error}"
+    );
+}
+
+#[test]
+fn queued_run_cannot_be_revived_by_attach_after_restart() {
+    let sim = Sim::new("", None);
+    let mut engine = sim.open();
+    let (id, _) = sim.submit_run(&mut engine, 1, 1);
+    drop(engine);
+    for _ in 0..2 {
+        let mut engine = sim.open();
+        let events = engine.attach(id.clone(), Some(sim.stdio())).unwrap();
+        sim.tick(&mut engine, 31_000);
+        assert_eq!(sim.spawner.spawns().len(), 0);
+        assert_eq!(outcome(&events), (Outcome::Error, 70));
+        assert!(sim.rows("ledger.jsonl").iter().any(|row| {
+            row["rec"]["result"]["reason"]
+                .as_str()
+                .is_some_and(|s| s.contains("environment") && s.contains("resubmit"))
+        }));
+    }
+}
+
+#[test]
+fn interrupted_prove_does_not_change_serial_evidence() {
+    let sim = Sim::new("", None);
+    sim.declaration("version = 1\n[steps.unit]\nrun = 'true'\nunits = ['*.case']\nenv = { EXTRA = 'private-template-331' }\n[gates]\ndefault = ['unit']\n");
+    fs::write(sim.repo.join("one.case"), "").unwrap();
+    let repo = sim.repo.display().to_string();
+    let mut engine = sim.open();
+    sim_support::control(
+        &mut engine,
+        Request::SerialAdd {
+            repo: repo.clone(),
+            step: "unit".into(),
+            unit: "one.case".into(),
+            reason: "interference".into(),
+            evidence: None,
+            note: None,
+        },
+    );
+    let serial = sim.repo.join("airspace.serial.toml");
+    let original = fs::read(&serial).unwrap();
+    let id = engine
+        .submit_prove(Request::SerialProve {
+            repo,
+            step: "unit".into(),
+            unit: "one.case".into(),
+            runs: 2,
+            seed: Some(13),
+            label: None,
+            client: None,
+        })
+        .unwrap();
+    sim.tick(&mut engine, 1);
+    assert_eq!(sim.spawner.spawns()[0].env["EXTRA"], "private-template-331");
+    check_files(&sim.state);
+    drop(engine);
+    let mut engine = sim.open();
+    let events = engine.attach(id, None).unwrap();
+    sim.finish(1000, 0);
+    sim.tick(&mut engine, 1);
+    assert_eq!(outcome(&events), (Outcome::ResourceInterrupted, 71));
+    assert_eq!(fs::read(serial).unwrap(), original);
+    assert_eq!(sim.spawner.spawns().len(), 1);
+}

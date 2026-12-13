@@ -73,6 +73,8 @@ pub struct ManifestShard {
     pub of: u32,
     pub units: Vec<String>,
     pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub generated_env_only: bool,
     pub port_blocks: BTreeMap<String, u16>,
     pub threads: ThreadRange,
     pub seed: u64,

@@ -416,6 +416,7 @@ pub fn follow(ctx: &Ctx, stream: &mut Stream<'_>, options: &Follow) -> Done {
             }
             Response::RunFinished {
                 id,
+                reason,
                 outcome,
                 exit_code,
                 waited_ms,
@@ -423,6 +424,7 @@ pub fn follow(ctx: &Ctx, stream: &mut Stream<'_>, options: &Follow) -> Done {
                 peak_bytes,
             } => {
                 let result = RunResult {
+                    reason,
                     proto: PROTOCOL,
                     id,
                     outcome,
@@ -471,6 +473,9 @@ fn announce_seeds(stream: &mut Stream<'_>, id: &str, runs: u32, seed: Option<u64
 }
 
 fn finish_run(result: &RunResult, report: Option<&Path>) -> Done {
+    if let Some(reason) = &result.reason {
+        eprintln!("aspc: {reason}");
+    }
     if let Some(path) = report {
         write_report(path, result)?;
     }
@@ -528,6 +533,13 @@ fn finish_gate(
         for guard in &step.guard {
             eprintln!("{}", render_guard(&result.id, guard, ctx.err_level));
         }
+    }
+    if let Some(missing) = result
+        .resource_interruptions
+        .iter()
+        .find(|item| item.kind == "environment")
+    {
+        eprintln!("aspc: {}", missing.detail);
     }
     print_logs(&result, options.print_logs);
     if let Some(line) = render_progress(
@@ -959,6 +971,7 @@ fn run_direct(command: &[String], report: Option<&Path>) -> Done {
         .or_else(|| status.signal().map(|signal| 128 + signal))
         .unwrap_or(1);
     let result = RunResult {
+        reason: None,
         proto: PROTOCOL,
         id: WallIds.request_id(RequestKind::Run).to_string(),
         outcome: if exit_code == 0 {

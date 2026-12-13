@@ -770,3 +770,25 @@ fn status_human_lists_the_repos_serial_entries() {
     assert!(text.contains("■ second pkg/x  since 2026-12-10"), "{text}");
     assert!(text.contains("· desk"), "{text}");
 }
+
+#[test]
+fn setup_environment_is_delivered_without_a_disk_copy() {
+    let env = Env::new("");
+    env.declare("version = 1\n[resources.db]\nsetup = 'sh setup'\n[steps.unit]\nuses = ['db']\nrun = 'sh verify'\n[gates]\ndefault = ['unit']\n");
+    fs::write(
+        env.repo.join("setup"),
+        "echo HOOK_TOKEN=hook-secret-824\necho TREE=maple-342\n",
+    )
+    .unwrap();
+    fs::write(
+        env.repo.join("verify"),
+        "test \"$HOOK_TOKEN\" = hook-secret-824 && test \"$TREE\" = maple-342",
+    )
+    .unwrap();
+    let output = env.aspc(&["gate"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    for entry in fs::read_dir(env.path("state/hooks")).unwrap() {
+        let data = fs::read_to_string(entry.unwrap().path()).unwrap();
+        assert!(!data.contains("hook-secret-824") && !data.contains("maple-342"));
+    }
+}

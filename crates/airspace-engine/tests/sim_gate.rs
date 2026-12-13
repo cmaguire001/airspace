@@ -253,6 +253,7 @@ default = ["unit"]
     let first_events = engine.attach(first.clone(), None).unwrap();
     let second = engine.submit_gate(sim.gate(Guard::Off)).unwrap();
     let second_events = engine.attach(second.clone(), None).unwrap();
+    sim.spawner.set_next_stdout("RESOURCE_DSN=lease\n");
     sim.tick(&mut engine, 1);
     let setup = &sim.spawner.spawns()[0];
     let name = setup.command.strip_prefix("make-db ").unwrap();
@@ -268,19 +269,6 @@ default = ["unit"]
         ),
         (second.as_str(), "resource:db")
     );
-    fs::write(
-        setup.exit_file.with_file_name(format!(
-            "{}.log",
-            setup
-                .exit_file
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .trim_end_matches(".exit.json")
-        )),
-        "RESOURCE_DSN=lease\n",
-    )
-    .unwrap();
     sim.finish(setup.pid, 0);
     sim.tick(&mut engine, 1);
     let shard = &sim.spawner.spawns()[1];
@@ -309,21 +297,10 @@ fn refused_setup_interrupts_only_its_shard_and_waits_for_teardown() {
     let first_events = engine.attach(first, None).unwrap();
     let next = engine.submit_gate(sim.gate(Guard::Off)).unwrap();
     let next_events = engine.attach(next.clone(), None).unwrap();
+    sim.spawner.set_next_stdout("AIRSPACE_RESERVED=bad\n");
     sim.tick(&mut engine, 1);
     let setup = &sim.spawner.spawns()[0];
     let name = setup.command.strip_prefix("make ").unwrap();
-    let basename = setup
-        .exit_file
-        .file_name()
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .trim_end_matches(".exit.json");
-    fs::write(
-        setup.exit_file.with_file_name(format!("{basename}.log")),
-        "AIRSPACE_RESERVED=bad\n",
-    )
-    .unwrap();
     sim.finish(setup.pid, 0);
     sim.tick(&mut engine, 1);
     assert_eq!(outcome(&first_events), (Outcome::ResourceInterrupted, 71));
