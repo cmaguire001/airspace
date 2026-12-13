@@ -265,20 +265,26 @@ fn the_daemon_serves_the_dashboard_and_applies_a_tokened_write() {
         addrs.iter().map(SocketAddr::port).collect()
     );
 
-    for addr in &addrs {
-        let page = http(*addr, "GET / HTTP/1.1", "");
-        assert_eq!(page.status, 200, "{addr}");
-        assert!(page.body.contains(&host_name()), "{addr}");
-    }
-
     let refused = hold_starts(addrs[0], None);
     assert_eq!(refused.status, 401, "{}", refused.body);
     assert!(fixture.status().contains(r#""holds":{"starts":null"#));
 
     let output = fixture.aspc(&["dashboard", "token"]);
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(output.status.code(), Some(0));
     let token = String::from_utf8(output.stdout).unwrap().trim().to_owned();
     assert_eq!(token.len(), 64);
+
+    for addr in &addrs {
+        let page = http(*addr, "GET / HTTP/1.1", "");
+        assert_eq!(page.status, 401, "{addr}");
+        let page = http(
+            *addr,
+            &format!("GET / HTTP/1.1\r\nAuthorization: Bearer {token}"),
+            "",
+        );
+        assert_eq!(page.status, 200, "{addr}");
+        assert!(page.body.contains(&host_name()), "{addr}");
+    }
 
     let held = hold_starts(addrs[0], Some(&token));
     assert_eq!(held.status, 200, "{}", held.body);

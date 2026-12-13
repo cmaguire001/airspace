@@ -19,8 +19,6 @@ pub fn document(page: &Page, snapshot: &Snapshot, ctx: &Ctx) -> Html {
     let offline = states::offline_banner(ctx, snapshot.status.sampled_at.parse().ok(), true);
     let mut body = format!(
         r#"<header class="bar">{}{tabs}</header>{offline}
-        <section class="access" aria-label="View only">{KEY}<div><strong>View only</strong>
-        <form class="tok" data-unlock><input type="password" aria-label="Token" placeholder="aspc dashboard token" required pattern="[a-f0-9]{{64}}" autocomplete="off" spellcheck="false"><button type="submit">Unlock</button></form></div></section>
         <main class="body" data-live>"#,
         reading.html,
     );
@@ -33,6 +31,21 @@ pub fn document(page: &Page, snapshot: &Snapshot, ctx: &Ctx) -> Html {
         r#"</main><footer class="echo"><code data-echo data-default="{command}">{command}</code><span class="hint"><kbd>c</kbd>copy</span></footer><div class="toasts" data-toasts role="status"></div>"#,
     );
     wrap(&page.title, &Html::raw(body))
+}
+
+pub fn login(refused: bool) -> Html {
+    let label = if refused {
+        "Token refused"
+    } else {
+        "Dashboard token"
+    };
+    wrap(
+        "Sign in",
+        &Html::raw(format!(
+            r#"<main class="access">{KEY}<div><strong>{label}</strong>
+            <form class="tok" method="post" action="/login"><input type="password" name="token" aria-label="Token" placeholder="aspc dashboard token" required pattern="[a-f0-9]{{64}}" autocomplete="off" spellcheck="false"><button type="submit">Unlock</button></form></div></main>"#,
+        )),
+    )
 }
 
 fn default_command(tab: Tab) -> &'static str {
@@ -178,7 +191,7 @@ fn shell_word(value: &str) -> String {
 
 pub(super) fn wrap(title: &str, body: &Html) -> Html {
     Html::raw(format!(
-        r#"<!doctype html><html lang="en" class="as view-only"><head><meta charset="utf-8">
+        r#"<!doctype html><html lang="en" class="as"><head><meta charset="utf-8">
          <meta name="viewport" content="width=device-width, initial-scale=1">
          <title>{}</title><link rel="stylesheet" href="/assets/app.css">
          <link rel="icon" href="/favicon.svg"><link rel="apple-touch-icon" href="/apple-touch-icon.png">

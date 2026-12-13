@@ -91,7 +91,7 @@ running a command directly. The state directory stays unchanged. Local-only comm
 | release | `aspc release starts` / `aspc release threads NAME` | Ends a hold early. |
 | limit | `aspc limit ID --threads N or none` | Caps the threads a gate's running shards may hold together; `none` clears it. Running shards are never stopped. |
 | config | `aspc config set KEY VALUE` | Sets one dotted machine.toml key (for example `profiles.gaming.max_threads 12`), keeping comments; refuses a value that fails validation. |
-| dashboard | `aspc dashboard token [--rotate]` | Prints the dashboard write token, minting it when absent; `--rotate` replaces it. |
+| dashboard | `aspc dashboard token [--rotate]` | Prints the dashboard token, minting it when absent; `--rotate` replaces it. |
 | top | `aspc top [--interval DUR] [--once]` | Live board of host use, running and queued work, redrawn every `--interval` (1 s); `--once`, or stdout not a terminal, prints one frame. `q` or Ctrl-C quits. |
 | repro | `aspc repro ID --shard N [--step S] [--report FILE]` | Re-runs one shard with its units, port blocks and seed. A shard with custom environment inputs requires the original engine to still hold them. Otherwise resubmit the gate. |
 | report | `aspc report [--days N]` | Summary of the last N days (7): gates, hourly thread use, held windows, waiting added per day, slowest units, memory-model decisions. Reads the state directory directly, so it works with no daemon. |
@@ -545,10 +545,12 @@ note     = "A parallel-only failure may be a real race in product code, not only
   dashboard has no other write path. A control write answers `applied` and appends a ledger record
   naming the caller (`local` or `remote`).
 - Callers: a Unix-socket peer with the daemon's uid is `local`. The dashboard's HTTP front end
-  forwards each request through `airspace_server::dispatch` as `remote`, with the token it received
-  (if any).
-- Remote reads (`status`, `queue`, `why`, `doctor`, `profile_list`, `serial_list`, `gate_detail`,
-  `log`, `history`) need no token.
+  uses `airspace_server::dispatch` as `remote` and forwards the dashboard token with writes.
+- Dashboard pages, log downloads, and event streams require the dashboard token. Browsers submit it
+  at the sign-in form and receive a host-only session cookie with `HttpOnly` and `SameSite=Strict`.
+  HTTP clients can use `Authorization: Bearer <token>`. Socket reads still follow the peer UID rule.
+- HTTP requests accept the loopback names at the listen port and the configured LAN address when
+  enabled. Browser writes require the origin of the trusted request authority.
 - Remote writes (`cancel`, `limit`, `hold_starts`, `release_starts`, `hold_threads`,
   `release_threads`, `profile_use`, `serial_add`, `serial_remove`, `serial_dismiss`, `serial_prove`,
   `config_set`) need a token equal to the token file's current content, compared in constant time;

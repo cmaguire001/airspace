@@ -199,11 +199,16 @@ fn a_missing_reply_times_out_at_five_seconds() {
 fn a_dispatch_that_has_not_returned_times_out_at_five_seconds() {
     let (reply_tx, reply_rx) = mpsc::channel();
     let backend = script_after_status(Reply::WaitBeforeDispatchReturns(reply_rx));
-    let mut conn = connect(run(&backend));
+    let addr = run(&backend);
+    let mut conn = connect(addr);
     conn.set_read_timeout(Some(Duration::from_secs(7))).unwrap();
     let start = Instant::now();
-    conn.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
-        .unwrap();
+    write!(
+        conn,
+        "GET / HTTP/1.1\r\nHost: {addr}\r\n{}\r\n\r\n",
+        support::TEST_AUTH
+    )
+    .unwrap();
     backend.wait_for_calls(2);
     assert_eq!(
         conn.peek(&mut [0])
@@ -238,9 +243,14 @@ fn sends_no_partial_page_while_either_read_is_pending() {
         (Request::Status {}, Reply::Wait(status_rx)),
         (Request::ProfileList {}, Reply::Wait(profiles_rx)),
     ]);
-    let mut conn = connect(run(&backend));
-    conn.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
-        .unwrap();
+    let addr = run(&backend);
+    let mut conn = connect(addr);
+    write!(
+        conn,
+        "GET / HTTP/1.1\r\nHost: {addr}\r\n{}\r\n\r\n",
+        support::TEST_AUTH
+    )
+    .unwrap();
     conn.set_read_timeout(Some(Duration::from_millis(120)))
         .unwrap();
     let assert_no_bytes = |conn: &std::net::TcpStream| {
@@ -450,9 +460,14 @@ fn the_connection_limit_is_shared_by_both_listeners_and_recovers() {
 
     let clients: Vec<_> = (0..64)
         .map(|index| {
-            let mut conn = connect(running.bound[index % 2]);
-            conn.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
-                .unwrap();
+            let addr = running.bound[index % 2];
+            let mut conn = connect(addr);
+            write!(
+                conn,
+                "GET / HTTP/1.1\r\nHost: {addr}\r\n{}\r\n\r\n",
+                support::TEST_AUTH
+            )
+            .unwrap();
             conn
         })
         .collect();
@@ -497,8 +512,53 @@ fn bind_error_reports_the_first_occupied_address() {
                 assert_eq!(addr, occupied);
                 assert_eq!(source.kind(), std::io::ErrorKind::AddrInUse);
             }
-            Ok(_) => panic!("an occupied listener was accepted"),
+            other => panic!("expected a bind error, got {other:?}"),
         }
         backend.assert_calls(&[]);
     }
+}
+
+#[test]
+fn listener_thread_allocation_failure_returns_an_error() {
+    use rustix::process::{Resource, getrlimit, setrlimit};
+    use std::process::Command;
+
+    const CHILD: &str = "AIRSPACE_TEST_LISTENER_NPROC";
+    if std::env::var_os(CHILD).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "listener_thread_allocation_failure_returns_an_error",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let mut limit = getrlimit(Resource::Nproc);
+    limit.current = Some(0);
+    setrlimit(Resource::Nproc, limit).unwrap();
+    if std::thread::Builder::new().spawn(|| {}).is_ok() {
+        eprintln!("RLIMIT_NPROC is not enforced for this process");
+        return;
+    }
+
+    let mut config = support::config();
+    let listener = TcpListener::bind(config.listen).unwrap();
+    config.listen = listener.local_addr().unwrap();
+    let address = config.listen;
+    drop(listener);
+    assert!(matches!(
+        serve(config, ScriptedBackend::default()),
+        Err(WebError::Start(_))
+    ));
+    assert!(TcpListener::bind(address).is_ok());
 }

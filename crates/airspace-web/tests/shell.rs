@@ -74,11 +74,11 @@ fn every_tab_marks_only_its_own_link_and_keeps_the_shell() {
 }
 
 #[test]
-fn view_only_document_has_unlock_and_embedded_asset_links() {
-    let html = shell::document(&page(Tab::Now), &snapshot(), &ctx()).to_string();
-    assert!(html.starts_with(r#"<!doctype html><html lang="en" class="as view-only">"#));
+fn login_document_has_unlock_and_embedded_asset_links() {
+    let html = shell::login(false).to_string();
+    assert!(html.starts_with(r#"<!doctype html><html lang="en" class="as">"#));
     assert!(html.contains(r#"aria-label="Token" placeholder="aspc dashboard token""#));
-    assert!(html.contains("data-unlock"));
+    assert!(html.contains(r#"method="post" action="/login""#));
     assert!(html.contains(">Unlock</button>"));
     for url in [
         "/assets/app.css",
@@ -276,6 +276,7 @@ fn browser_controls_and_contact_transitions() {
 
 const BROWSER_SETUP: &str = r"
 const sent = [], timers = [], copies = [];
+localStorage.setItem('airspace.token', 'old-browser-token');
 let feed, reply, tick, now = Date.parse('2026-12-11T20:52:19Z');
 Date.now = () => now;
 class TestFeed extends EventTarget {
@@ -288,10 +289,9 @@ window.setInterval = callback => { tick = callback; };
 window.setTimeout = (callback, delay) => { timers.push({callback, delay}); };
 Object.defineProperty(navigator, 'clipboard', {value: {writeText: async text => { copies.push(text); }}});
 window.fetch = (url, options) => {
-  sent.push([url, options.method, options.headers.Authorization, options.headers['Content-Type'], JSON.parse(options.body)]);
+  sent.push([url, options.method, options.headers['Content-Type'], JSON.parse(options.body)]);
   return typeof reply === 'number' ? Promise.resolve({status: reply, ok: reply < 300, json: async () => ({})}) : reply;
 };
-localStorage.clear();
 ";
 
 const BROWSER_CASES: &str = r#"
@@ -303,14 +303,10 @@ window.addEventListener("load", () => (async () => {
   };
   const submit = form => form.dispatchEvent(new SubmitEvent('submit', {bubbles: true, cancelable: true, submitter: form.querySelector('button[type=submit]')}));
   const flush = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
-  const token = 'a'.repeat(64), bearer = 'Bearer ' + token;
-  const tokenField = find('[aria-label=Token]');
-  const unlock = value => { tokenField.value = value; submit(find('[data-unlock]')); };
-  const viewOnly = () => root.classList.contains('view-only');
   const sample = '2026-12-11T20:52:05Z';
   const region = (html, id = 'example') => feed.send('regions', {sampled_at: sample, regions: [{id, html}]});
   const settler = () => region('<section data-region="unchanged"></section>', 'unchanged');
-  const assertPost = (op, body) => check(sent.at(-1), ['/api/' + op, 'POST', bearer, 'application/json', body], op);
+  const assertPost = (op, body) => check(sent.at(-1), ['/api/' + op, 'POST', 'application/json', body], op);
   const toast = text => {
     const item = [...find('[data-toasts]').children].find(el => el.textContent.includes(text));
     check(item?.textContent.includes(text), true, text);
@@ -320,6 +316,7 @@ window.addEventListener("load", () => (async () => {
     check(item.isConnected, false, 'toast removed');
   };
 
+  check(localStorage.getItem('airspace.token'), null, 'old browser token removed');
   const url = new URL(feed.url, 'http://localhost');
   check(url.pathname, '/events', 'event endpoint');
   check(url.searchParams.get('view'), location.pathname, 'rendered view subscription');
@@ -331,13 +328,6 @@ window.addEventListener("load", () => (async () => {
   check(getComputedStyle(find('.tabs')).order, '3', 'phone moves tabs to their own row');
   root.style.removeProperty('inline-size');
   const hold = find('[role=switch]');
-  check(getComputedStyle(hold).pointerEvents, 'none', 'view-only switch is inert');
-  for (const invalid of ['', 'a'.repeat(63), 'a'.repeat(65), 'A'.repeat(64), 'g'.repeat(64)]) {
-    unlock(invalid);
-    check([viewOnly(), localStorage.getItem('airspace.token')], [true, null], 'invalid token stays locked');
-  }
-  unlock(token);
-  check([viewOnly(), localStorage.getItem('airspace.token')], [false, token], 'valid token persisted');
   hold.dispatchEvent(new MouseEvent('mouseover', {bubbles: true}));
   check(find('[data-echo]').textContent, 'aspc hold starts', 'hover echo');
   hold.focus();
@@ -458,17 +448,6 @@ window.addEventListener("load", () => (async () => {
   cancel.click();
   await flush();
   toast('Invalid duration');
-  check([viewOnly(), localStorage.getItem('airspace.token')], [false, token], 'other refusals keep bearer token');
-  settler();
-  for (const status of [401, 403]) {
-    reply = status;
-    cancel.click();
-    await flush();
-    check([viewOnly(), localStorage.getItem('airspace.token'), tokenField.placeholder, tokenField.getAttribute('aria-invalid')],
-      [true, null, 'Token refused', 'true'], 'authentication refusal ' + status);
-    settler();
-    unlock(token);
-  }
   root.dataset.verified = 'pass';
 })().catch(error => { document.documentElement.dataset.verified = error.message; }));
 "#;

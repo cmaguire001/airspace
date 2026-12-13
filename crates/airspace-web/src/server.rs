@@ -2,8 +2,8 @@ use std::fmt;
 use std::io;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -30,11 +30,13 @@ pub struct WebRunning {
 #[derive(Debug)]
 pub enum WebError {
     Bind { addr: SocketAddr, source: io::Error },
+    Start(io::Error),
 }
 
 impl fmt::Display for WebError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Start(source) => write!(formatter, "start dashboard listener: {source}"),
             Self::Bind { addr, source } => write!(formatter, "bind dashboard on {addr}: {source}"),
         }
     }
@@ -43,7 +45,7 @@ impl fmt::Display for WebError {
 impl std::error::Error for WebError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Bind { source, .. } => Some(source),
+            Self::Bind { source, .. } | Self::Start(source) => Some(source),
         }
     }
 }
@@ -52,6 +54,7 @@ struct Server {
     backend: Arc<dyn Backend>,
     config: WebConfig,
     reach: Reach,
+    authorities: Vec<String>,
     limits: Limits,
     connections: AtomicUsize,
 }
@@ -66,7 +69,15 @@ pub fn serve(config: WebConfig, backend: impl Backend) -> Result<WebRunning, Web
         listeners.push(listener);
     }
 
+    let port = bound[0].port();
+    let mut authorities = vec![
+        format!("127.0.0.1:{port}"),
+        format!("localhost:{port}"),
+        format!("[::1]:{port}"),
+    ];
+    authorities.extend(bound.iter().skip(1).map(ToString::to_string));
     let server = Arc::new(Server {
+        authorities,
         backend: Arc::new(backend),
         reach: Reach {
             bound: bound.clone(),
@@ -76,9 +87,34 @@ pub fn serve(config: WebConfig, backend: impl Backend) -> Result<WebRunning, Web
         limits: Limits::default(),
         connections: AtomicUsize::new(0),
     });
+    let mut ready = Vec::new();
+    let mut accepting = Vec::new();
     for listener in listeners {
         let server = server.clone();
-        thread::spawn(move || accept_loop(&listener, &server));
+        let (start, started) = mpsc::channel();
+        let result = thread::Builder::new()
+            .name("airspace-http-accept".into())
+            .spawn(move || {
+                if started.recv().is_ok() {
+                    accept_loop(&listener, &server);
+                }
+            });
+        match result {
+            Ok(thread) => {
+                ready.push(start);
+                accepting.push(thread);
+            }
+            Err(error) => {
+                drop(ready);
+                for thread in accepting {
+                    let _ = thread.join();
+                }
+                return Err(WebError::Start(error));
+            }
+        }
+    }
+    for start in ready {
+        let _ = start.send(());
     }
     Ok(WebRunning { bound })
 }
@@ -157,7 +193,13 @@ fn accept_loop(listener: &TcpListener, server: &Arc<Server>) {
 
 fn handle(mut stream: TcpStream, server: &Server) {
     let response = match read_request(&mut stream, &server.limits) {
-        Ok(request) => route(request, &server.backend, &server.config, &server.reach),
+        Ok(request) => route(
+            request,
+            &server.backend,
+            &server.config,
+            &server.reach,
+            &server.authorities,
+        ),
         Err(error) => Response::text(error.status(), error.to_string()),
     };
     if response.write_to(&mut stream).is_ok() {

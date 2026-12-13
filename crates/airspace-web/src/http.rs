@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
@@ -11,7 +11,7 @@ const SECURITY_HEADERS: &str = concat!(
     "style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; ",
     "connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'\r\n",
     "X-Content-Type-Options: nosniff\r\n",
-    "Referrer-Policy: no-referrer\r\n",
+    "Referrer-Policy: same-origin\r\n",
     "X-Frame-Options: DENY\r\n",
 );
 const MAX_HEADER_FIELDS: usize = 64;
@@ -190,6 +190,12 @@ fn request_head(parsed: &httparse::Request<'_, '_>) -> Result<Request, HttpError
         return Err(HttpError::BadRequest);
     }
 
+    if single_header(parsed.headers, "origin")?
+        .is_some_and(|origin| std::str::from_utf8(origin).is_err())
+    {
+        return Err(HttpError::BadRequest);
+    }
+
     let target = parsed.path.ok_or(HttpError::BadRequest)?;
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let path = decode(path, false)?;
@@ -259,6 +265,7 @@ pub struct Response<'a> {
     content_type: &'static str,
     cache_control: &'static str,
     location: Option<String>,
+    set_cookie: Option<String>,
     body: Body<'a>,
 }
 
@@ -294,6 +301,7 @@ impl<'a> Response<'a> {
             content_type,
             cache_control: "no-store",
             location: None,
+            set_cookie: None,
             body: Body::Bytes(body.into()),
         }
     }
@@ -305,6 +313,14 @@ impl<'a> Response<'a> {
         Self {
             location: Some(location),
             ..Self::text(302, Vec::new())
+        }
+    }
+
+    pub(crate) fn login(cookie: String) -> Self {
+        Self {
+            location: Some("/".into()),
+            set_cookie: Some(cookie),
+            ..Self::text(303, Vec::new())
         }
     }
 
@@ -349,8 +365,11 @@ impl<'a> Response<'a> {
             self.cache_control,
         );
         if let Some(location) = self.location {
-            use std::fmt::Write as _;
             let _ = write!(head, "Location: {location}\r\n");
+        }
+
+        if let Some(cookie) = self.set_cookie {
+            let _ = write!(head, "Set-Cookie: {cookie}\r\n");
         }
 
         match self.body {
@@ -412,6 +431,7 @@ fn reason(status: u16) -> &'static str {
         200 => "OK",
         202 => "Accepted",
         302 => "Found",
+        303 => "See Other",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
@@ -421,6 +441,7 @@ fn reason(status: u16) -> &'static str {
         411 => "Length Required",
         413 => "Content Too Large",
         415 => "Unsupported Media Type",
+        421 => "Misdirected Request",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         503 => "Service Unavailable",

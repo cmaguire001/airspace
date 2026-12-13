@@ -7,6 +7,7 @@ use airspace_proto::{Message, Response as DaemonResponse};
 use airspace_server::Caller;
 use serde_json::{Value, json};
 
+use crate::auth::{bearer, cookie, same_origin};
 use crate::backend::Backend;
 use crate::http::{Request, Response};
 
@@ -26,12 +27,20 @@ const REMOTE_WRITES: [&str; 12] = [
 ];
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub(crate) fn handle(request: &Request, backend: &Arc<dyn Backend>) -> Response<'static> {
+pub(crate) fn handle(
+    request: &Request,
+    backend: &Arc<dyn Backend>,
+    trusted_host: &str,
+) -> Response<'static> {
     let op = request.path.strip_prefix("/api/").unwrap_or_default();
     let Some(&op) = REMOTE_WRITES.iter().find(|&&known| known == op) else {
         return refuse(404, "unknown_op", "no such write");
     };
-    if !same_origin(request) {
+    let bearer = bearer(request);
+    let session = cookie(request);
+    if (request.header("origin").is_some() || (bearer.is_none() && session.is_some()))
+        && !same_origin(request, trusted_host)
+    {
         return refuse(403, "cross_origin", "the request came from another site");
     }
     if !is_json(request.header("content-type")) {
@@ -41,7 +50,7 @@ pub(crate) fn handle(request: &Request, backend: &Arc<dyn Backend>) -> Response<
         return refuse(400, "bad_request", "the body does not describe this write");
     };
     let caller = Caller::Remote {
-        token: bearer(request.header("authorization")),
+        token: bearer.or(session).map(str::to_owned),
     };
     answer(dispatch(backend, caller, message))
 }
@@ -66,53 +75,6 @@ fn is_json(content_type: Option<&str>) -> bool {
         let media = value.split(';').next().unwrap_or_default().trim();
         media.eq_ignore_ascii_case("application/json")
     })
-}
-
-fn bearer(authorization: Option<&str>) -> Option<String> {
-    let (scheme, token) = authorization?.trim().split_once(' ')?;
-    scheme
-        .eq_ignore_ascii_case("bearer")
-        .then(|| token.trim().to_owned())
-}
-
-// Absent Origin means a non-browser client; a browser always sends one on a POST.
-fn same_origin(request: &Request) -> bool {
-    let Some(origin) = request.header("origin") else {
-        return true;
-    };
-    let Some((scheme, authority)) = origin.split_once("://") else {
-        return false;
-    };
-    let default_port = match scheme.to_ascii_lowercase().as_str() {
-        "http" => 80,
-        "https" => 443,
-        _ => return false,
-    };
-    let host = request.header("host").unwrap_or_default();
-    match (
-        host_port(authority, default_port),
-        host_port(host, default_port),
-    ) {
-        (Some(origin), Some(host)) => origin == host,
-        _ => false,
-    }
-}
-
-fn host_port(authority: &str, default_port: u16) -> Option<(String, u16)> {
-    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
-        let (host, after) = rest.split_once(']')?;
-        (host, after.strip_prefix(':'))
-    } else {
-        match authority.split_once(':') {
-            Some((host, port)) => (host, Some(port)),
-            None => (authority, None),
-        }
-    };
-    let port = match port {
-        Some(port) => port.parse().ok()?,
-        None => default_port,
-    };
-    (!host.is_empty() && !host.contains(['/', '@'])).then(|| (host.to_ascii_lowercase(), port))
 }
 
 enum Outcome {

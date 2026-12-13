@@ -843,7 +843,8 @@ impl Events {
         let mut socket = connect(addr);
         write!(
             socket,
-            "GET /events?view={view} HTTP/1.1\r\nHost: {addr}\r\n\r\n"
+            "GET /events?view={view} HTTP/1.1\r\nHost: {addr}\r\n{}\r\n\r\n",
+            support::TEST_AUTH
         )
         .unwrap();
         let mut stream = Self(BufReader::new(socket));

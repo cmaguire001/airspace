@@ -1,7 +1,6 @@
 (() => {
   "use strict";
 
-  const root = document.documentElement;
   const revertAfter = 4000;
   const reverts = new WeakMap();
 
@@ -57,7 +56,7 @@
 
   function toggle(cell) {
     const pick = cell.closest(".cpupick");
-    if (!pick || root.classList.contains("view-only")) return;
+    if (!pick) return;
     pick.savedCells ??= cellsOf(pick).map(checked);
     setChecked(cell, !checked(cell));
     publish(pick);

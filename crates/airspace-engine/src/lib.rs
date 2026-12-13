@@ -20,6 +20,7 @@ use airspace_model::{IdSource, MachineConfig, RequestId};
 use airspace_proto::Outcome;
 use jiff::tz::TimeZone;
 
+pub use control::HistorySource;
 pub use engine::Engine;
 pub use requests::GateLint;
 

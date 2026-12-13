@@ -81,7 +81,8 @@ impl Stream {
         let mut socket = connect(addr);
         write!(
             socket,
-            "GET /events?view={view} HTTP/1.1\r\nHost: {addr}\r\n\r\n"
+            "GET /events?view={view} HTTP/1.1\r\nHost: {addr}\r\n{}\r\n\r\n",
+            support::TEST_AUTH
         )
         .unwrap();
         Self(BufReader::new(socket))
@@ -124,6 +125,27 @@ impl Stream {
         let data = serde_json::from_str(self.line().strip_prefix("data: ").unwrap()).unwrap();
         assert_eq!(self.line(), "");
         (name.into(), data)
+    }
+
+    fn optional_event(&mut self, timeout: Duration) -> Option<(String, Value)> {
+        self.0.get_ref().set_read_timeout(Some(timeout)).unwrap();
+        let ready = match self.0.fill_buf() {
+            Ok(bytes) => !bytes.is_empty(),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                false
+            }
+            Err(error) => panic!("{error}"),
+        };
+        self.0
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        ready.then(|| self.next_event())
     }
 
     fn silent(&mut self, timeout: Duration) {
@@ -251,6 +273,8 @@ fn disappearing_gates_query_each_id_once_and_report_the_result() {
     let mut gone = status_fixture();
     gone.sampled_at = NEXT.into();
     gone.gates.retain(|gate| gate.id == "g-91c0");
+    gone.gates[0].started_at =
+        Some((jiff::Timestamp::now() - jiff::SignedDuration::from_secs(30)).to_string());
     let next = gone.clone();
     let script: Vec<_> = reading(status_fixture())
         .into_iter()
@@ -289,6 +313,11 @@ fn disappearing_gates_query_each_id_once_and_report_the_result() {
     );
     assert!(html.contains(">5m 55s</b>"));
     backend.wait_for_calls(expected.len());
+    if let Some(rollover) = stream.optional_event(Duration::from_millis(180)) {
+        assert_eq!(rollover.0, "regions");
+        assert_eq!(rollover.1["sampled_at"], NEXT);
+        assert_eq!(ids(&rollover.1), ["gates"]);
+    }
     stream.silent(Duration::from_millis(180));
     backend.assert_calls(&expected);
 }
@@ -537,6 +566,10 @@ fn normally_closed_event_stream_releases_its_slot_before_keep_alive() {
 fn saturated_event_streams() -> (SocketAddr, Vec<Stream>) {
     struct Offline;
     impl airspace_web::Backend for Offline {
+        fn dashboard_token_matches(&self, token: &str) -> bool {
+            token == support::TEST_TOKEN
+        }
+
         fn dispatch(
             &self,
             caller: airspace_server::Caller,

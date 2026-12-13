@@ -56,14 +56,22 @@ pub(crate) fn response(
     render: Render,
     params: Vec<String>,
     query: Vec<(String, String)>,
-    peer: TcpStream,
+    (peer, token): (TcpStream, String),
 ) -> Response<'_> {
     let Some(slot) = Slot::acquire(ctx.reach.bound[0]) else {
         return Response::text(503, "Too many open event streams");
     };
     Response::stream("text/event-stream", move |writer| {
         let _slot = slot;
-        stream(writer, backend, ctx, render, &params, &query, &peer)
+        stream(
+            writer,
+            backend,
+            ctx,
+            render,
+            &params,
+            &query,
+            (&peer, &token),
+        )
     })
 }
 
@@ -74,7 +82,7 @@ fn stream(
     render: Render,
     params: &[String],
     query: &[(String, String)],
-    peer: &TcpStream,
+    (peer, token): (&TcpStream, &str),
 ) -> io::Result<()> {
     let mut feed = Feed {
         writer,
@@ -91,6 +99,9 @@ fn stream(
         );
         if !peer_open(peer) {
             return Ok(());
+        }
+        if !backend.dashboard_token_matches(token) {
+            return feed.send("signed-out", &json!({}));
         }
         let now = Instant::now();
         if now >= feed.keep_alive_at {
@@ -109,6 +120,9 @@ fn stream(
                 params: params.to_vec(),
                 query: query.to_vec(),
             });
+            if !backend.dashboard_token_matches(token) {
+                return feed.send("signed-out", &json!({}));
+            }
             if let Ok(page) = page {
                 let regions = std::iter::once(shell::header(&snapshot, &ctx))
                     .chain(page.regions)

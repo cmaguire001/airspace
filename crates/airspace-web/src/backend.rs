@@ -7,12 +7,36 @@ use airspace_proto::{Message, Response};
 use airspace_server::{Caller, EngineHandle, ServeError};
 
 pub trait Backend: Send + Sync + 'static {
+    fn dashboard_token_matches(&self, _token: &str) -> bool {
+        false
+    }
+
     fn dispatch(&self, caller: Caller, request: Message) -> Result<Receiver<Message>, ServeError>;
+
+    fn dispatch_read(
+        &self,
+        request: Message,
+        _deadline: Instant,
+    ) -> Result<Receiver<Message>, ServeError> {
+        self.dispatch(Caller::Remote { token: None }, request)
+    }
 }
 
 impl Backend for EngineHandle {
+    fn dashboard_token_matches(&self, token: &str) -> bool {
+        EngineHandle::dashboard_token_matches(self, token)
+    }
+
     fn dispatch(&self, caller: Caller, request: Message) -> Result<Receiver<Message>, ServeError> {
         EngineHandle::dispatch(self, caller, request)
+    }
+
+    fn dispatch_read(
+        &self,
+        request: Message,
+        deadline: Instant,
+    ) -> Result<Receiver<Message>, ServeError> {
+        self.dispatch_before(Caller::Remote { token: None }, request, deadline)
     }
 }
 
@@ -30,7 +54,7 @@ pub fn query(backend: &Arc<dyn Backend>, request: Message) -> Result<Message, Qu
     thread::Builder::new()
         .name("airspace-http-dispatch".into())
         .spawn(move || {
-            let _ = send.send(backend.dispatch(Caller::Remote { token: None }, request));
+            let _ = send.send(backend.dispatch_read(request, deadline));
         })
         .map_err(|_| QueryError::Unavailable)?;
 

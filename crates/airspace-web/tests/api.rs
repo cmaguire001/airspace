@@ -560,11 +560,13 @@ fn a_write_from_its_own_origin_is_dispatched() {
     );
     assert_eq!(response.status, 200);
 
-    for (host, origin) in [
-        ("LocalHost", "http://localhost"),
-        ("localhost", "http://localhost:80"),
-        ("box.example.ts.net", "https://box.example.ts.net"),
+    for (host, scheme_host) in [
+        ("LocalHost", "localhost"),
+        ("localhost", "LocalHost"),
+        ("[::1]", "[::1]"),
     ] {
+        let host = format!("{host}:{}", addr.port());
+        let origin = format!("http://{scheme_host}:{}", addr.port());
         let wire = format!(
             "POST /api/hold_starts HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n\
              Content-Type: application/json\r\nAuthorization: Bearer {TOKEN}\r\n\

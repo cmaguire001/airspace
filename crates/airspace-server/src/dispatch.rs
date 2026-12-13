@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, Thread};
+use std::time::{Duration, Instant};
 
-use airspace_engine::{CallerKind, Engine, EngineError, GateLint, Stdio};
+use airspace_engine::{CallerKind, Engine, EngineError, GateLint, HistorySource, Stdio};
 use airspace_model::RequestId;
 use airspace_proto::{Message, Request, Response, is_write, remote_allowed};
 use airspace_store::{read_or_mint_token, token_matches};
@@ -27,6 +28,8 @@ pub struct EngineHandle {
     stop: Arc<AtomicBool>,
     engine: Thread,
     token_file: Arc<Path>,
+    history: Arc<HistorySource>,
+    history_workers: Arc<HistoryWorkers>,
 }
 
 // Identifies one streaming attachment, so a stale disconnect cannot detach a newer client.
@@ -62,6 +65,7 @@ pub(crate) fn spawn_engine(
     token_file: PathBuf,
     exits: Sender<ServeError>,
 ) -> Result<EngineHandle, ServeError> {
+    let history = Arc::new(engine.history_source());
     let (commands, inbox) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = stop.clone();
@@ -76,6 +80,8 @@ pub(crate) fn spawn_engine(
         stop,
         engine: thread.thread().clone(),
         token_file: token_file.into(),
+        history,
+        history_workers: Arc::default(),
     })
 }
 
@@ -205,6 +211,40 @@ fn serve(
     Ok((events, Some(id)))
 }
 
+const HISTORY_WORKERS: usize = 2;
+
+#[derive(Default)]
+struct HistoryWorkers {
+    active: Mutex<usize>,
+    available: Condvar,
+}
+
+impl HistoryWorkers {
+    fn acquire(&self, wait: bool) -> Option<HistorySlot<'_>> {
+        let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        if wait {
+            active = self
+                .available
+                .wait_while(active, |active| *active >= HISTORY_WORKERS)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        if *active >= HISTORY_WORKERS {
+            return None;
+        }
+        *active += 1;
+        Some(HistorySlot(self))
+    }
+}
+
+struct HistorySlot<'a>(&'a HistoryWorkers);
+
+impl Drop for HistorySlot<'_> {
+    fn drop(&mut self) {
+        *self.0.active.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+        self.0.available.notify_one();
+    }
+}
+
 impl EngineHandle {
     /// Applies the token rule to remote callers, then routes `request` to the engine; the
     /// receiver yields what a socket client would read, ending after the terminal or single reply.
@@ -213,7 +253,16 @@ impl EngineHandle {
         caller: Caller,
         request: Message,
     ) -> Result<Receiver<Message>, ServeError> {
-        let dispatched = self.dispatch_with(caller, request, None)?;
+        self.dispatch_before(caller, request, Instant::now() + Duration::from_secs(5))
+    }
+
+    pub fn dispatch_before(
+        &self,
+        caller: Caller,
+        request: Message,
+        deadline: Instant,
+    ) -> Result<Receiver<Message>, ServeError> {
+        let dispatched = self.dispatch_request(caller, request, None, Some(deadline))?;
         if let Some(attachment) = dispatched.attachment {
             self.done(attachment);
         }
@@ -225,6 +274,16 @@ impl EngineHandle {
         caller: Caller,
         request: Message,
         stdio: Option<Stdio>,
+    ) -> Result<Dispatched, ServeError> {
+        self.dispatch_request(caller, request, stdio, None)
+    }
+
+    fn dispatch_request(
+        &self,
+        caller: Caller,
+        request: Message,
+        stdio: Option<Stdio>,
+        deadline: Option<Instant>,
     ) -> Result<Dispatched, ServeError> {
         let refused = |code: &str, message: &str| {
             Ok(Dispatched {
@@ -262,6 +321,23 @@ impl EngineHandle {
                     "bad_request",
                     "only submit_run and attach carry descriptors",
                 );
+            }
+            Request::History { days } => {
+                let Some(_worker) = self.history_workers.acquire(caller == CallerKind::Local)
+                else {
+                    return refused("engine_busy", "dashboard history readers are busy");
+                };
+                let reply = match self
+                    .history
+                    .read(*days, deadline.filter(|_| caller == CallerKind::Remote))
+                {
+                    Ok(history) => Message::Response(Response::History(Box::new(history))),
+                    Err(error) => error_message(error.code(), error.to_string()),
+                };
+                return Ok(Dispatched {
+                    events: single(reply),
+                    attachment: None,
+                });
             }
             Request::DashboardToken { rotate } => {
                 let reply = match read_or_mint_token(&self.token_file, *rotate) {
@@ -313,6 +389,10 @@ impl EngineHandle {
         known.recv().map_err(|_| ServeError::EngineStopped)
     }
 
+    pub fn dashboard_token_matches(&self, token: &str) -> bool {
+        token_matches(&self.token_file, token)
+    }
+
     fn refuse_remote(
         &self,
         request: &Message,
@@ -329,7 +409,7 @@ impl EngineHandle {
                 "token_required",
                 "remote writes require the dashboard token",
             )),
-            Some(token) if token_matches(&self.token_file, token) => None,
+            Some(token) if self.dashboard_token_matches(token) => None,
             Some(_) => Some(("forbidden", "dashboard token does not match")),
         }
     }

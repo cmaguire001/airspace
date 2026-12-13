@@ -2,6 +2,7 @@
 
 mod api;
 mod assets;
+mod auth;
 pub mod backend;
 mod events;
 pub mod html;

@@ -8,7 +8,7 @@ use crate::pages::{
     Ctx, Page, PageError, PageRequest, Reach, Snapshot, gate, history, now, profiles, shell, states,
 };
 use crate::server::WebConfig;
-use crate::{api, assets, events};
+use crate::{api, assets, auth, events};
 
 pub(crate) type Render = fn(&PageRequest<'_>) -> Result<Page, PageError>;
 
@@ -59,14 +59,27 @@ pub(crate) fn route<'a>(
     backend: &'a Arc<dyn Backend>,
     config: &WebConfig,
     reach: &Reach,
+    authorities: &[String],
 ) -> Response<'a> {
     let IncomingRequest {
         request,
         event_peer,
     } = incoming;
+    let Some(host) = request.header("host").filter(|host| {
+        authorities
+            .iter()
+            .any(|authority| host.eq_ignore_ascii_case(authority))
+    }) else {
+        return Response::text(421, "Unrecognized dashboard host");
+    };
     let not_found = || Response::html(404, states::not_found(&request.path));
-    if request.method == "POST" && request.path.starts_with("/api/") {
-        return api::handle(&request, backend);
+    if request.method == "POST" {
+        if request.path == "/login" {
+            return auth::login(&request, backend.as_ref(), host);
+        }
+        if request.path.starts_with("/api/") {
+            return api::handle(&request, backend, host);
+        }
     }
     if request.method != "GET" {
         return not_found();
@@ -79,8 +92,11 @@ pub(crate) fn route<'a>(
         zone: config.zone.clone(),
         reach: reach.clone(),
         config_path: config.config_path.clone(),
-        host: request.header("host").map(str::to_owned),
+        host: Some(host.to_owned()),
     };
+    let authorized = auth::bearer(&request)
+        .or_else(|| auth::cookie(&request))
+        .filter(|token| backend.dashboard_token_matches(token));
     if request.path == "/events" {
         let mut paths = request.query.iter().filter(|(key, _)| key == "view");
         let Some((_, path)) = paths.next().filter(|_| paths.next().is_none()) else {
@@ -88,6 +104,9 @@ pub(crate) fn route<'a>(
         };
         let Some((View::Page(render), params)) = view(path) else {
             return Response::html(404, states::not_found(path));
+        };
+        let Some(token) = authorized.map(str::to_owned) else {
+            return Response::text(401, "Dashboard token required");
         };
         let Some(peer) = event_peer else {
             return Response::text(503, "Event stream unavailable");
@@ -97,11 +116,18 @@ pub(crate) fn route<'a>(
             .into_iter()
             .filter(|(key, _)| key != "view")
             .collect();
-        return events::response(backend, ctx, render, params, query, peer);
+        return events::response(backend, ctx, render, params, query, (peer, token));
     }
     let Some((view, params)) = view(&request.path) else {
         return not_found();
     };
+
+    if authorized.is_none() {
+        return match view {
+            View::FullLog => Response::text(401, "Dashboard token required"),
+            _ => Response::html(401, shell::login(false)),
+        };
+    }
 
     let snapshot = match read_snapshot(backend) {
         Ok(snapshot) => snapshot,

@@ -1,66 +1,23 @@
 (() => {
   "use strict";
 
+  try {
+    localStorage.removeItem("airspace.token");
+  } catch {}
+
   const root = document.documentElement;
   const live = document.querySelector("[data-live]");
   const offline = document.querySelector("[data-offline]");
   const echoes = document.querySelector("[data-echo]");
   const toasts = document.querySelector("[data-toasts]");
-  const unlock = document.querySelector("[data-unlock]");
-  const tokenInput = unlock?.querySelector("input");
-  const tokenKey = "airspace.token";
-  const tokenPattern = /^[a-f0-9]{64}$/;
   const pending = new Map();
   const regionHtml = new Map();
-  let token = "";
   let sample = Date.parse(offline?.dataset.sampledAt);
   let lost = offline ? !offline.hidden : false;
   let receivedReading = false;
   let feed;
   let hovered;
   let renewal;
-
-  try {
-    const saved = localStorage.getItem(tokenKey);
-    if (tokenPattern.test(saved || "")) token = saved;
-  } catch {
-    // Storage can be unavailable in a private or restricted browsing context.
-  }
-  root.classList.toggle("view-only", !token);
-
-  unlock?.addEventListener("submit", event => {
-    event.preventDefault();
-    const value = tokenInput.value;
-    if (!tokenPattern.test(value)) return;
-    try {
-      localStorage.setItem(tokenKey, value);
-    } catch {
-      tokenInput.setCustomValidity("Token storage unavailable");
-      tokenInput.reportValidity();
-      return;
-    }
-    token = value;
-    tokenInput.value = "";
-    tokenInput.placeholder = "aspc dashboard token";
-    tokenInput.removeAttribute("aria-invalid");
-    root.classList.remove("view-only");
-  });
-  tokenInput?.addEventListener("input", () => tokenInput.setCustomValidity(""));
-
-  function refuseToken(sentToken) {
-    if (sentToken !== token) return;
-    token = "";
-    try {
-      if (localStorage.getItem(tokenKey) === sentToken) localStorage.removeItem(tokenKey);
-    } catch {
-      // The current page can still be locked when storage is unavailable.
-    }
-    root.classList.add("view-only");
-    tokenInput.value = "";
-    tokenInput.placeholder = "Token refused";
-    tokenInput.setAttribute("aria-invalid", "true");
-    tokenInput.focus();
-  }
 
   function elapsed(seconds) {
     const pad = value => String(value).padStart(2, "0");
@@ -151,6 +108,7 @@
         }, 2000);
       }
     });
+    source.addEventListener("signed-out", () => location.reload());
     source.addEventListener("toast", event => toast(JSON.parse(event.data).html, true));
   }
 
@@ -295,7 +253,7 @@
   async function post(control, stepper) {
     const op = control.dataset.op;
     const key = keyFor(control);
-    if (!token || pending.has(key) || control.disabled) return;
+    if (pending.has(key) || control.disabled) return;
     let args;
     try {
       args = argsFor(control, stepper);
@@ -309,15 +267,14 @@
     const write = {args, disabled: [], waiting: false};
     pending.set(key, write);
     disable(control, write);
-    const sentToken = token;
     try {
       const response = await fetch("/api/" + encodeURIComponent(op), {
         method: "POST",
-        headers: {"Content-Type": "application/json", Authorization: "Bearer " + sentToken},
+        headers: {"Content-Type": "application/json"},
         body: JSON.stringify(args)
       });
-      if (response.status === 401 || response.status === 403) {
-        refuseToken(sentToken);
+      if (response.status === 401) {
+        location.reload();
       } else if (response.status === 409) {
         toast((args.id ? args.id + " " : "") + "cancel too late");
       } else if (response.status === 504) {

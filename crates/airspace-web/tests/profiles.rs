@@ -914,20 +914,26 @@ fn an_unknown_profile_answers_404_with_a_link_back_to_now() {
 }
 
 #[test]
-fn the_tailscale_chip_follows_the_request_host_over_http() {
-    for (host, active) in [("devbox.example.ts.net", true), ("localhost", false)] {
-        let backend = ScriptedBackend::reading();
-        let addr = run(&backend);
-        let request = format!("GET /profiles HTTP/1.1\r\nHost: {host}\r\n\r\n");
-        let response = exchange(addr, request.as_bytes());
-        assert_eq!(response.status, 200);
-        let html = region_of(response.text(), "machine");
-        let tailscale = chips(&html).pop().unwrap();
-        assert_eq!(
-            tailscale,
-            (if active { "on" } else { "off" }.into(), "tailscale".into())
+fn only_configured_authorities_reach_the_profiles_page() {
+    let backend = ScriptedBackend::reading();
+    let addr = run(&backend);
+    let read = |host: &str| {
+        let request = format!(
+            "GET /profiles HTTP/1.1\r\nHost: {host}:{}\r\n{}\r\n\r\n",
+            addr.port(),
+            support::TEST_AUTH,
         );
-    }
+        exchange(addr, request.as_bytes())
+    };
+    assert_eq!(read("devbox.example.ts.net").status, 421);
+    let response = read("localhost");
+    assert_eq!(response.status, 200);
+    let html = region_of(response.text(), "machine");
+    assert_eq!(
+        chips(&html).pop().unwrap(),
+        ("off".into(), "tailscale".into())
+    );
+    backend.assert_calls(&READS);
 }
 
 fn region_of(document: &str, id: &str) -> String {
@@ -963,7 +969,8 @@ impl Events {
         let mut socket = connect(addr);
         write!(
             socket,
-            "GET /events?view={view} HTTP/1.1\r\nHost: {addr}\r\n\r\n"
+            "GET /events?view={view} HTTP/1.1\r\nHost: {addr}\r\n{}\r\n\r\n",
+            support::TEST_AUTH
         )
         .unwrap();
         let mut stream = Self(BufReader::new(socket));

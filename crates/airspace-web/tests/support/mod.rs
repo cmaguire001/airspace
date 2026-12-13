@@ -14,6 +14,9 @@ use airspace_proto::{HistoryDoc, LogChunk, Message, ProfilesDoc, Request, Respon
 use airspace_server::{Caller, ServeError};
 use airspace_web::{Backend, WebConfig, serve};
 
+pub const TEST_AUTH: &str = "Authorization: Bearer unit-test-token";
+pub const TEST_TOKEN: &str = "unit-test-token";
+
 pub enum Reply {
     Document(Response),
     Fail,
@@ -84,6 +87,10 @@ impl ScriptedBackend {
 }
 
 impl Backend for ScriptedBackend {
+    fn dashboard_token_matches(&self, token: &str) -> bool {
+        token == TEST_TOKEN
+    }
+
     fn dispatch(&self, caller: Caller, request: Message) -> Result<Receiver<Message>, ServeError> {
         let mut script = self.0.lock().unwrap();
         script.calls.push((caller.clone(), request.clone()));
@@ -211,7 +218,7 @@ pub fn connect(addr: SocketAddr) -> TcpStream {
 pub fn get(addr: SocketAddr, path: &str) -> HttpResponse {
     exchange(
         addr,
-        format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes(),
+        format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n{TEST_AUTH}\r\n\r\n").as_bytes(),
     )
 }
 
@@ -277,7 +284,7 @@ pub fn read_response(mut stream: TcpStream) -> HttpResponse {
     assert_eq!(headers["connection"], "close");
     assert_eq!(headers["content-security-policy"], CSP);
     assert_eq!(headers["x-content-type-options"], "nosniff");
-    assert_eq!(headers["referrer-policy"], "no-referrer");
+    assert_eq!(headers["referrer-policy"], "same-origin");
     assert_eq!(headers["x-frame-options"], "DENY");
     if let Some(length) = headers.get("content-length") {
         assert_eq!(length.parse::<usize>().unwrap(), body.len());

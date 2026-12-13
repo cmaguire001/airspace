@@ -92,10 +92,13 @@ fn serves_styles_scripts_licenses_and_icons_with_their_types() {
     backend.assert_calls(&[]);
 }
 
-fn header_block(size: usize) -> Vec<u8> {
-    let start = b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Pad: ";
+fn header_block(addr: std::net::SocketAddr, size: usize) -> Vec<u8> {
+    let start = format!(
+        "GET / HTTP/1.1\r\nHost: {addr}\r\n{}\r\nX-Pad: ",
+        support::TEST_AUTH
+    );
     let end = b"\r\n\r\n";
-    let mut bytes = start.to_vec();
+    let mut bytes = start.into_bytes();
     bytes.resize(size - end.len(), b'a');
     bytes.extend_from_slice(end);
     bytes
@@ -109,8 +112,9 @@ fn limits_the_request_line_and_headers_to_16_kib_inclusive() {
         } else {
             ScriptedBackend::default()
         };
+        let addr = run(&backend);
         assert_eq!(
-            exchange(run(&backend), &header_block(size)).status,
+            exchange(addr, &header_block(addr, size)).status,
             status,
             "{size}"
         );
@@ -127,15 +131,13 @@ fn counts_host_toward_the_inclusive_64_field_limit() {
         } else {
             ScriptedBackend::default()
         };
+        let addr = run(&backend);
         let wire = format!(
-            "GET / HTTP/1.1\r\nHost: localhost\r\n{}\r\n",
-            "X-Test: 1\r\n".repeat(fields - 1)
+            "GET / HTTP/1.1\r\nHost: {addr}\r\n{}\r\n{}\r\n",
+            support::TEST_AUTH,
+            "X-Test: 1\r\n".repeat(fields - 2)
         );
-        assert_eq!(
-            exchange(run(&backend), wire.as_bytes()).status,
-            status,
-            "{fields}"
-        );
+        assert_eq!(exchange(addr, wire.as_bytes()).status, status, "{fields}");
         let reads = [Request::Status {}, Request::ProfileList {}];
         backend.assert_calls(if status == 200 { &reads } else { &[] });
     }
@@ -179,7 +181,11 @@ fn rejects_bad_paths_and_decodes_valid_paths_only_once() {
     assert_eq!(
         exchange(
             addr,
-            b"GET /%3Funmatched HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            format!(
+                "GET /%3Funmatched HTTP/1.1\r\nHost: localhost:{}\r\n\r\n",
+                addr.port()
+            )
+            .as_bytes()
         )
         .status,
         404
@@ -187,7 +193,12 @@ fn rejects_bad_paths_and_decodes_valid_paths_only_once() {
     assert_eq!(
         exchange(
             addr,
-            b"GET /?dot=%2e%2e HTTP/1.1\r\nhOsT: localhost\r\n\r\n"
+            format!(
+                "GET /?dot=%2e%2e HTTP/1.1\r\nhOsT: localhost:{}\r\n{}\r\n\r\n",
+                addr.port(),
+                support::TEST_AUTH
+            )
+            .as_bytes()
         )
         .status,
         200
@@ -276,7 +287,8 @@ fn refuses_transfer_encodings_even_alongside_content_length() {
 #[test]
 fn receives_fragmented_headers_and_only_one_request_per_connection() {
     let backend = ScriptedBackend::reading();
-    let mut stream = connect(run(&backend));
+    let addr = run(&backend);
+    let mut stream = connect(addr);
     stream.write_all(b"GET / HTTP/1.1\r\nHos").unwrap();
     stream
         .set_read_timeout(Some(Duration::from_millis(100)))
@@ -289,7 +301,13 @@ fn receives_fragmented_headers_and_only_one_request_per_connection() {
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
     stream
-        .write_all(b"t: localhost\r\n\r\nGET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .write_all(
+            format!(
+                "t: {addr}\r\n{}\r\n\r\nGET / HTTP/1.1\r\nHost: {addr}\r\n\r\n",
+                support::TEST_AUTH
+            )
+            .as_bytes(),
+        )
         .unwrap();
     stream.shutdown(Shutdown::Write).unwrap();
     let response = read_response(stream);
@@ -381,9 +399,16 @@ fn a_log_failure_after_the_first_chunk_resets_the_connection() {
         ),
         (log_read(524_288, 6), Reply::Wait(reply_rx)),
     ]);
-    let mut client = connect(run(&backend));
+    let addr = run(&backend);
+    let mut client = connect(addr);
     client
-        .write_all(b"GET /gates/g-91c0/log/unit%20+%20test/6 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .write_all(
+            format!(
+                "GET /gates/g-91c0/log/unit%20+%20test/6 HTTP/1.1\r\nHost: {addr}\r\n{}\r\n\r\n",
+                support::TEST_AUTH
+            )
+            .as_bytes(),
+        )
         .unwrap();
     let mut reader = BufReader::new(client);
     let mut line = String::new();

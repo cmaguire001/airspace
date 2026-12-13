@@ -170,7 +170,6 @@ fn run(flags: Flags) -> Result<(), Failure> {
     })?;
     let running = start(server, engine).map_err(|error| internal(&error))?;
     if dashboard.enabled {
-        // A busy port must never take the scheduler down, so a bind failure only reports.
         match airspace_web::serve(web, running.handle.clone()) {
             Ok(web) => {
                 for addr in web.bound {
@@ -180,6 +179,7 @@ fn run(flags: Flags) -> Result<(), Failure> {
             Err(WebError::Bind { addr, source }) => {
                 eprintln!("airspaced: dashboard off — {addr}: {source}");
             }
+            Err(error) => eprintln!("airspaced: dashboard off — {error}"),
         }
     }
     Err(internal(&running.wait()))
