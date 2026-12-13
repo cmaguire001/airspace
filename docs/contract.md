@@ -116,8 +116,10 @@ re-attached within `client_grace` (30 s) is cancelled.
 SIGINT and SIGTERM cancel the request submitted by `aspc run` or `aspc gate`, even while
 queued or provisioning. If acceptance is pending, the client waits for the assigned id and
 sends cancel on a separate connection. In-process gates drive cleanup before exiting.
-Direct runs signal their own child process group, wait up to `stop.grace` for the command to
-exit and then kill what is left. An interrupted `aspc attach` only disconnects.
+Direct runs keep interactive input available to the foreground command. Ctrl-C cancels the run
+even when the command ignores SIGINT or catches it and exits successfully. The report records
+`cancelled`. The entire child process group gets up to `stop.grace` to exit before SIGKILL,
+including descendants still running after their group leader exits. An interrupted `aspc attach` only disconnects.
 The client exits 130 for SIGINT or 143 for SIGTERM. A normal `--fail-fast` exit of 75 does
 not send a cancellation.
 

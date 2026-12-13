@@ -52,6 +52,14 @@ impl LinuxHost {
         }
     }
 
+    pub fn group_active(&self, session: u32, group: u32) -> Result<bool, HostError> {
+        Ok(self
+            .procfs
+            .session_members(session)?
+            .iter()
+            .any(|(_, stat)| stat.pgrp == group && !stat.zombie))
+    }
+
     fn reap(&self) {
         self.children
             .lock()

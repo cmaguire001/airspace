@@ -168,6 +168,10 @@ impl Ctx {
 
 fn main() {
     let args: Vec<OsString> = std::env::args_os().collect();
+    if args.get(1).is_some_and(|arg| arg == "__tty_observer") {
+        let _ = io::copy(&mut io::stdin(), &mut io::sink());
+        return;
+    }
     if args.get(1).is_some_and(|arg| arg == "__shim") {
         std::process::exit(airspace_host::shim_main(args.into_iter().skip(2)));
     }

@@ -282,3 +282,99 @@ fn setup_that_traps_term_cannot_leave_a_child_running() {
         Signal::TERM,
     );
 }
+
+fn wait_for_file(child: &mut Child, path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !path.exists() {
+        assert!(child.try_wait().unwrap().is_none() && Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn terminal_interrupt(handler: &str) {
+    use std::io::Write as _;
+    use std::os::fd::FromRawFd as _;
+    use std::os::unix::process::CommandExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    fs::write(path.join("machine.toml"), "[stop]\ngrace = '200ms'\n").unwrap();
+    fs::write(path.join("work"), format!("trap '{handler}' INT; read -r line; test \"$line\" = input || exit 1; : > ready; sleep 3 & wait; exit 0")).unwrap();
+    let (mut master, mut slave) = (-1, -1);
+    // openpty returns two independently owned descriptors on success.
+    let (mut master, slave) = unsafe {
+        assert_eq!(
+            libc::openpty(
+                &raw mut master,
+                &raw mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null()
+            ),
+            0
+        );
+        (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave))
+    };
+    let mut command = Command::new(env!("CARGO_BIN_EXE_aspc"));
+    command
+        .args(["run", "--report", "result", "--", "sh", "work"])
+        .current_dir(path)
+        .env("AIRSPACE_SOCKET", path.join("sock"))
+        .env("AIRSPACE_STATE_DIR", path.join("state"))
+        .env("AIRSPACE_CONFIG", path.join("machine.toml"))
+        .env_remove("AIRSPACE_JOB_ID")
+        .stdin(slave);
+    // Only the new session can acquire this PTY as its controlling terminal.
+    unsafe {
+        command.pre_exec(|| {
+            rustix::process::setsid()?;
+            if libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().unwrap();
+    master.write_all(b"input\n").unwrap();
+    wait_for_file(&mut child, &path.join("ready"));
+    let start = Instant::now();
+    master.write_all(b"\x03").unwrap();
+    wait(&mut child, Signal::INT);
+    assert!(start.elapsed() < Duration::from_secs(2));
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(path.join("result")).unwrap()).unwrap();
+    assert_eq!(report["outcome"], "cancelled");
+    assert_eq!(report["exit_code"], 130);
+}
+
+#[test]
+fn ctrl_c_cancels_a_direct_command_that_traps_int() {
+    terminal_interrupt("exit 0");
+}
+
+#[test]
+fn ctrl_c_cancels_a_direct_command_that_ignores_int() {
+    terminal_interrupt("");
+}
+
+#[test]
+fn direct_grace_outlives_the_group_leader() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    fs::write(path.join("machine.toml"), "[stop]\ngrace = '2s'\n").unwrap();
+    fs::write(
+        path.join("work"),
+        "trap 'exit 0' TERM; sh descendant & wait",
+    )
+    .unwrap();
+    fs::write(
+        path.join("descendant"),
+        "trap 'sleep 0.3; : > cleaned; exit 0' TERM; : > ready; sleep 3 & wait",
+    )
+    .unwrap();
+    let mut child = launch(path, &["run", "--", "sh", "work"]);
+    wait_for_file(&mut child, &path.join("ready"));
+    kill_process(Pid::from_child(&child), Signal::TERM).unwrap();
+    wait(&mut child, Signal::TERM);
+    assert!(path.join("cleaned").exists());
+}
