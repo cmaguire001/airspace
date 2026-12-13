@@ -421,6 +421,7 @@ impl Engine {
         let steps = policy
             .steps
             .into_iter()
+            .filter(|_| !gate.lint_failed)
             .map(|step| {
                 let jobs = step
                     .shards

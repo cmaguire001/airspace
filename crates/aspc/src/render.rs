@@ -131,9 +131,13 @@ pub fn read_status(path: &Path, deadline: Instant) -> Result<Box<StatusDoc>, Sta
             proto,
             min_proto,
             submission_tokens,
+            submission_fingerprints,
             ..
         })) => {
-            if !submission_tokens || !(min_proto..=proto).contains(&PROTOCOL) {
+            if !submission_tokens
+                || !submission_fingerprints
+                || !(min_proto..=proto).contains(&PROTOCOL)
+            {
                 return Err(StatusError::Skew);
             }
         }

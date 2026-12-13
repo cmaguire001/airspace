@@ -41,6 +41,8 @@ pub enum LedgerRecord {
         ts: Timestamp,
         id: RequestId,
         request: Box<Request>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fingerprint: Option<String>,
     },
     JobQueued {
         ts: Timestamp,

@@ -17,6 +17,7 @@ pub fn server_hello(client_proto: u32, server_version: impl Into<String>, pid: u
             proto: PROTOCOL,
             min_proto: MIN_PROTOCOL,
             submission_tokens: true,
+            submission_fingerprints: true,
             server_version: server_version.into(),
             pid,
         })

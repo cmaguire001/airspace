@@ -35,6 +35,8 @@ enum Origin {
 
 pub(crate) struct RequestState {
     origin: Origin,
+    fingerprint: Option<String>,
+    queued_reply: Option<Response>,
     pub(crate) request: Request,
     pub(crate) submitted: Timestamp,
     pub(crate) started: Option<Timestamp>,
@@ -69,6 +71,7 @@ pub(crate) struct Gate {
     pub(crate) attempts: BTreeMap<ShardId, JobId>,
     pub(crate) lint: Vec<LintFinding>,
     pub(crate) lint_failed: bool,
+    pub(crate) lint_complete: bool,
     pub(crate) max_requeues: u32,
     pub(crate) prove: Option<ProveRun>,
 }
@@ -171,14 +174,46 @@ fn terminal(result: &RequestResult) -> Response {
 }
 
 impl Engine {
-    pub fn submission_id(&self, token: &str) -> Option<RequestId> {
-        self.submissions.get(token).cloned()
+    pub fn submission_id(
+        &self,
+        token: &str,
+        fingerprint: Option<&str>,
+    ) -> Result<RequestId, EngineError> {
+        let id = self
+            .submissions
+            .get(token)
+            .ok_or_else(|| EngineError::UnknownId(RequestId(token.to_owned())))?;
+        if fingerprint.is_some() && self.requests[id].fingerprint.as_deref() != fingerprint {
+            return Err(EngineError::SubmissionConflict);
+        }
+        Ok(id.clone())
     }
 
-    pub fn existing_submission(&self, request: &Request) -> Option<RequestId> {
-        request
+    pub fn existing_submission(&self, request: &Request) -> Result<Option<RequestId>, EngineError> {
+        let Some(token) = request
             .submission_token()
-            .and_then(|token| self.submission_id(token))
+            .filter(|token| self.submissions.contains_key(*token))
+        else {
+            return Ok(None);
+        };
+        self.submission_id(token, request.submission_fingerprint().as_deref())
+            .map(Some)
+    }
+
+    pub fn queued_retry(&self, id: &RequestId) -> Option<Receiver<Message>> {
+        let state = &self.requests[id];
+        if state.started.is_some() || state.result.is_some() {
+            return None;
+        }
+        let reply = state.queued_reply.as_ref()?;
+        let (send, receive) = mpsc::channel();
+        let _ = send.send(Message::Response(Response::Accepted {
+            id: id.to_string(),
+            state: AcceptedState::Queued,
+            run: self.is_run(id),
+        }));
+        let _ = send.send(Message::Response(reply.clone()));
+        Some(receive)
     }
 
     pub fn is_run(&self, id: &RequestId) -> bool {
@@ -193,7 +228,7 @@ impl Engine {
         let Request::SubmitRun { id, argv, cwd, .. } = &request else {
             return Err(bad("expected submit_run"));
         };
-        if let Some(id) = self.existing_submission(&request) {
+        if let Some(id) = self.existing_submission(&request)? {
             return Ok(id);
         }
         if argv.first().is_none_or(String::is_empty)
@@ -226,7 +261,14 @@ impl Engine {
             }
         }
         let id = explicit.unwrap_or_else(|| self.request_id(RequestKind::Run));
-        self.insert_request(id.clone(), request, None, Some(stdio), self.time.wall)?;
+        self.insert_request(
+            id.clone(),
+            request.submission_fingerprint(),
+            request,
+            None,
+            Some(stdio),
+            self.time.wall,
+        )?;
         let spec = self.run_spec(&id);
         self.enqueue(Job::new(
             spec,
@@ -260,7 +302,7 @@ impl Engine {
         if runs > MAX_PROVE_RUNS {
             return Err(bad(format!("prove allows at most {MAX_PROVE_RUNS} runs")));
         }
-        if let Some(id) = self.existing_submission(&request) {
+        if let Some(id) = self.existing_submission(&request)? {
             return Ok(id);
         }
         let id = self.submit_planned(request)?;
@@ -278,7 +320,7 @@ impl Engine {
     fn submit_planned(&mut self, request: Request) -> Result<RequestId, EngineError> {
         self.refresh_time();
         request.validate().map_err(bad)?;
-        if let Some(id) = self.existing_submission(&request) {
+        if let Some(id) = self.existing_submission(&request)? {
             return Ok(id);
         }
         let id = if let Request::SubmitGate { id: Some(id), .. } = &request {
@@ -297,7 +339,14 @@ impl Engine {
         let gate = self.build_gate(&id, &request, seed, self.time.wall)?;
         gate.manifest.write(&self.deps.state_dir)?;
         self.save_gate_plan(&id, &gate)?;
-        self.insert_request(id.clone(), request, Some(gate), None, self.time.wall)?;
+        self.insert_request(
+            id.clone(),
+            request.submission_fingerprint(),
+            request,
+            Some(gate),
+            None,
+            self.time.wall,
+        )?;
         self.dispatch_shards(&id)?;
         Ok(id)
     }
@@ -327,6 +376,7 @@ impl Engine {
     pub(crate) fn insert_request(
         &mut self,
         id: RequestId,
+        fingerprint: Option<String>,
         request: Request,
         gate: Option<Gate>,
         stdio: Option<Stdio>,
@@ -350,6 +400,7 @@ impl Engine {
             ts: submitted,
             id: id.clone(),
             request: Box::new(request.clone()),
+            fingerprint: fingerprint.clone(),
         })?;
         if let Some(gate) = &gate {
             self.recent_repos
@@ -362,6 +413,8 @@ impl Engine {
         self.requests.insert(
             id,
             RequestState {
+                fingerprint,
+                queued_reply: None,
                 origin: if self.replaying {
                     Origin::Ledger
                 } else {
@@ -483,6 +536,7 @@ impl Engine {
             attempts: BTreeMap::new(),
             lint,
             lint_failed,
+            lint_complete: !self.replaying,
             max_requeues,
             prove,
         })
@@ -845,6 +899,12 @@ impl Engine {
         {
             return Err(EngineError::UnknownId(id));
         }
+        if matches!(request.request, Request::SubmitGate { base: Some(_), .. })
+            && request.gate.as_ref().is_none_or(|gate| !gate.lint_complete)
+            && matches!(request.outcome(), None | Some(Outcome::Passed))
+        {
+            return Err(EngineError::LintUnknown);
+        }
         if request.gate.is_some() && stdio.is_some() {
             return Err(bad("gate attach takes no stdio"));
         }
@@ -860,6 +920,7 @@ impl Engine {
         let _ = send.send(Message::Response(Response::Accepted {
             id: id.to_string(),
             state: request.accepted(ready),
+            run: self.is_run(&id),
         }));
         if let Some(result) = &request.result {
             if let (Some(stdio), Some(job_id)) = (stdio, job_id.as_ref())
@@ -963,10 +1024,11 @@ impl Engine {
                 };
                 (id, Some(reply))
             }
-            Request::CancelSubmission { submission_token } if caller == CallerKind::Local => {
-                let id = self
-                    .submission_id(&submission_token)
-                    .ok_or(EngineError::UnknownId(RequestId(submission_token)))?;
+            Request::CancelSubmission {
+                submission_token,
+                fingerprint,
+            } if caller == CallerKind::Local => {
+                let id = self.submission_id(&submission_token, Some(&fingerprint))?;
                 match self.cancel_as(&id, caller) {
                     Ok(()) | Err(EngineError::TooLate(_)) => {}
                     Err(error) => return Err(error),
@@ -1156,8 +1218,10 @@ impl Engine {
             } else {
                 RequestResult::Run(self.run_result(&id, Outcome::Queued, 75, 0, 0))
             };
-            self.emit(&id, terminal(&result));
+            let reply = terminal(&result);
+            self.emit(&id, reply.clone());
             let request = self.requests.get_mut(&id).unwrap();
+            request.queued_reply = Some(reply);
             request.fail_fast_pending = false;
             request.client = None;
             request.stdio = None;
@@ -1275,6 +1339,7 @@ impl Engine {
                 reply.unwrap_or_else(|| terminal(&result)),
             ));
         }
+        request.queued_reply = None;
         request.result = Some(result);
         request.finished = Some(self.time.wall);
         request.stdio = None;
@@ -1355,8 +1420,9 @@ fn lint_changed(
     let Some(base) = base else {
         return Ok(Vec::new());
     };
-    let output = Command::new("git")
-        .args([
+    let mut paths = Vec::new();
+    for args in [
+        &[
             "diff",
             "--name-only",
             "--diff-filter=ACMR",
@@ -1364,16 +1430,18 @@ fn lint_changed(
             "--end-of-options",
             base,
             "--",
-        ])
-        .current_dir(repo)
-        .output()?;
-    if !output.status.success() {
-        return Err(bad(String::from_utf8_lossy(&output.stderr).trim()));
+        ][..],
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    ] {
+        let output = Command::new("git").args(args).current_dir(repo).output()?;
+        if !output.status.success() {
+            return Err(bad(String::from_utf8_lossy(&output.stderr).trim()));
+        }
+        paths.extend(output.stdout);
     }
     let allowed = declaration.map_or(&[][..], |decl| decl.lint.allow.as_slice());
     let mut findings = Vec::new();
-    for path in output
-        .stdout
+    for path in paths
         .split(|byte| *byte == 0)
         .filter_map(|path| std::str::from_utf8(path).ok())
         .filter(|path| airspace_lint::is_test_file(path))

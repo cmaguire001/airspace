@@ -178,6 +178,7 @@ fn rotated_and_archived_ledgers_omit_nested_environments() {
     let row = airspace_store::LedgerRecord::RequestSubmitted {
         ts: jiff::Timestamp::UNIX_EPOCH,
         id: airspace_model::RequestId("r-explicit".into()),
+        fingerprint: request.submission_fingerprint(),
         request: Box::new(request),
     };
     let (mut ledger, _) = airspace_store::Ledger::open(&sim.state).unwrap();
@@ -211,6 +212,43 @@ fn submission_tokens_survive_restart_without_the_environment() {
     assert_eq!(engine.submit_gate(request).unwrap(), id);
     let events = engine.attach(id, None).unwrap();
     assert_eq!(outcome(&events), (Outcome::Passed, 0));
+    sim.tick(&mut engine, 1);
+    assert_eq!(sim.spawner.spawns().len(), 1);
+    check_files(&sim.state);
+}
+
+#[test]
+fn expired_result_does_not_release_the_submission_token() {
+    let sim = Sim::new("[queue]\nresult_retention = '1s'\n", None);
+    let mut request = sim.run(1, 1, false, true);
+    let Request::SubmitRun {
+        submission_token,
+        env,
+        ..
+    } = &mut request
+    else {
+        unreachable!()
+    };
+    *submission_token = Some("reserved".into());
+    env.insert(VARIABLES[0].0.into(), VARIABLES[0].1.into());
+    let mut engine = sim.open();
+    let id = engine.submit_run(request.clone(), sim.stdio()).unwrap();
+    sim.tick(&mut engine, 1);
+    sim.finish(sim.spawner.spawns()[0].pid, 0);
+    sim.tick(&mut engine, 1);
+    sim.tick(&mut engine, 1000);
+    drop(engine);
+    let mut engine = sim.open();
+    assert_eq!(engine.submit_run(request.clone(), sim.stdio()).unwrap(), id);
+    assert_eq!(engine.attach(id, None).unwrap_err().code(), "unknown_id");
+    let Request::SubmitRun { env, .. } = &mut request else {
+        unreachable!()
+    };
+    env.clear();
+    assert_eq!(
+        engine.submit_run(request, sim.stdio()).unwrap_err().code(),
+        "submission_conflict"
+    );
     sim.tick(&mut engine, 1);
     assert_eq!(sim.spawner.spawns().len(), 1);
     check_files(&sim.state);

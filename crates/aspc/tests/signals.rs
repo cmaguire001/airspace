@@ -95,6 +95,7 @@ fn interrupt_stream(verb: &str, state: AcceptedState, signal: Signal, before_acc
     ));
     let id = if verb == "gate" { "g-owner" } else { "r-owner" };
     let accepted = Message::Response(Response::Accepted {
+        run: verb != "gate",
         id: id.into(),
         state,
     });
@@ -397,6 +398,7 @@ fn cancellation(listener: &UnixListener, submitted: &Request, id: &str) {
         request,
         Request::CancelSubmission {
             submission_token: submitted.submission_token().unwrap().to_owned(),
+            fingerprint: submitted.submission_fingerprint().unwrap(),
         }
     );
     let response = if id.starts_with("g-") {
@@ -454,6 +456,7 @@ fn interrupted_restart(recover: bool) {
     write_line(
         &mut stream,
         &Message::Response(Response::Accepted {
+            run: true,
             id: "r-adopted".into(),
             state: AcceptedState::Running,
         }),
@@ -562,6 +565,7 @@ fn daemon_gate_interruption_replaces_report_and_finishes_json() {
     write_line(
         &mut stream,
         &Message::Response(Response::Accepted {
+            run: false,
             id: "g-running".into(),
             state: AcceptedState::Running,
         }),
@@ -587,6 +591,7 @@ fn confirmed_gate_cancel_reports_even_if_the_event_stream_closes() {
     write_line(
         &mut stream,
         &Message::Response(Response::Accepted {
+            run: false,
             id: "g-running".into(),
             state: AcceptedState::Running,
         }),
@@ -610,6 +615,7 @@ fn quiet_accepted_job_can_be_cancelled_with_zero_retry_grace() {
     write_line(
         &mut stream,
         &Message::Response(Response::Accepted {
+            run: true,
             id: "r-quiet".into(),
             state: AcceptedState::Running,
         }),
@@ -633,6 +639,7 @@ fn slow_gate_acceptance_waits_for_the_result() {
     let _ = write_line(
         &mut stream,
         &Message::Response(Response::Accepted {
+            run: false,
             id: "g-slow".into(),
             state: AcceptedState::Queued,
         }),
@@ -799,12 +806,14 @@ fn lost_acceptance_reattaches_by_token_without_resubmitting() {
     assert_eq!(
         attach,
         Request::AttachSubmission {
+            fingerprint: request.submission_fingerprint(),
             submission_token: request.submission_token().unwrap().to_owned()
         }
     );
     write_line(
         &mut retry,
         &Message::Response(Response::Accepted {
+            run: true,
             id: "r-reused".into(),
             state: AcceptedState::Finished,
         }),
@@ -856,6 +865,7 @@ fn unresolved_gate_acceptance_never_claims_the_gate_did_not_start() {
     assert_eq!(
         attach,
         Request::AttachSubmission {
+            fingerprint: request.submission_fingerprint(),
             submission_token: "stable".into()
         }
     );
@@ -880,4 +890,47 @@ fn unresolved_gate_acceptance_never_claims_the_gate_did_not_start() {
         serde_json::json!({"type":"outcome_unknown","proto":1,"submission_token":"stable","exit_code":72})
     );
     assert!(!path.join("state").exists());
+}
+
+#[test]
+fn a_token_conflict_is_definite_during_recovery_and_interruption() {
+    for interrupted in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = UnixListener::bind(dir.path().join("sock")).unwrap();
+        let child = launch(
+            dir.path(),
+            &["run", "--submission-token", "reused", "--", "false"],
+        );
+        let (stream, request) = accept(&socket);
+        if interrupted {
+            kill_process(Pid::from_child(&child), Signal::TERM).unwrap();
+        } else {
+            drop(stream);
+        }
+        let (mut control, retry) = accept(&socket);
+        let expected = request.submission_fingerprint().unwrap();
+        match retry {
+            Request::CancelSubmission { fingerprint, .. } if interrupted => {
+                assert_eq!(fingerprint, expected);
+            }
+            Request::AttachSubmission { fingerprint, .. } if !interrupted => {
+                assert_eq!(fingerprint, Some(expected));
+            }
+            _ => panic!("unexpected recovery request"),
+        }
+        write_line(
+            &mut control,
+            &Message::Response(Response::Error {
+                code: "submission_conflict".into(),
+                message: "token already used".into(),
+            }),
+        )
+        .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(64));
+        assert_eq!(output.stdout, b"");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.ends_with("ERROR_CODE=submission_conflict\n"));
+        assert!(!stderr.contains("SUBMISSION_TOKEN="));
+    }
 }

@@ -97,7 +97,12 @@ impl Engine {
         replay: &mut Replay,
     ) -> Result<(), EngineError> {
         match record {
-            LedgerRecord::RequestSubmitted { ts, id, request } => {
+            LedgerRecord::RequestSubmitted {
+                ts,
+                id,
+                request,
+                fingerprint,
+            } => {
                 let retained = replay.completed.get(&id).is_none_or(|finished| {
                     elapsed(*finished, self.time.wall)
                         < millis(self.deps.config.queue.result_retention)
@@ -108,7 +113,7 @@ impl Engine {
                     } else {
                         self.restore_gate(&id, &request, ts, replay.completed.contains_key(&id))?
                     };
-                self.insert_request(id.clone(), *request, gate, None, ts)?;
+                self.insert_request(id.clone(), fingerprint, *request, gate, None, ts)?;
                 if !retained {
                     self.requests.get_mut(&id).unwrap().expired = true;
                 }
@@ -693,6 +698,8 @@ struct StoredGate {
     prove: Option<StoredProve>,
     lint: Vec<airspace_proto::LintFinding>,
     lint_failed: bool,
+    #[serde(default)]
+    lint_complete: bool,
     max_requeues: u32,
 }
 
@@ -862,6 +869,7 @@ impl Engine {
             }),
             lint: gate.lint.clone(),
             lint_failed: gate.lint_failed,
+            lint_complete: gate.lint_complete,
             max_requeues: gate.max_requeues,
         };
         crate::exec::atomic_write(
@@ -915,6 +923,7 @@ impl Engine {
             attempts: BTreeMap::new(),
             lint: plan.lint,
             lint_failed: plan.lint_failed,
+            lint_complete: plan.lint_complete,
             prove,
             max_requeues: plan.max_requeues,
         }))

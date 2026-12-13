@@ -435,7 +435,7 @@ fn controls_send_exact_wire_requests_and_use_the_applied_detail() {
                 let hello = read_line(&mut reader).unwrap().unwrap();
                 assert_eq!(serde_json::to_value(hello).unwrap(),
                     json!({"type":"hello","proto":1,"client":"aspc","client_version":env!("CARGO_PKG_VERSION")}));
-                send(&mut stream, json!({"type":"hello","proto":1,"min_proto":1,"submission_tokens":true,"pid":1,
+                send(&mut stream, json!({"type":"hello","proto":1,"min_proto":1,"submission_tokens":true,"submission_fingerprints":true,"pid":1,
                     "server_version":env!("CARGO_PKG_VERSION")}));
                 let received = read_line(&mut reader).unwrap().unwrap();
                 assert_eq!(serde_json::to_value(received).unwrap(), request);
@@ -509,4 +509,214 @@ fn offline_concurrent_config_edits_keep_both_keys_and_comments() {
         fs::read_to_string(fixture.path("machine.toml")).unwrap(),
         expected
     );
+}
+
+fn submission_fixture() -> (Fixture, Daemon) {
+    let fixture = Fixture::new();
+    fs::write(fixture.path("machine.toml"), CONFIG).unwrap();
+    let daemon = fixture.daemon();
+    (fixture, daemon)
+}
+
+#[test]
+fn nested_submission_token_bypasses_the_queue() {
+    let (fixture, _daemon) = submission_fixture();
+    applied(&fixture.aspc(&["hold", "starts"]), "starts held");
+    let output = fixture
+        .command(
+            env!("CARGO_BIN_EXE_aspc"),
+            &[
+                "run",
+                "--submission-token",
+                "nested",
+                "--fail-fast",
+                "--",
+                "printf",
+                "nested",
+            ],
+        )
+        .env("AIRSPACE_JOB_ID", "outer")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(output.stdout, b"nested");
+    assert_eq!(fixture.status()["queued"], json!([]));
+}
+
+#[test]
+fn submission_token_rejects_changed_command_kind_id_or_environment() {
+    let (fixture, daemon) = submission_fixture();
+    let original = ["run", "--submission-token", "same", "--", "true"];
+    assert!(fixture.aspc(&original).status.success());
+    for args in [
+        &["run", "--submission-token", "same", "--", "false"][..],
+        &["gate", "--submission-token", "same", "--", "true"],
+        &[
+            "run",
+            "--submission-token",
+            "same",
+            "--id",
+            "r-other",
+            "--",
+            "true",
+        ],
+    ] {
+        error(&fixture.aspc(args), 64, "submission_conflict");
+    }
+    drop(daemon);
+    let _daemon = fixture.daemon();
+    assert!(fixture.aspc(&original).status.success());
+    let changed = fixture
+        .command(env!("CARGO_BIN_EXE_aspc"), &original)
+        .env("TEST_SUBMISSION_MARKER", "different")
+        .output()
+        .unwrap();
+    error(&changed, 64, "submission_conflict");
+}
+
+#[test]
+fn submission_token_attach_leaves_run_stdout_to_the_command() {
+    let (fixture, _daemon) = submission_fixture();
+    applied(&fixture.aspc(&["hold", "starts"]), "starts held");
+    let run = fixture.aspc(&[
+        "run",
+        "--submission-token",
+        "output",
+        "--fail-fast",
+        "--",
+        "printf",
+        "payload",
+    ]);
+    assert_eq!(run.status.code(), Some(75), "{run:?}");
+    applied(&fixture.aspc(&["release", "starts"]), "starts released");
+    let output = fixture.aspc(&["attach", "--json", "--submission-token", "output"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), "payload");
+}
+
+#[test]
+fn submission_planning_failure_leaves_the_report_untouched() {
+    let (fixture, _daemon) = submission_fixture();
+    fs::write(fixture.path("state/runs"), "blocked").unwrap();
+    fs::write(fixture.path("report"), "original").unwrap();
+    let output = fixture.aspc(&["gate", "--report", "report", "--", "true"]);
+    let stderr = error(&output, 70, "internal");
+    assert!(!stderr.contains("SUBMISSION_TOKEN="));
+    assert_eq!(
+        fs::read_to_string(fixture.path("report")).unwrap(),
+        "original"
+    );
+}
+
+#[test]
+fn submission_retry_preserves_fail_fast_while_held() {
+    let (fixture, _daemon) = submission_fixture();
+    assert!(
+        fixture
+            .aspc(&["hold", "starts", "--for", "2s"])
+            .status
+            .success()
+    );
+    for verb in ["run", "gate"] {
+        let args = [
+            verb,
+            "--submission-token",
+            verb,
+            "--fail-fast",
+            "--",
+            "true",
+        ];
+        let first = fixture.aspc(&args);
+        assert_eq!(first.status.code(), Some(75), "{first:?}");
+        let retry = fixture.aspc(&args);
+        assert_eq!(retry.status.code(), Some(75), "{retry:?}");
+        assert_eq!(retry.stdout, first.stdout);
+    }
+    assert_eq!(fixture.status()["queued"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn submission_attach_keeps_the_untracked_lint_verdict() {
+    let (fixture, daemon) = lint_fixture();
+    fs::write(
+        fixture.path("server_test.go"),
+        "package x\nfunc TestX() { net.Listen(\"tcp\", \":8080\") }\n",
+    )
+    .unwrap();
+
+    let gate = fixture.aspc(&[
+        "gate",
+        "--base",
+        "HEAD",
+        "--submission-token",
+        "lint",
+        "--report",
+        "first",
+    ]);
+    error(&gate, 1, "lint_failed");
+    fs::remove_file(fixture.path("server_test.go")).unwrap();
+    drop(daemon);
+    let _daemon = fixture.daemon();
+    let attach = fixture.aspc(&[
+        "attach",
+        "--submission-token",
+        "lint",
+        "--report",
+        "attached",
+    ]);
+    error(&attach, 1, "lint_failed");
+    let report =
+        |name| serde_json::from_slice::<Value>(&fs::read(fixture.path(name)).unwrap()).unwrap();
+    assert_eq!(report("first")["lint"][0]["rule"], "fixed-port");
+    assert_eq!(report("attached"), report("first"));
+}
+
+fn lint_fixture() -> (Fixture, Daemon) {
+    let (fixture, daemon) = submission_fixture();
+    for args in [
+        &["init", "-q"][..],
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "base",
+        ],
+    ] {
+        assert!(fixture.command("git", args).status().unwrap().success());
+    }
+    fs::write(fixture.path("airspace.toml"), "version = 1\n[steps.unit]\nrun = 'true'\n[gates]\ndefault = ['unit']\n[lint]\ngate = 'fail'\n").unwrap();
+    (fixture, daemon)
+}
+
+#[test]
+fn attach_refuses_a_pass_without_a_recorded_untracked_lint_verdict() {
+    let (fixture, daemon) = lint_fixture();
+    let gate = fixture.aspc(&[
+        "gate",
+        "--base",
+        "HEAD",
+        "--submission-token",
+        "legacy",
+        "--report",
+        "report",
+    ]);
+    assert!(gate.status.success(), "{gate:?}");
+    drop(daemon);
+    let report: Value = serde_json::from_slice(&fs::read(fixture.path("report")).unwrap()).unwrap();
+    let id = report["id"].as_str().unwrap();
+    let path = fixture.path("state/runs").join(id).join("plan.json");
+    let mut plan: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    plan.as_object_mut().unwrap().remove("lint_complete");
+    fs::write(path, serde_json::to_vec(&plan).unwrap()).unwrap();
+    let _daemon = fixture.daemon();
+    error(
+        &fixture.aspc(&["attach", "--submission-token", "legacy"]),
+        70,
+        "lint_unknown",
+    );
+    error(&fixture.aspc(&["attach", id]), 70, "lint_unknown");
 }

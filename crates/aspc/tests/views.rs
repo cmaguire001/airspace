@@ -90,7 +90,7 @@ impl Peer {
 
     fn request(&mut self) {
         self.send(
-            json!({"type":"hello","proto":1,"min_proto":1,"submission_tokens":true,
+            json!({"type":"hello","proto":1,"min_proto":1,"submission_tokens":true,"submission_fingerprints":true,
             "server_version":env!("CARGO_PKG_VERSION"),"pid":1}),
         );
         self.expect(&json!({"type":"status"}));
@@ -737,7 +737,7 @@ fn no_local_uses_the_normal_daemon_exchange() {
         ),
     ] {
         let output = scripted(&args, |mut peer| {
-            peer.send(json!({"type":"hello","proto":1,"min_proto":1,"submission_tokens":true,"server_version":env!("CARGO_PKG_VERSION"),"pid":1}));
+            peer.send(json!({"type":"hello","proto":1,"min_proto":1,"submission_tokens":true,"submission_fingerprints":true,"server_version":env!("CARGO_PKG_VERSION"),"pid":1}));
             peer.expect(&request);
             peer.send(reply.clone());
         });

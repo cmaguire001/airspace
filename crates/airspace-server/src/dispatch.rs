@@ -91,6 +91,7 @@ fn engine_loop(engine: &mut Engine, inbox: &Receiver<Command>, stop: &AtomicBool
                     stdio,
                     reply,
                 }) => {
+                    let token = request.submission_token().map(str::to_owned);
                     let dispatched = match serve(engine, caller, *request, stdio) {
                         Ok((events, Some(id))) => {
                             generation += 1;
@@ -104,10 +105,20 @@ fn engine_loop(engine: &mut Engine, inbox: &Receiver<Command>, stop: &AtomicBool
                             events,
                             attachment: None,
                         },
-                        Err(error) => Dispatched {
-                            events: single(error_message(error.code(), error.to_string())),
-                            attachment: None,
-                        },
+                        Err(error) => {
+                            let code = if matches!(error, EngineError::Internal(_))
+                                && token
+                                    .is_some_and(|token| engine.submission_id(&token, None).is_ok())
+                            {
+                                "outcome_unknown"
+                            } else {
+                                error.code()
+                            };
+                            Dispatched {
+                                events: single(error_message(code, error.to_string())),
+                                attachment: None,
+                            }
+                        }
                     };
                     let _ = reply.send(dispatched);
                 }
@@ -135,33 +146,43 @@ fn serve(
     request: Request,
     stdio: Option<Stdio>,
 ) -> Result<(Receiver<Message>, Option<RequestId>), EngineError> {
-    let (id, stdio) = match request {
-        Request::Cancel { .. } | Request::CancelSubmission { .. } => {
-            return Ok((engine.cancel_and_wait(request, caller)?, None));
+    if matches!(request, Request::SubmitRun { .. }) && stdio.is_none() {
+        return Err(EngineError::BadRequest(
+            "submit_run requires three descriptors".into(),
+        ));
+    }
+    let (id, stdio) = if let Some(id) = engine.existing_submission(&request)? {
+        if let Some(events) = engine.queued_retry(&id) {
+            return Ok((events, None));
         }
-        Request::AttachSubmission { submission_token } => {
-            let id = engine
-                .submission_id(&submission_token)
-                .ok_or(EngineError::UnknownId(RequestId(submission_token)))?;
-            let stdio = stdio.filter(|_| engine.is_run(&id));
-            (id, stdio)
-        }
-        Request::SubmitRun { .. } => {
-            let stdio = stdio.ok_or_else(|| {
-                EngineError::BadRequest("submit_run requires three descriptors".into())
-            })?;
-            match engine.existing_submission(&request) {
-                Some(id) => (id, Some(stdio)),
-                None => (engine.submit_run(request, stdio)?, None),
+        (id, stdio)
+    } else {
+        match request {
+            Request::Cancel { .. } | Request::CancelSubmission { .. } => {
+                return Ok((engine.cancel_and_wait(request, caller)?, None));
             }
-        }
-        Request::SubmitGate { .. } => (engine.submit_gate(request)?, None),
-        Request::SerialProve { .. } => (engine.submit_prove_as(request, caller)?, None),
-        Request::SubmitRepro { .. } => (engine.submit_repro(request)?, None),
-        Request::Attach { id } => (RequestId(id), stdio),
-        request => {
-            let reply = engine.control(Message::Request(request), caller)?;
-            return Ok((single(reply), None));
+            Request::AttachSubmission {
+                submission_token,
+                fingerprint,
+            } => {
+                let id = engine.submission_id(&submission_token, fingerprint.as_deref())?;
+                if fingerprint.is_some()
+                    && let Some(events) = engine.queued_retry(&id)
+                {
+                    return Ok((events, None));
+                }
+                let stdio = stdio.filter(|_| engine.is_run(&id));
+                (id, stdio)
+            }
+            Request::SubmitRun { .. } => (engine.submit_run(request, stdio.unwrap())?, None),
+            Request::SubmitGate { .. } => (engine.submit_gate(request)?, None),
+            Request::SerialProve { .. } => (engine.submit_prove_as(request, caller)?, None),
+            Request::SubmitRepro { .. } => (engine.submit_repro(request)?, None),
+            Request::Attach { id } => (RequestId(id), stdio),
+            request => {
+                let reply = engine.control(Message::Request(request), caller)?;
+                return Ok((single(reply), None));
+            }
         }
     };
     let events = engine.attach(id.clone(), stdio)?;

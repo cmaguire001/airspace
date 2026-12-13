@@ -164,6 +164,7 @@ fn connect_until(path: &Path, deadline: Instant, interruptible: bool) -> Result<
             proto,
             min_proto,
             submission_tokens,
+            submission_fingerprints,
             server_version,
             pid,
         }))) => {
@@ -172,8 +173,8 @@ fn connect_until(path: &Path, deadline: Instant, interruptible: bool) -> Result<
                     "daemon speaks protocol {min_proto}..={proto}; aspc speaks {PROTOCOL}"
                 )));
             }
-            if !submission_tokens {
-                return Err(skew("daemon lacks submission tokens"));
+            if !submission_tokens || !submission_fingerprints {
+                return Err(skew("daemon lacks fingerprinted submission tokens"));
             }
             conn.reader.get_mut().deadline = None;
             conn.server_version = server_version;
@@ -341,6 +342,12 @@ pub fn recover(
                     Response::Accepted { .. } if !cancelling => {
                         *original = conn;
                         return Ok(Message::Response(reply));
+                    }
+                    Response::Error {
+                        ref code,
+                        ref message,
+                    } if code == "submission_conflict" => {
+                        return Err(error_failure(code, message));
                     }
                     Response::Error { ref code, .. } if code == "unknown_id" => {}
                     _ => break,

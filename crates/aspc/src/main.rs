@@ -30,8 +30,8 @@ use airspace_model::{
     IdSource as _, RequestKind, ThreadRange, WallIds, parse_duration, parse_size,
 };
 use airspace_proto::{
-    ExitCode, GateResult, Guard, LintFinding, Message, Outcome, PROTOCOL, Request, Response,
-    RunResult, Severity, Threads,
+    ExitCode, GateResult, Guard, Message, Outcome, PROTOCOL, Request, Response, RunResult,
+    Severity, Threads,
 };
 use airspace_term::{Level, render_guard, render_progress};
 use clap::Parser as _;
@@ -352,12 +352,18 @@ pub enum Stream<'a> {
         socket: PathBuf,
         grace: Duration,
         stdio: Option<StdHandles>,
+        fingerprint: Option<String>,
     },
     Local(LocalEvents<'a>),
 }
 
 impl Stream<'_> {
-    pub fn daemon(ctx: &Ctx, conn: Conn, stdio: Option<StdHandles>) -> Self {
+    pub fn daemon(
+        ctx: &Ctx,
+        conn: Conn,
+        stdio: Option<StdHandles>,
+        fingerprint: Option<String>,
+    ) -> Self {
         let grace = ctx
             .config()
             .map_or(Duration::from_secs(30), |config| config.queue.client_grace);
@@ -365,6 +371,7 @@ impl Stream<'_> {
             conn,
             socket: ctx.socket.clone(),
             grace,
+            fingerprint,
             stdio,
         }
     }
@@ -376,6 +383,7 @@ impl Stream<'_> {
                 conn,
                 socket,
                 grace,
+                fingerprint,
                 stdio,
             } => {
                 if let Ok(Some(message)) = conn.recv() {
@@ -385,6 +393,7 @@ impl Stream<'_> {
                 let request = match (token, id) {
                     (Some(token), _) => Request::AttachSubmission {
                         submission_token: token.to_owned(),
+                        fingerprint: fingerprint.clone(),
                     },
                     (None, Some(id)) => Request::Attach { id: id.to_owned() },
                     _ => {
@@ -431,6 +440,7 @@ impl Stream<'_> {
                 conn,
                 socket,
                 grace,
+                fingerprint,
                 ..
             } => {
                 let token = token.ok_or_else(|| {
@@ -438,6 +448,9 @@ impl Stream<'_> {
                 })?;
                 let request = Request::CancelSubmission {
                     submission_token: token.to_owned(),
+                    fingerprint: fingerprint.clone().ok_or_else(|| {
+                        Failure::new(ExitCode::OutcomeUnknown, "missing submission fingerprint")
+                    })?,
                 };
                 client::recover(conn, socket, request, *grace, None).map(Some)
             }
@@ -470,8 +483,6 @@ pub struct Follow {
     pub print_logs: PrintLogs,
     pub report: Option<PathBuf>,
     pub serial: SerialWrite,
-    pub extra_lint: Vec<LintFinding>,
-    pub lint_fails: bool,
     pub prove: Option<(u32, Option<u64>)>,
     /// `run` leaves stdout to the command, so its events are never printed as JSON.
     pub json_events: bool,
@@ -483,8 +494,6 @@ impl Follow {
             print_logs,
             report,
             serial: SerialWrite::No,
-            extra_lint: Vec::new(),
-            lint_fails: false,
             prove: None,
             json_events: true,
         }
@@ -501,6 +510,7 @@ fn follow(
     token: Option<&str>,
 ) -> Done {
     let mut id: Option<String> = None;
+    let mut json_events = options.json_events;
     loop {
         let mut next = stream.next(id.as_deref(), token);
         if let Some(signal) = interrupt::pending() {
@@ -529,7 +539,10 @@ fn follow(
             continue;
         };
         match response {
-            Response::Accepted { id: accepted, .. } => {
+            Response::Accepted {
+                id: accepted, run, ..
+            } => {
+                json_events &= !run;
                 if id.is_none()
                     && let Some((runs, seed)) = options.prove
                 {
@@ -538,13 +551,13 @@ fn follow(
                 id = Some(accepted);
             }
             Response::Error { code, message } => {
+                if code == "submission_conflict" {
+                    return Err(client::error_failure(&code, &message));
+                }
                 if token.is_some()
                     && (id.is_some()
-                        || (observer && code == "unknown_id")
-                        || matches!(
-                            code.as_str(),
-                            "internal" | "daemon_unreachable" | "outcome_unknown"
-                        ))
+                        || (observer && matches!(code.as_str(), "unknown_id" | "internal"))
+                        || matches!(code.as_str(), "daemon_unreachable" | "outcome_unknown"))
                 {
                     return Err(Failure::new(ExitCode::OutcomeUnknown, message));
                 }
@@ -576,7 +589,7 @@ fn follow(
                 return finish_run(&result, options.report.as_deref());
             }
             event => {
-                if ctx.json && options.json_events && is_gate_event(&event) {
+                if ctx.json && json_events && is_gate_event(&event) {
                     ctx.print_json(&event)?;
                 }
                 if let Some(line) = render_progress(&event, ctx.err_level) {
@@ -648,11 +661,6 @@ fn finish_gate(
     mut result: GateResult,
     options: &Follow,
 ) -> Done {
-    let added_errors = merge_lint(&mut result.lint, &options.extra_lint);
-    if options.lint_fails && added_errors && result.outcome == Outcome::Passed {
-        result.outcome = Outcome::Failed;
-        result.exit_code = 1;
-    }
     let write = match options.serial {
         SerialWrite::No => false,
         SerialWrite::Yes => true,
@@ -702,17 +710,6 @@ fn finish_gate(
         println!("{}", result.id);
     }
     Ok(code)
-}
-
-fn merge_lint(lint: &mut Vec<LintFinding>, extra: &[LintFinding]) -> bool {
-    let mut added_errors = false;
-    for finding in extra {
-        if !lint.contains(finding) {
-            added_errors |= finding.severity == Severity::Error;
-            lint.push(finding.clone());
-        }
-    }
-    added_errors
 }
 
 fn pending_for_gate(stream: &mut Stream<'_>, result: &GateResult) -> bool {
@@ -905,10 +902,6 @@ fn gate(ctx: &Ctx, args: GateArgs) -> Done {
             airspace_model::Guard::Off => Guard::Off,
         },
     };
-    let extra_lint = match &args.base {
-        Some(_) => lint_cmd::untracked_findings(&repo, decl.as_ref())?,
-        None => Vec::new(),
-    };
     let request = Request::SubmitGate {
         submission_token: Some(submission_token(args.submission.token)?),
         id: None,
@@ -932,10 +925,6 @@ fn gate(ctx: &Ctx, args: GateArgs) -> Done {
         } else {
             SerialWrite::No
         },
-        extra_lint,
-        lint_fails: decl
-            .as_ref()
-            .is_some_and(|decl| decl.lint.gate == airspace_decl::LintGate::Fail),
         prove: None,
         json_events: true,
     };
@@ -1035,9 +1024,7 @@ fn run(ctx: &Ctx, args: RunArgs) -> Done {
             parse_size(text).map_err(|error| Failure::usage(format!("--mem {text}: {error}")))
         })
         .transpose()?;
-    if args.submission.token.is_none()
-        && env_var("AIRSPACE_JOB_ID").is_some_and(|value| !value.is_empty())
-    {
+    if env_var("AIRSPACE_JOB_ID").is_some_and(|value| !value.is_empty()) {
         if ctx.no_local {
             ctx.connect()?;
         }
@@ -1097,10 +1084,13 @@ fn follow_daemon(
         Request::Attach { .. } | Request::AttachSubmission { .. }
     );
     let token = match &request {
-        Request::AttachSubmission { submission_token } => Some(submission_token.clone()),
+        Request::AttachSubmission {
+            submission_token, ..
+        } => Some(submission_token.clone()),
         _ => request.submission_token().map(str::to_owned),
     };
     request.validate().map_err(Failure::usage)?;
+    let fingerprint = request.submission_fingerprint();
     let message = Message::Request(request);
     interrupt::check()?;
     let sent = match &stdio {
@@ -1109,7 +1099,7 @@ fn follow_daemon(
     };
     let result = match sent {
         Ok(()) => {
-            let mut stream = Stream::daemon(ctx, conn, stdio);
+            let mut stream = Stream::daemon(ctx, conn, stdio, fingerprint);
             follow(ctx, &mut stream, options, observer, token.as_deref())
         }
         Err(error) if error.kind() == io::ErrorKind::InvalidData => {
@@ -1200,7 +1190,10 @@ fn attach(ctx: &Ctx, args: cli::AttachArgs) -> Done {
     };
     let (request, stdio, json_events) = if let Some(submission_token) = args.submission_token {
         (
-            Request::AttachSubmission { submission_token },
+            Request::AttachSubmission {
+                submission_token,
+                fingerprint: None,
+            },
             Some(StdHandles::new()),
             true,
         )

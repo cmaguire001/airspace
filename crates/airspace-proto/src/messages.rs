@@ -94,9 +94,12 @@ pub enum Request {
     },
     AttachSubmission {
         submission_token: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fingerprint: Option<String>,
     },
     CancelSubmission {
         submission_token: String,
+        fingerprint: String,
     },
     Attach {
         id: String,
@@ -217,10 +220,20 @@ impl Request {
         }
     }
 
+    pub fn submission_fingerprint(&self) -> Option<String> {
+        self.submission_token()?;
+        let bytes = serde_json::to_vec(self).expect("submission fields serialize to JSON");
+        Some(blake3::hash(&bytes).to_hex().to_string())
+    }
+
     pub fn validate(&self) -> Result<(), &'static str> {
         let token = match self {
-            Self::AttachSubmission { submission_token }
-            | Self::CancelSubmission { submission_token } => Some(submission_token.as_str()),
+            Self::AttachSubmission {
+                submission_token, ..
+            }
+            | Self::CancelSubmission {
+                submission_token, ..
+            } => Some(submission_token.as_str()),
             _ => self.submission_token(),
         };
         if let Some(token) = token
@@ -341,12 +354,16 @@ pub enum Response {
         min_proto: u32,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         submission_tokens: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        submission_fingerprints: bool,
         server_version: String,
         pid: u32,
     },
     Accepted {
         id: String,
         state: AcceptedState,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        run: bool,
     },
     Status(Box<StatusDoc>),
     Queue {

@@ -625,7 +625,7 @@ mod workspace {
         ("airspace-lint", "airspace-proto globset", "tempfile"),
         ("airspace-memory", "airspace-model", ""),
         ("airspace-model", "jiff serde toml", "proptest"),
-        ("airspace-proto", "serde serde_json", ""),
+        ("airspace-proto", "blake3 serde serde_json", ""),
         (
             "airspace-provision",
             "airspace-decl airspace-model",
@@ -675,6 +675,7 @@ publish = false
 rust-version = "1.88"
 
 [workspace.dependencies]
+blake3 = "=1.8.7"
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 toml = "=1.2.3"
