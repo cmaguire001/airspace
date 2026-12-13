@@ -13,6 +13,7 @@ pub struct RunContext {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InterruptKind {
+    Environment,
     /// The shard hit its memory cap; re-run once with a raised prior.
     MemoryCap,
     /// A resource setup hook failed or timed out.
@@ -26,6 +27,7 @@ impl InterruptKind {
         match self {
             Self::MemoryCap => "memory_cap",
             Self::Setup => "setup",
+            Self::Environment => "environment",
             Self::Lost => "lost",
         }
     }

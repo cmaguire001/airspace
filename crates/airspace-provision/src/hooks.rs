@@ -34,8 +34,8 @@ impl fmt::Display for HookError {
                 exit_code: Some(code),
             } => write!(f, "setup hook exited {code}"),
             Self::Failed { exit_code: None } => f.write_str("setup hook timed out or was killed"),
-            Self::ReservedKey { line, key } => {
-                write!(f, "hook output line {line}: {key} is reserved for airspace")
+            Self::ReservedKey { line, .. } => {
+                write!(f, "hook output line {line} uses a reserved airspace key")
             }
             Self::MissingEquals { line } => {
                 write!(f, "hook output line {line} is not KEY=VALUE")

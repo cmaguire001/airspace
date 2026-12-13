@@ -299,7 +299,7 @@ fn only_matching_finished_gate_details_produce_toasts() {
     after.sampled_at = NEXT.into();
     after.gates.clear();
     let following = after.clone();
-    let (_, Reply::Document(airspace_proto::Message::Response(Response::GateDetail(mut running)))) =
+    let (_, Reply::Document(Response::GateDetail(mut running))) =
         finished("g-7f3a", "passed", 182_000, &[])
     else {
         panic!("expected gate detail")
@@ -350,7 +350,7 @@ fn only_matching_finished_gate_details_produce_toasts() {
 
 #[test]
 fn the_toast_leads_with_the_project_and_gate_before_the_id() {
-    let (_, Reply::Document(airspace_proto::Message::Response(Response::GateDetail(detail)))) =
+    let (_, Reply::Document(Response::GateDetail(detail))) =
         finished("g-a210", "passed", 182_000, &[])
     else {
         panic!("expected gate detail")
@@ -389,7 +389,7 @@ fn passing_comparison_scales_when_wall_wins_and_when_both_are_zero() {
             ["5124095576030h 25m", "10248191152060h 51m"],
         ),
     ] {
-        let (_, Reply::Document(airspace_proto::Message::Response(Response::GateDetail(detail)))) =
+        let (_, Reply::Document(Response::GateDetail(detail))) =
             finished("g-a210", "passed", wall, shards)
         else {
             panic!("expected gate detail")

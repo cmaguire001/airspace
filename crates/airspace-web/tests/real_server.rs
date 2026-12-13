@@ -202,3 +202,16 @@ fn config_set_of_a_dashboard_key_is_refused_by_the_server_even_with_the_token() 
     assert_eq!(body(&response)["code"], "forbidden");
     assert_eq!(fs::read_to_string(&daemon.config).unwrap(), MACHINE);
 }
+
+#[test]
+fn a_dashboard_token_does_not_allow_socket_submission_tokens_on_serial_prove() {
+    let daemon = Daemon::start();
+    let token = daemon.mint();
+    let response = daemon.write(
+        "serial_prove",
+        Some(&token),
+        r#"{"repo":"/src/repo","step":"unit","unit":"a","runs":3,"submission_token":"socket-only"}"#,
+    );
+    assert_eq!(response.status, 403, "{}", response.text());
+    assert_eq!(body(&response)["code"], "forbidden");
+}

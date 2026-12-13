@@ -56,10 +56,19 @@ pub(crate) fn serve(stream: UnixStream, handle: &EngineHandle, peer_uid: u32) {
     let Some(request) = conn.read_or_refuse() else {
         return;
     };
+    let submission =
+        matches!(&request, Message::Request(request) if request.submission_token().is_some());
     let dispatched = match handle.dispatch_with(Caller::Local, request, conn.fds.take()) {
         Ok(dispatched) => dispatched,
         Err(error) => {
-            let _ = conn.send(&error_message("internal", error.to_string()));
+            let _ = conn.send(&error_message(
+                if submission {
+                    "outcome_unknown"
+                } else {
+                    "internal"
+                },
+                error.to_string(),
+            ));
             return;
         }
     };

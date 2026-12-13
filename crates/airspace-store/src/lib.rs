@@ -136,9 +136,34 @@ fn sync_parent(path: &Path) -> io::Result<()> {
     File::open(parent_dir(path))?.sync_all()
 }
 
+pub fn record_bytes(value: &impl Serialize) -> serde_json::Result<Vec<u8>> {
+    fn omit_environments(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Array(items) => items.iter_mut().for_each(omit_environments),
+            serde_json::Value::Object(fields) => {
+                for (name, field) in fields {
+                    if name == "env"
+                        && let Some(map) = field.as_object_mut()
+                        && map.values().all(serde_json::Value::is_string)
+                    {
+                        map.clear();
+                    } else {
+                        omit_environments(field);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut record = serde_json::to_value(value)?;
+    omit_environments(&mut record);
+    serde_json::to_vec(&record)
+}
+
 fn write_json(path: &Path, value: &impl Serialize) -> Result<(), StoreError> {
     let mut pending = PendingFile::create(path)?;
-    serde_json::to_writer(&mut pending.file, value)?;
+    pending.file.write_all(&record_bytes(value)?)?;
     pending.file.sync_all()?;
     pending.replace(path)?;
     sync_parent(path)?;
@@ -146,7 +171,7 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<(), StoreError> {
 }
 
 fn json_line(value: &impl Serialize) -> Result<Vec<u8>, serde_json::Error> {
-    let mut bytes = serde_json::to_vec(value)?;
+    let mut bytes = record_bytes(value)?;
     bytes.push(b'\n');
     Ok(bytes)
 }

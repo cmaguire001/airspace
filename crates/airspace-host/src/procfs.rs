@@ -20,6 +20,7 @@ pub(crate) struct ProcFs {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct PidStat {
+    pub zombie: bool,
     pub pgrp: u32,
     pub session: u32,
     pub cpu_ticks: u64,
@@ -283,6 +284,7 @@ fn parse_pid_stat(text: &str) -> Option<PidStat> {
     let field = |number: usize| fields.get(number - 3)?.parse::<u64>().ok();
     let pid_field = |number: usize| u32::try_from(field(number)?).ok();
     Some(PidStat {
+        zombie: *fields.first()? == "Z",
         pgrp: pid_field(5)?,
         session: pid_field(6)?,
         cpu_ticks: field(14)? + field(15)?,

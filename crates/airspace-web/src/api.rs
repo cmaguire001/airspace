@@ -196,7 +196,7 @@ fn answer(outcome: Outcome) -> Response<'static> {
         DaemonResponse::Applied { op, detail } => {
             Response::json(200, &json!({ "op": op, "detail": detail }))
         }
-        DaemonResponse::Accepted { id, state } => {
+        DaemonResponse::Accepted { id, state, .. } => {
             Response::json(202, &json!({ "id": id, "state": state }))
         }
         DaemonResponse::Error { code, message } => {

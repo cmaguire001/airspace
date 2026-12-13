@@ -172,6 +172,7 @@ impl Sim {
 
     pub fn run(&self, min: u32, max: u32, fail_fast: bool, preemptible: bool) -> Request {
         Request::SubmitRun {
+            submission_token: None,
             argv: vec![
                 "printf".into(),
                 "%s".into(),
@@ -191,6 +192,8 @@ impl Sim {
 
     pub fn gate(&self, guard: Guard) -> Request {
         Request::SubmitGate {
+            submission_token: None,
+            id: None,
             repo: self.repo.display().to_string(),
             gate: "default".into(),
             steps: vec![],

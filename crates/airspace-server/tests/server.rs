@@ -375,7 +375,7 @@ fn hello_with_protocol_one_answers_the_protocol_range_version_and_pid() {
     assert_eq!(
         client.hello(),
         json!({
-            "type": "hello", "proto": 1, "min_proto": 1,
+            "type": "hello", "proto": 1, "min_proto": 1, "submission_tokens": true, "submission_fingerprints": true,
             "server_version": env!("CARGO_PKG_VERSION"), "pid": std::process::id(),
         })
     );
@@ -899,4 +899,109 @@ fn recv_with_fds_accepts_three_or_none_and_refuses_other_counts() {
         let error = recv_with_fds(right.as_fd(), &mut buf).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidData, "{count} descriptors");
     }
+}
+
+#[test]
+fn retrying_a_gate_token_follows_the_original_request() {
+    let fixture = Fixture::new();
+    let request = json!({
+        "type":"submit_gate", "submission_token":"one-gate", "repo":fixture.repo,
+        "gate":"default", "steps":[], "env":{}, "fallback_argv":["true"],
+        "fail_fast":false, "guard":"off"
+    });
+    let mut engine = fixture.engine();
+    let id = engine
+        .submit_gate(serde_json::from_value(request.clone()).unwrap())
+        .unwrap();
+    let _running = start(fixture.server_config(), engine).unwrap();
+    let pid = fixture.running_pid();
+    let mut retry = fixture.client();
+    retry.send(&request);
+    assert_eq!(retry.recv_until("accepted")["id"], id.as_str());
+    fixture.finish(pid, 0);
+    let finished = retry.recv_until("gate_finished");
+    assert_eq!(finished["result"]["outcome"], "passed");
+    assert_eq!(fixture.jobs.fake.spawns().len(), 1);
+}
+
+#[test]
+fn rejected_token_cannot_cancel_the_owner_of_an_explicit_id() {
+    let fixture = Fixture::new();
+    let _running = fixture.start();
+    let pipes = ClientPipes::new();
+    let mut request = fixture.run_request(false);
+    request["id"] = json!("r-reused");
+    request["submission_token"] = json!("first");
+    let mut owner = fixture.client();
+    owner.send_with(&request, pipes.fds());
+    let pid = fixture.running_pid();
+    let mut other = fixture.client();
+    request["submission_token"] = json!("second");
+    request["argv"] = json!(["false"]);
+    other.send_with(&request, pipes.fds());
+    assert_eq!(other.recv_until("error")["code"], "bad_request");
+    let cancel = fixture.ask(&json!({"type":"cancel_submission","submission_token":"second", "fingerprint":fingerprint(&request)}));
+    assert_eq!(cancel["code"], "unknown_id");
+    assert_eq!(fixture.jobs.fake.signals(), []);
+    fixture.finish(pid, 0);
+    assert_eq!(owner.recv_until("run_finished")["outcome"], "passed");
+}
+
+#[test]
+fn token_cancel_waits_for_exit_and_preserves_the_owner_stream() {
+    let fixture = Fixture::new();
+    let _running = fixture.start();
+    let pipes = ClientPipes::new();
+    let mut request = fixture.run_request(false);
+    request["submission_token"] = json!("cancel-me");
+    let mut owner = fixture.client();
+    owner.send_with(&request, pipes.fds());
+    let pid = fixture.running_pid();
+    let mut cancel = fixture.client();
+    cancel.send(&json!({"type":"cancel_submission","submission_token":"cancel-me", "fingerprint":fingerprint(&request)}));
+    wait_for("stop signal", || fixture.jobs.fake.signals().pop());
+    assert_eq!(
+        poll(
+            &mut [PollFd::new(&cancel.stream, PollFlags::IN)],
+            Some(&Timespec::default())
+        )
+        .unwrap(),
+        0
+    );
+    fixture.finish(pid, 0);
+    let result = cancel.recv_until("run_finished");
+    assert_eq!(result["outcome"], "cancelled");
+    assert_eq!(result["exit_code"], 130);
+    assert_eq!(owner.recv_until("run_finished"), result);
+}
+
+fn fingerprint(value: &Value) -> String {
+    serde_json::from_value::<airspace_proto::Request>(value.clone())
+        .unwrap()
+        .submission_fingerprint()
+        .unwrap()
+}
+
+#[test]
+fn conflicting_token_cannot_follow_or_cancel_the_original_submission() {
+    let fixture = Fixture::new();
+    let _running = fixture.start();
+    let pipes = ClientPipes::new();
+    let mut request = fixture.run_request(false);
+    request["submission_token"] = json!("shared");
+    let mut owner = fixture.client();
+    owner.send_with(&request, pipes.fds());
+    let pid = fixture.running_pid();
+    request["argv"] = json!(["false"]);
+    for op in ["cancel_submission", "attach_submission"] {
+        let reply = fixture.ask(&json!({
+            "type":op, "submission_token":"shared", "fingerprint":fingerprint(&request)
+        }));
+        assert_eq!(reply["code"], "submission_conflict");
+    }
+    let missing = fixture.ask(&json!({"type":"cancel_submission", "submission_token":"shared"}));
+    assert_eq!(missing["code"], "bad_request");
+    assert_eq!(fixture.jobs.fake.signals(), []);
+    fixture.finish(pid, 0);
+    assert_eq!(owner.recv_until("run_finished")["outcome"], "passed");
 }

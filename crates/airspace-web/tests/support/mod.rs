@@ -15,7 +15,7 @@ use airspace_server::{Caller, ServeError};
 use airspace_web::{Backend, WebConfig, serve};
 
 pub enum Reply {
-    Document(Message),
+    Document(Response),
     Fail,
     Closed,
     Never,
@@ -25,7 +25,7 @@ pub enum Reply {
 
 impl From<Response> for Reply {
     fn from(response: Response) -> Self {
-        Self::Document(Message::Response(response))
+        Self::Document(response)
     }
 }
 
@@ -95,7 +95,7 @@ impl Backend for ScriptedBackend {
         assert_eq!(request, Message::Request(expected));
         let (send, receive) = mpsc::channel();
         match reply {
-            Reply::Document(message) => send.send(message).unwrap(),
+            Reply::Document(response) => send.send(Message::Response(response)).unwrap(),
             Reply::Fail => return Err(ServeError::EngineStopped),
             Reply::Closed => {}
             Reply::Never => script.pending.push(send),

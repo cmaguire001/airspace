@@ -1,5 +1,5 @@
 use std::ffi::OsString;
-use std::io::{self, BufReader, ErrorKind, IoSlice, Write as _};
+use std::io::{self, BufReader, ErrorKind, IoSlice, Read, Write};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::MetadataExt as _;
@@ -10,7 +10,10 @@ use std::time::{Duration, Instant};
 use airspace_proto::{
     ExitCode, MIN_PROTOCOL, Message, PROTOCOL, Request, Response, read_line, write_line,
 };
-use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
+use rustix::net::{
+    AddressFamily, SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketAddrUnix,
+    SocketFlags, SocketType,
+};
 
 use crate::Failure;
 
@@ -34,31 +37,119 @@ pub fn socket_path(explicit: Option<&Path>, get: impl Fn(&str) -> Option<OsStrin
     runtime.join("airspace/aspc.sock")
 }
 
-pub struct Conn {
+const HELLO_TIMEOUT: Duration = Duration::from_secs(1);
+
+pub struct DeadlineStream {
     stream: UnixStream,
-    reader: BufReader<UnixStream>,
+    deadline: Option<Instant>,
+    interruptible: bool,
+}
+
+impl DeadlineStream {
+    pub fn connect(path: &Path, deadline: Instant) -> io::Result<Self> {
+        // A Linux Unix socket with a full listen queue would block a normal connect.
+        let socket = rustix::net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+            None,
+        )?;
+        rustix::net::connect(&socket, &SocketAddrUnix::new(path)?)?;
+        let stream = UnixStream::from(socket);
+        stream.set_nonblocking(false)?;
+        Ok(Self {
+            stream,
+            deadline: Some(deadline),
+            interruptible: false,
+        })
+    }
+
+    fn remaining(&self) -> io::Result<Option<Duration>> {
+        let Some(deadline) = self.deadline else {
+            return Ok(None);
+        };
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .map(Some)
+            .ok_or_else(|| ErrorKind::TimedOut.into())
+    }
+}
+
+impl Read for DeadlineStream {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let mut timeout = self.remaining()?;
+            if self.interruptible {
+                if crate::interrupt::pending().is_some() {
+                    return Err(io::Error::other("interrupted"));
+                }
+                let poll = Duration::from_millis(50);
+                timeout = Some(timeout.unwrap_or(poll).min(poll));
+            }
+            self.stream.set_read_timeout(timeout)?;
+            match self.stream.read(bytes) {
+                Err(error)
+                    if self.interruptible
+                        && matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                result => return result,
+            }
+        }
+    }
+}
+
+impl Write for DeadlineStream {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.stream.set_write_timeout(self.remaining()?)?;
+        self.stream.write(bytes)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+pub struct Conn {
+    reader: BufReader<DeadlineStream>,
     pub server_version: String,
     pub pid: u32,
 }
 
 pub enum Connect {
     Ready(Conn),
-    Unreachable,
+    Absent,
 }
 
-/// Connects and completes the hello exchange; a protocol range that excludes this client
-/// is a version-skew failure, any other refusal counts as no daemon.
 pub fn connect(path: &Path) -> Result<Connect, Failure> {
-    let Ok(stream) = UnixStream::connect(path) else {
-        return Ok(Connect::Unreachable);
+    connect_until(path, Instant::now() + HELLO_TIMEOUT, true)
+}
+
+fn connect_until(path: &Path, deadline: Instant, interruptible: bool) -> Result<Connect, Failure> {
+    let unavailable = || {
+        Failure::new(
+            ExitCode::DaemonUnreachable,
+            format!("daemon handshake failed at {}", path.display()),
+        )
     };
-    let reader = match stream.try_clone() {
-        Ok(clone) => BufReader::new(clone),
-        Err(_) => return Ok(Connect::Unreachable),
+    let mut stream = match DeadlineStream::connect(path, deadline) {
+        Ok(stream) => stream,
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return Ok(Connect::Absent);
+        }
+        Err(error) => {
+            return Err(Failure::new(
+                ExitCode::DaemonUnreachable,
+                format!("connect {}: {error}", path.display()),
+            ));
+        }
     };
+    stream.interruptible = interruptible;
     let mut conn = Conn {
-        stream,
-        reader,
+        reader: BufReader::new(stream),
         server_version: String::new(),
         pid: 0,
     };
@@ -67,13 +158,13 @@ pub fn connect(path: &Path) -> Result<Connect, Failure> {
         client: "aspc".into(),
         client_version: CLIENT_VERSION.into(),
     });
-    if conn.send(&hello).is_err() {
-        return Ok(Connect::Unreachable);
-    }
+    write_line(conn.reader.get_mut(), &hello).map_err(|_| unavailable())?;
     match conn.recv() {
         Ok(Some(Message::Response(Response::Hello {
             proto,
             min_proto,
+            submission_tokens,
+            submission_fingerprints,
             server_version,
             pid,
         }))) => {
@@ -82,6 +173,10 @@ pub fn connect(path: &Path) -> Result<Connect, Failure> {
                     "daemon speaks protocol {min_proto}..={proto}; aspc speaks {PROTOCOL}"
                 )));
             }
+            if !submission_tokens || !submission_fingerprints {
+                return Err(skew("daemon lacks fingerprinted submission tokens"));
+            }
+            conn.reader.get_mut().deadline = None;
             conn.server_version = server_version;
             conn.pid = pid;
             Ok(Connect::Ready(conn))
@@ -91,14 +186,16 @@ pub fn connect(path: &Path) -> Result<Connect, Failure> {
         {
             Err(skew(&message))
         }
-        _ => Ok(Connect::Unreachable),
+        _ => Err(unavailable()),
     }
 }
 
 fn skew(message: &str) -> Failure {
     Failure::new(
         ExitCode::VersionSkew,
-        format!("{message} (client protocol {MIN_PROTOCOL}..={PROTOCOL})"),
+        format!(
+            "{message} (client protocol {MIN_PROTOCOL}..={PROTOCOL}), upgrade airspace and restart airspaced"
+        ),
     )
 }
 
@@ -113,7 +210,7 @@ impl Conn {
     }
 
     pub fn send(&mut self, message: &Message) -> io::Result<()> {
-        write_line(&mut self.stream, message)
+        write_line(self.reader.get_mut(), message)
     }
 
     /// Sends one request with the three descriptors attached to the same `sendmsg`, as the
@@ -130,9 +227,11 @@ impl Conn {
         if !control.push(SendAncillaryMessage::ScmRights(&stdio)) {
             return Err(io::Error::other("descriptor buffer too small"));
         }
+        let socket = self.reader.get_mut();
         let sent = loop {
+            socket.stream.set_write_timeout(socket.remaining()?)?;
             match rustix::net::sendmsg(
-                self.stream.as_fd(),
+                socket.stream.as_fd(),
                 &[IoSlice::new(&line)],
                 &mut control,
                 SendFlags::NOSIGNAL,
@@ -142,38 +241,61 @@ impl Conn {
                 Err(error) => return Err(error.into()),
             }
         };
-        self.stream.write_all(&line[sent..])
+        socket.write_all(&line[sent..])
     }
 
     pub fn recv(&mut self) -> io::Result<Option<Message>> {
         read_line(&mut self.reader)
     }
+
+    fn pending_reply(&mut self) -> Option<Response> {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        let ready = poll(
+            &mut [PollFd::new(&self.reader.get_ref().stream, PollFlags::IN)],
+            Some(&Timespec::default()),
+        )
+        .ok()?;
+        if ready == 0 && self.reader.buffer().is_empty() {
+            return None;
+        }
+        self.reader.get_mut().interruptible = false;
+        match self.recv() {
+            Ok(Some(Message::Response(reply))) => Some(reply),
+            _ => None,
+        }
+    }
 }
 
 /// Sends one non-streaming request and returns its single reply.
 pub fn round_trip(conn: &mut Conn, request: Request) -> Result<Response, Failure> {
-    conn.send(&Message::Request(request))
-        .map_err(|error| lost(&error))?;
+    write_line(conn.reader.get_mut(), &Message::Request(request)).map_err(|error| lost(&error))?;
     match conn.recv() {
         Ok(Some(Message::Response(response))) => Ok(response),
         Ok(Some(Message::Request(_))) => Err(Failure::new(
-            ExitCode::Internal,
+            ExitCode::OutcomeUnknown,
             "daemon sent a request instead of a reply",
         )),
         Ok(None) => Err(Failure::new(
-            ExitCode::Internal,
+            ExitCode::OutcomeUnknown,
             "daemon closed the connection without a reply",
         )),
         Err(error) => Err(lost(&error)),
     }
 }
 
-fn lost(error: &io::Error) -> Failure {
-    Failure::new(ExitCode::Internal, format!("daemon connection: {error}"))
+pub fn lost(error: &io::Error) -> Failure {
+    Failure::new(
+        ExitCode::OutcomeUnknown,
+        format!("daemon connection: {error}"),
+    )
 }
 
 pub fn error_failure(code: &str, message: &str) -> Failure {
-    Failure::new(ExitCode::for_error_code(code), message.to_owned())
+    let exit = match ExitCode::for_error_code(code) {
+        ExitCode::DaemonUnreachable => ExitCode::OutcomeUnknown,
+        other => other,
+    };
+    Failure::new(exit, message.to_owned())
 }
 
 /// Turns an `error` reply into a failure; every other reply passes through.
@@ -184,42 +306,69 @@ pub fn check(response: Response) -> Result<Response, Failure> {
     }
 }
 
-/// Reconnects and re-attaches to `id` after the daemon dropped a streaming connection,
-/// retrying for at most `grace`.
-pub fn reattach(
+pub fn recover(
+    original: &mut Conn,
     path: &Path,
-    id: &str,
+    request: Request,
     grace: Duration,
     stdio: Option<[BorrowedFd<'_>; 3]>,
-) -> Result<Conn, Failure> {
+) -> Result<Message, Failure> {
+    let cancelling = matches!(request, Request::CancelSubmission { .. });
     let started = Instant::now();
+    let message = Message::Request(request);
     loop {
-        if let Connect::Ready(mut conn) = connect(path)? {
-            let message = Message::Request(Request::Attach { id: id.to_owned() });
+        if !cancelling {
+            crate::interrupt::check()?;
+        }
+        let budget = if grace.is_zero() {
+            HELLO_TIMEOUT
+        } else {
+            grace.saturating_sub(started.elapsed()).min(HELLO_TIMEOUT)
+        };
+        if let Ok(Connect::Ready(mut conn)) =
+            connect_until(path, Instant::now() + budget, !cancelling)
+        {
             let sent = match stdio {
                 Some(stdio) => conn.send_with_stdio(&message, stdio),
                 None => conn.send(&message),
             };
-            if sent.is_ok() {
-                return Ok(conn);
+            if sent.is_ok()
+                && let Ok(Some(Message::Response(reply))) = conn.recv()
+            {
+                match reply {
+                    Response::RunFinished { .. } | Response::GateFinished { .. } => {
+                        return Ok(Message::Response(reply));
+                    }
+                    Response::Accepted { .. } if !cancelling => {
+                        *original = conn;
+                        return Ok(Message::Response(reply));
+                    }
+                    Response::Error { ref code, .. } if code == "unknown_id" => {}
+                    Response::Error { code, message } => {
+                        return Err(error_failure(&code, &message));
+                    }
+                    _ => break,
+                }
             }
         }
-        if started.elapsed() >= grace {
-            return Err(Failure::new(
-                ExitCode::DaemonUnreachable,
-                format!("lost the daemon while following {id}; reattach with `aspc attach {id}`"),
-            ));
+        if cancelling
+            && let Some(
+                reply @ (Response::Error { .. }
+                | Response::RunFinished { .. }
+                | Response::GateFinished { .. }),
+            ) = original.pending_reply()
+        {
+            return Ok(Message::Response(reply));
         }
-        std::thread::sleep(Duration::from_millis(250));
+        let remaining = grace.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(100)));
     }
-}
-
-pub fn is_disconnect(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        ErrorKind::ConnectionReset
-            | ErrorKind::BrokenPipe
-            | ErrorKind::ConnectionAborted
-            | ErrorKind::UnexpectedEof
-    )
+    let action = if cancelling { "cancel" } else { "reattach" };
+    Err(Failure::new(
+        ExitCode::OutcomeUnknown,
+        format!("could not confirm {action} with the daemon"),
+    ))
 }

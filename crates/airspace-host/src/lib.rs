@@ -16,7 +16,7 @@ use std::sync::{Mutex, PoisonError};
 use airspace_model::HostFacts;
 
 pub use cgroup::CgroupFs;
-pub use shim::shim_main;
+pub use shim::{shim_main, stop_marker};
 pub use traits::*;
 
 use procfs::ProcFs;
@@ -50,6 +50,14 @@ impl LinuxHost {
             shim,
             children: Mutex::new(Vec::new()),
         }
+    }
+
+    pub fn group_active(&self, session: u32, group: u32) -> Result<bool, HostError> {
+        Ok(self
+            .procfs
+            .session_members(session)?
+            .iter()
+            .any(|(_, stat)| stat.pgrp == group && !stat.zombie))
     }
 
     fn reap(&self) {

@@ -177,6 +177,7 @@ fn serial_prove_accepts_100_runs_and_rejects_101_before_planning() {
         },
     );
     let prove = |runs| Request::SerialProve {
+        submission_token: None,
         repo: repo.clone(),
         step: "unit".into(),
         unit: unit.into(),

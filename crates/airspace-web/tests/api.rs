@@ -281,6 +281,7 @@ fn serial_writes() -> Vec<(&'static str, &'static str, Request)> {
             "serial_prove",
             r#"{"repo":"/src/repo","step":"unit","unit":"a","runs":3,"seed":7,"label":"prove a","client":"web"}"#,
             Request::SerialProve {
+                submission_token: None,
                 repo: repo(),
                 step: "unit".into(),
                 unit: "a".into(),
@@ -305,6 +306,7 @@ fn accepted(id: &str) -> Message {
     Message::Response(Response::Accepted {
         id: id.into(),
         state: AcceptedState::Queued,
+        run: false,
     })
 }
 
@@ -482,6 +484,11 @@ fn requests_outside_the_twelve_writes_answer_unknown_op_and_dispatch_nothing() {
             r#"{"id":"g-1","step":null,"shard":1,"label":null}"#,
         ),
         ("attach", r#"{"id":"r-1"}"#),
+        ("attach_submission", r#"{"submission_token":"socket-only"}"#),
+        (
+            "cancel_submission",
+            r#"{"submission_token":"socket-only","fingerprint":"abc"}"#,
+        ),
         ("dashboard_token", r#"{"rotate":true}"#),
         ("status", "{}"),
         (
@@ -718,6 +725,7 @@ fn an_unexpected_reply_answers_internal_and_never_carries_a_token() {
 
 fn prove() -> Request {
     Request::SerialProve {
+        submission_token: None,
         repo: REPO.into(),
         step: "unit".into(),
         unit: "a".into(),

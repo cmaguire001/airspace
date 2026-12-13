@@ -21,6 +21,7 @@ use airspace_proto::Outcome;
 use jiff::tz::TimeZone;
 
 pub use engine::Engine;
+pub use requests::GateLint;
 
 pub type Stdio = [OwnedFd; 3];
 
@@ -58,6 +59,8 @@ impl CallerKind {
 pub enum EngineError {
     EngineBusy,
     UnknownId(RequestId),
+    SubmissionConflict,
+    LintUnknown,
     TooLate(Outcome),
     UnknownProfile(String),
     BadRequest(String),
@@ -71,6 +74,8 @@ impl EngineError {
         match self {
             Self::EngineBusy => "engine_busy",
             Self::UnknownId(_) => "unknown_id",
+            Self::SubmissionConflict => "submission_conflict",
+            Self::LintUnknown => "lint_unknown",
             Self::TooLate(_) => "too_late",
             Self::UnknownProfile(_) => "unknown_profile",
             Self::BadRequest(_) => "bad_request",
@@ -86,6 +91,10 @@ impl fmt::Display for EngineError {
         match self {
             Self::EngineBusy => f.write_str("another engine owns the state directory"),
             Self::UnknownId(id) => write!(f, "unknown request or shard {id}"),
+            Self::SubmissionConflict => {
+                f.write_str("submission token does not match the original request")
+            }
+            Self::LintUnknown => f.write_str("untracked lint verdict unavailable for this gate"),
             Self::TooLate(outcome) => {
                 let outcome = serde_json::to_value(outcome).map_err(|_| fmt::Error)?;
                 write!(

@@ -8,11 +8,11 @@ use std::time::Duration;
 use airspace_decl::GoList;
 use airspace_engine::{CallerKind, Engine, EngineDeps, EngineError};
 use airspace_host::{HostProbe as _, LinuxHost};
-use airspace_model::{EnforcementMode, HostFacts, MachineConfig, WallIds};
+use airspace_model::{EnforcementMode, HostFacts, MachineConfig, RequestId, WallIds};
 use airspace_proto::{ExitCode, Message, Request, Response};
 use jiff::tz::TimeZone;
 
-use crate::Failure;
+use crate::{Conn, Connect, Ctx, Failure};
 
 const POLL: Duration = Duration::from_millis(20);
 const BUSY_RETRY: Duration = Duration::from_millis(200);
@@ -74,9 +74,16 @@ pub fn load_config(paths: &Paths, facts: &HostFacts) -> Result<MachineConfig, Fa
     )
 }
 
-/// Opens the engine on the state directory, waiting while another in-process engine
-/// holds its lock.
-pub fn open_engine(paths: &Paths) -> Result<Engine, Failure> {
+pub enum Backend {
+    Local(Box<Engine>),
+    Daemon(Conn),
+}
+
+pub fn backend(ctx: &Ctx) -> Result<Backend, Failure> {
+    if let Connect::Ready(conn) = ctx.connect()? {
+        return Ok(Backend::Daemon(conn));
+    }
+    let paths = &ctx.paths;
     let host = Arc::new(
         LinuxHost::new()
             .map_err(|error| Failure::new(ExitCode::Internal, format!("host: {error}")))?,
@@ -88,6 +95,9 @@ pub fn open_engine(paths: &Paths) -> Result<Engine, Failure> {
     config.enforcement.mode = EnforcementMode::Advisory;
     let mut announced = false;
     loop {
+        if crate::interrupt::pending().is_some() {
+            return Err(Failure::new(ExitCode::Cancelled, "interrupted"));
+        }
         let deps = EngineDeps {
             state_dir: paths.state_dir.clone(),
             config_path: paths.config.clone(),
@@ -103,7 +113,7 @@ pub fn open_engine(paths: &Paths) -> Result<Engine, Failure> {
             zone: TimeZone::system(),
         };
         match Engine::open(deps) {
-            Ok(engine) => return Ok(engine),
+            Ok(engine) => return Ok(Backend::Local(Box::new(engine))),
             Err(EngineError::EngineBusy) => {
                 if !announced {
                     eprintln!(
@@ -113,6 +123,9 @@ pub fn open_engine(paths: &Paths) -> Result<Engine, Failure> {
                     announced = true;
                 }
                 std::thread::sleep(BUSY_RETRY);
+                if let Connect::Ready(conn) = ctx.connect()? {
+                    return Ok(Backend::Daemon(conn));
+                }
             }
             Err(error) => return Err(engine_failure(&error)),
         }
@@ -161,12 +174,27 @@ pub struct LocalEvents<'a> {
 }
 
 impl LocalEvents<'_> {
+    pub fn cancel(&mut self, id: String) -> Result<(), Failure> {
+        let id = RequestId(id);
+        self.engine
+            .cancel(&id)
+            .map_err(|error| engine_failure(&error))?;
+        while self.engine.cancelling(&id) {
+            self.engine.tick().map_err(|error| engine_failure(&error))?;
+            std::thread::sleep(POLL);
+        }
+        Ok(())
+    }
+
     /// Drives the engine until it emits the next event; `None` once the stream has ended.
     pub fn next(&mut self) -> Result<Option<Message>, Failure> {
         loop {
             match self.events.try_recv() {
                 Ok(message) => return Ok(Some(message)),
                 Err(TryRecvError::Disconnected) => return Ok(None),
+                Err(TryRecvError::Empty) if crate::interrupt::pending().is_some() => {
+                    return Ok(None);
+                }
                 Err(TryRecvError::Empty) => {
                     self.engine.tick().map_err(|error| engine_failure(&error))?;
                     if let Ok(message) = self.events.try_recv() {

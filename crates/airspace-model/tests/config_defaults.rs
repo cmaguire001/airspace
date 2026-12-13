@@ -625,7 +625,7 @@ mod workspace {
         ("airspace-lint", "airspace-proto globset", "tempfile"),
         ("airspace-memory", "airspace-model", ""),
         ("airspace-model", "jiff serde toml", "proptest"),
-        ("airspace-proto", "serde serde_json", ""),
+        ("airspace-proto", "blake3 serde serde_json", ""),
         (
             "airspace-provision",
             "airspace-decl airspace-model",
@@ -657,7 +657,7 @@ mod workspace {
         (
             "aspc",
             "airspace-decl airspace-engine airspace-gate airspace-host airspace-lint airspace-model \
-             airspace-proto airspace-store airspace-term clap jiff rustix serde serde_json",
+             airspace-proto airspace-store airspace-term clap jiff libc rustix serde serde_json",
             "insta proptest tempfile trycmd",
         ),
     ];
@@ -681,6 +681,7 @@ publish = false
 rust-version = "1.88"
 
 [workspace.dependencies]
+blake3 = "=1.8.7"
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 toml = "=1.2.3"
@@ -689,6 +690,7 @@ clap = { version = "=4.6.10", features = ["derive"] }
 rustix = "=1.1.6"
 globset = "=0.4.22"
 jiff = { version = "=1.1.1", features = ["serde"] }
+libc = "=0.2.191"
 tempfile = "=3.27.0"
 insta = "=1.49.0"
 proptest = "=1.12.0"
