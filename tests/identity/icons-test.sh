@@ -16,9 +16,8 @@ for size in 16 32 128; do
         [ -f "$png" ] || fail "$png is missing"
         [ -f "$svg" ] || fail "$svg is missing"
 
-        header=$(od -An -tu1 -N 24 "$png")
-        set -- $header
-        [ "$*" = "137 80 78 71 13 10 26 10 0 0 0 13 73 72 68 82 0 0 0 $size 0 0 0 $size" ] ||
+        header=$(od -An -tu1 -N 24 "$png" | xargs)
+        [ "$header" = "137 80 78 71 13 10 26 10 0 0 0 13 73 72 68 82 0 0 0 $size 0 0 0 $size" ] ||
             fail "$png must have a ${size}x${size} IHDR"
 
         grep -Fq "viewBox=\"0 0 $size $size\"" "$svg" ||
@@ -32,7 +31,8 @@ for size in 16 32 128; do
             '') rim='#A8D5A2' highlight='#DDF5D6' ;;
             -light) rim='#3E6B50' highlight='#24432F' ;;
         esac
-        grep -Fq "stroke=\"$rim\"" "$svg" && grep -Fq "fill=\"$highlight\"" "$svg" ||
+        if ! grep -Fq "stroke=\"$rim\"" "$svg" || ! grep -Fq "fill=\"$highlight\"" "$svg"; then
             fail "$svg must use the identity palette"
+        fi
     done
 done
