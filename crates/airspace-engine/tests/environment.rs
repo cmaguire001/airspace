@@ -341,6 +341,55 @@ fn shard_tmpdir_is_private_and_removed_with_no_hidden_component_under_a_hidden_s
 }
 
 #[test]
+fn shard_tmpdir_holding_read_only_directories_is_removed_without_following_links() {
+    let sim = Sim::new("", None);
+    sim.declaration(ONE_STEP);
+    let mut engine = sim.open();
+    let id = engine.submit_gate(sim.gate(Guard::Off)).unwrap();
+    let events = engine.attach(id, None).unwrap();
+    sim.tick(&mut engine, 1);
+    let spawn = sim.spawner.spawns().pop().unwrap();
+    let tmpdir = Path::new(&spawn.env["TMPDIR"]).to_path_buf();
+
+    let outside = tempfile::tempdir().unwrap();
+    fs::set_permissions(outside.path(), fs::Permissions::from_mode(0o500)).unwrap();
+    let module = tmpdir.join("go/pkg/mod/example");
+    fs::create_dir_all(&module).unwrap();
+    fs::write(module.join("go.mod"), "x").unwrap();
+    std::os::unix::fs::symlink(outside.path(), tmpdir.join("go/outside")).unwrap();
+    fs::set_permissions(&module, fs::Permissions::from_mode(0o555)).unwrap();
+    fs::set_permissions(module.parent().unwrap(), fs::Permissions::from_mode(0o000)).unwrap();
+
+    sim.finish(spawn.pid, 0);
+    sim.tick(&mut engine, 1);
+    assert_eq!(outcome(&events), (Outcome::Passed, 0));
+    assert!(!tmpdir.exists());
+    let mode = fs::metadata(outside.path()).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o500, "a linked directory is not changed");
+}
+
+#[test]
+fn shard_tmpdir_that_cannot_be_removed_does_not_stop_the_engine() {
+    let sim = Sim::new("", None);
+    sim.declaration(ONE_STEP);
+    let mut engine = sim.open();
+    let id = engine.submit_gate(sim.gate(Guard::Off)).unwrap();
+    let events = engine.attach(id, None).unwrap();
+    sim.tick(&mut engine, 1);
+    let spawn = sim.spawner.spawns().pop().unwrap();
+    let tmpdir = Path::new(&spawn.env["TMPDIR"]).to_path_buf();
+    fs::remove_dir(&tmpdir).unwrap();
+    fs::write(&tmpdir, "not a directory").unwrap();
+
+    sim.finish(spawn.pid, 0);
+    sim.tick(&mut engine, 1);
+    assert_eq!(outcome(&events), (Outcome::Passed, 0));
+    assert!(tmpdir.exists());
+    fs::remove_file(&tmpdir).unwrap();
+    fs::remove_dir(tmpdir.parent().unwrap()).unwrap();
+}
+
+#[test]
 fn shard_is_not_started_in_a_temp_root_other_users_can_enter() {
     let sim = Sim::new("", None);
     sim.declaration(ONE_STEP);
