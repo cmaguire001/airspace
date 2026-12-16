@@ -635,12 +635,16 @@ impl Engine {
         })
     }
 
-    fn fallback_command(&self, id: &RequestId) -> Option<&[String]> {
-        let mut request = &self.requests.get(id)?.request;
-        while let Request::SubmitRepro { id, .. } = request {
-            request = &self.requests.get(&RequestId(id.clone()))?.request;
+    fn root_request(&self, id: &RequestId) -> Option<&RequestState> {
+        let mut state = self.requests.get(id)?;
+        while let Request::SubmitRepro { id, .. } = &state.request {
+            state = self.requests.get(&RequestId(id.clone()))?;
         }
-        if let Request::SubmitGate { fallback_argv, .. } = request {
+        Some(state)
+    }
+
+    fn fallback_command(&self, id: &RequestId) -> Option<&[String]> {
+        if let Request::SubmitGate { fallback_argv, .. } = &self.root_request(id)?.request {
             fallback_argv.as_deref()
         } else {
             None
@@ -741,7 +745,12 @@ impl Engine {
                 if matching.next().is_some() {
                     return Err(unknown());
                 }
-                if shard.env.is_empty() && !shard.generated_env_only {
+                // A request reloaded from the ledger has lost its environment.
+                let inputs_held = !shard.env.is_empty()
+                    && self
+                        .root_request(&RequestId(id.clone()))
+                        .is_some_and(|root| root.origin == Origin::Submission);
+                if !inputs_held && !shard.generated_env_only {
                     return Err(bad(
                         "original shard environment unavailable, resubmit the gate",
                     ));
@@ -882,7 +891,15 @@ impl Engine {
             Request::SerialProve { label, client, .. } => {
                 (label.clone(), client.clone(), BTreeMap::new())
             }
-            Request::SubmitRepro { label, .. } => (label.clone(), None, BTreeMap::new()),
+            // A setup hook sees only the job's environment, not the shard's recorded one.
+            Request::SubmitRepro { id, label, .. } => {
+                let root = self.root_request(&RequestId(id.clone()));
+                let env = match root.map(|root| &root.request) {
+                    Some(Request::SubmitGate { env, .. }) => env.clone(),
+                    _ => BTreeMap::new(),
+                };
+                (label.clone(), None, env)
+            }
             _ => unreachable!(),
         };
         let uses = self.shard_resources(id, shard);

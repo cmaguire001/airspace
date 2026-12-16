@@ -102,6 +102,80 @@ fn gate_and_repro_keep_inputs_only_in_memory() {
 }
 
 #[test]
+fn repro_hooks_get_the_original_environment_or_nothing_runs() {
+    let sim = Sim::new("[resources]\nidle_teardown = '1ms'\n", None);
+    sim.declaration("version = 1\n[resources.db]\nsetup = 'make {name}'\nteardown = 'drop {name}'\n[steps.unit]\nrun = 'unit'\nuses = ['db']\n[gates]\ndefault = ['unit']\n");
+    let mut engine = sim.open();
+    let mut request = sim.gate(Guard::Off);
+    let Request::SubmitGate { env, .. } = &mut request else {
+        unreachable!()
+    };
+    for (key, value) in VARIABLES {
+        env.insert(key.into(), value.into());
+    }
+    let repro = |id: &str| Request::SubmitRepro {
+        submission_token: None,
+        id: id.into(),
+        step: None,
+        shard: 1,
+        label: None,
+    };
+    let mut ids = vec![engine.submit_gate(request).unwrap()];
+    // The original gate, a repro of it, then a repro of that repro.
+    for round in 0..3 {
+        if round > 0 {
+            let source = ids[round - 1].to_string();
+            ids.push(engine.submit_repro(repro(&source)).unwrap());
+        }
+        let events = engine.attach(ids[round].clone(), None).unwrap();
+        sim.tick(&mut engine, 1);
+        let setup = sim.spawner.spawns().pop().unwrap();
+        assert!(setup.command.starts_with("make "), "{}", setup.command);
+        for (key, value) in VARIABLES {
+            assert_eq!(
+                setup.env.get(key).map(String::as_str),
+                Some(value),
+                "round {round}"
+            );
+        }
+        sim.finish(setup.pid, 0);
+        sim.tick(&mut engine, 1);
+        sim.finish(sim.spawner.spawns().pop().unwrap().pid, 0);
+        sim.tick(&mut engine, 1);
+        assert_eq!(outcome(&events), (Outcome::Passed, 0));
+        sim.tick(&mut engine, 10);
+        let teardown = sim.spawner.spawns().pop().unwrap();
+        assert!(
+            teardown.command.starts_with("drop "),
+            "{}",
+            teardown.command
+        );
+        sim.finish(teardown.pid, 0);
+        sim.tick(&mut engine, 1);
+    }
+    check_files(&sim.state);
+    drop(engine);
+    // A saved environment that startup cannot scrub is still not one the engine holds.
+    let run = sim.state.join(format!("runs/{}", ids[0]));
+    let path = run.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    manifest["shards"][0]["env"] = serde_json::json!({"STALE": "value"});
+    fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    fs::set_permissions(&run, fs::Permissions::from_mode(0o500)).unwrap();
+    let mut engine = sim.open();
+    fs::set_permissions(&run, fs::Permissions::from_mode(0o700)).unwrap();
+    let spawned = sim.spawner.spawns().len();
+    for id in &ids {
+        let error = engine.submit_repro(repro(&id.to_string())).unwrap_err();
+        assert_eq!(error.code(), "bad_request", "{error}");
+        assert!(error.to_string().contains("environment"), "{error}");
+    }
+    sim.tick(&mut engine, 1);
+    assert_eq!(sim.spawner.spawns().len(), spawned);
+}
+
+#[test]
 fn queued_run_cannot_be_revived_by_attach_after_restart() {
     let sim = Sim::new("", None);
     let mut engine = sim.open();
