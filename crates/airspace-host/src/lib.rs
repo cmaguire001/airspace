@@ -19,6 +19,11 @@ pub use cgroup::CgroupFs;
 pub use shim::{shim_main, stop_marker};
 pub use traits::*;
 
+#[must_use]
+pub fn user_id() -> u32 {
+    rustix::process::getuid().as_raw()
+}
+
 use procfs::ProcFs;
 
 /// The real host: [`HostProbe`] over `/proc` and `/sys`, [`Spawner`] through the shim, and

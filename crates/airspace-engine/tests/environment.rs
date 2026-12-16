@@ -1,6 +1,7 @@
 mod sim_support;
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
 use airspace_proto::{Guard, Outcome, Request};
@@ -303,4 +304,67 @@ fn startup_scrubs_legacy_plans_and_manifests_and_quarantines_hook_logs() {
         );
         assert!(plan_path.is_file() && manifest_path.is_file());
     }
+}
+
+fn hidden(path: &Path) -> bool {
+    path.components()
+        .any(|part| part.as_os_str().to_string_lossy().starts_with('.'))
+}
+
+const ONE_STEP: &str = "version = 1\n[steps.unit]\nrun = 'true'\n[gates]\ndefault = ['unit']\n";
+
+#[test]
+fn shard_tmpdir_is_private_and_removed_with_no_hidden_component_under_a_hidden_state_directory() {
+    let sim = Sim::new("", None);
+    assert!(
+        hidden(&sim.state),
+        "tempfile names its directories .tmpXXXXXX"
+    );
+    sim.declaration(ONE_STEP);
+    let mut engine = sim.open();
+    let id = engine.submit_gate(sim.gate(Guard::Off)).unwrap();
+    let events = engine.attach(id, None).unwrap();
+    sim.tick(&mut engine, 1);
+    let spawn = sim.spawner.spawns().pop().unwrap();
+    let tmpdir = Path::new(&spawn.env["TMPDIR"]).to_path_buf();
+    assert_eq!(spawn.env["AIRSPACE_TMPDIR"], spawn.env["TMPDIR"]);
+    assert!(!hidden(&tmpdir), "{}", tmpdir.display());
+    for dir in [tmpdir.as_path(), tmpdir.parent().unwrap()] {
+        let mode = fs::metadata(dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "{}", dir.display());
+    }
+    fs::write(tmpdir.join("left-behind"), "x").unwrap();
+    sim.finish(spawn.pid, 0);
+    sim.tick(&mut engine, 1);
+    assert_eq!(outcome(&events), (Outcome::Passed, 0));
+    assert!(!tmpdir.exists());
+}
+
+#[test]
+fn shard_is_not_started_in_a_temp_root_other_users_can_enter() {
+    let sim = Sim::new("", None);
+    sim.declaration(ONE_STEP);
+    let mut engine = sim.open();
+    let first = engine.submit_gate(sim.gate(Guard::Off)).unwrap();
+    let events = engine.attach(first, None).unwrap();
+    sim.tick(&mut engine, 1);
+    let spawn = sim.spawner.spawns().pop().unwrap();
+    let root = Path::new(&spawn.env["TMPDIR"])
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    sim.finish(spawn.pid, 0);
+    sim.tick(&mut engine, 1);
+    assert_eq!(outcome(&events), (Outcome::Passed, 0));
+
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o777)).unwrap();
+    let started = sim.spawner.spawns().len();
+    let second = engine.submit_gate(sim.gate(Guard::Off)).unwrap();
+    let events = engine.attach(second, None).unwrap();
+    sim.tick(&mut engine, 1);
+    assert_eq!(sim.spawner.spawns().len(), started);
+    assert_ne!(outcome(&events).0, Outcome::Passed);
+    assert!(root.exists(), "a refused root is left as it was");
+    fs::remove_dir(root).unwrap();
 }

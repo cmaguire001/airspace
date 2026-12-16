@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt as _, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -434,7 +435,9 @@ impl Engine {
         let candidate = job.reservation.as_ref().unwrap();
         let dir = self.run_dir(&job.spec.request);
         private_dir(&dir)?;
-        let tmpdir = dir.join(format!("{id}.tmp"));
+        let tmp_root = self.job_tmp_root();
+        owned_private_dir(&tmp_root)?;
+        let tmpdir = tmp_root.join(id.to_string());
         private_dir(&tmpdir)?;
         let log = self.log_path(job);
         let exit = dir.join(format!("{id}.exit.json"));
@@ -668,6 +671,29 @@ impl Engine {
         self.deps.state_dir.join("runs").join(id.as_str())
     }
 
+    /// Not under the state directory: tools under test refuse paths with a hidden component such as
+    /// `~/.local/state`, and Unix socket paths stop at 108 bytes.
+    fn job_tmp_root(&self) -> PathBuf {
+        let daemon = fnv1a(self.deps.state_dir.as_os_str().as_bytes());
+        let uid = airspace_host::user_id();
+        std::env::temp_dir().join(format!("airspace-{uid}-{daemon:08x}"))
+    }
+
+    fn remove_job_tmpdir(&self, id: &JobId) -> io::Result<()> {
+        let tmp_root = self.job_tmp_root();
+        // A root that fails the check holds no job of ours, and another user's refuses the removal.
+        if is_private_dir(&tmp_root).unwrap_or(false) {
+            match fs::remove_dir_all(tmp_root.join(id.to_string())) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            // Succeeds only once no other job of this daemon has a directory here.
+            let _ = fs::remove_dir(tmp_root);
+        }
+        Ok(())
+    }
+
     pub(crate) fn log_path(&self, job: &Job) -> PathBuf {
         let name = match &job.shard {
             Some(shard)
@@ -817,6 +843,32 @@ pub(crate) fn private_dir(dir: &Path) -> io::Result<()> {
         .recursive(true)
         .mode(0o700)
         .create(dir)
+}
+
+/// The system temp directory is shared, so another user could have made `dir` first.
+fn owned_private_dir(dir: &Path) -> io::Result<()> {
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+        _ => {}
+    }
+    if is_private_dir(dir)? {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("{} is not a private directory of this user", dir.display()),
+    ))
+}
+
+fn is_private_dir(dir: &Path) -> io::Result<bool> {
+    let found = fs::symlink_metadata(dir)?;
+    Ok(found.is_dir() && found.uid() == airspace_host::user_id() && found.mode() & 0o777 == 0o700)
+}
+
+fn fnv1a(bytes: &[u8]) -> u32 {
+    bytes.iter().fold(0x811c_9dc5, |hash, byte| {
+        (hash ^ u32::from(*byte)).wrapping_mul(0x0100_0193)
+    })
 }
 
 pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
@@ -1154,12 +1206,7 @@ impl Engine {
             duration,
             peak,
         });
-        let tmp = self.run_dir(&request_id).join(format!("{id}.tmp"));
-        match fs::remove_dir_all(tmp) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
+        self.remove_job_tmpdir(id)?;
         if let Some(ShardOutcome::Interrupted {
             kind: InterruptKind::MemoryCap,
             ..
