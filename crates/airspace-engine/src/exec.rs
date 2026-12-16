@@ -2,7 +2,10 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::{
+    DirBuilderExt, FileExt, MetadataExt as _, OpenOptionsExt, PermissionsExt as _,
+};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -434,7 +437,9 @@ impl Engine {
         let candidate = job.reservation.as_ref().unwrap();
         let dir = self.run_dir(&job.spec.request);
         private_dir(&dir)?;
-        let tmpdir = dir.join(format!("{id}.tmp"));
+        let tmp_root = self.job_tmp_root();
+        owned_private_dir(&tmp_root)?;
+        let tmpdir = tmp_root.join(id.to_string());
         private_dir(&tmpdir)?;
         let log = self.log_path(job);
         let exit = dir.join(format!("{id}.exit.json"));
@@ -668,6 +673,50 @@ impl Engine {
         self.deps.state_dir.join("runs").join(id.as_str())
     }
 
+    /// Not under the state directory: tools under test refuse paths with a hidden component such as
+    /// `~/.local/state`, and Unix socket paths stop at 108 bytes.
+    fn job_tmp_root(&self) -> PathBuf {
+        let daemon = fnv1a(self.deps.state_dir.as_os_str().as_bytes());
+        let uid = airspace_host::user_id();
+        std::env::temp_dir().join(format!("airspace-{uid}-{daemon:08x}"))
+    }
+
+    fn remove_job_tmpdir(&self, id: &JobId) {
+        let tmp_root = self.job_tmp_root();
+        // A root that fails the check holds no job of ours, and another user's refuses the removal.
+        if is_private_dir(&tmp_root).unwrap_or(false) {
+            let tmp = tmp_root.join(id.to_string());
+            // Never an engine error: that stops the daemon, and every request on the host with it.
+            if let Err(error) = remove_job_tree(&tmp) {
+                eprintln!(
+                    "airspace: warning: could not remove {}: {error}",
+                    tmp.display()
+                );
+            }
+            // Succeeds only once no other job of this daemon has a directory here.
+            let _ = fs::remove_dir(tmp_root);
+        }
+    }
+
+    /// Stragglers are reported, not signalled: nothing here owns them any more.
+    fn report_left_processes(&self, id: &JobId) {
+        let Some(running) = &self.jobs[id].running else {
+            return;
+        };
+        // Leader first: exiting between the two reads must not count it as a straggler.
+        let leader = u32::from(self.same_process(running).unwrap_or(false));
+        let Ok(usage) = self.deps.host.session_usage(running.pid) else {
+            return;
+        };
+        let left = usage.processes.saturating_sub(leader);
+        if left > 0 {
+            eprintln!(
+                "airspace: warning: job {id} finished with processes still running: {left} in session {}",
+                running.pid
+            );
+        }
+    }
+
     pub(crate) fn log_path(&self, job: &Job) -> PathBuf {
         let name = match &job.shard {
             Some(shard)
@@ -817,6 +866,63 @@ pub(crate) fn private_dir(dir: &Path) -> io::Result<()> {
         .recursive(true)
         .mode(0o700)
         .create(dir)
+}
+
+/// The system temp directory is shared, so another user could have made `dir` first.
+fn owned_private_dir(dir: &Path) -> io::Result<()> {
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+        _ => {}
+    }
+    if is_private_dir(dir)? {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("{} is not a private directory of this user", dir.display()),
+    ))
+}
+
+/// Jobs leave read-only directories behind: Go writes its module cache that way.
+fn remove_job_tree(dir: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(dir) {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            make_writable(dir);
+            fs::remove_dir_all(dir)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+/// Changes directories only, and never through a link, so nothing outside `dir` is touched.
+fn make_writable(dir: &Path) {
+    let Ok(found) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if !found.is_dir() {
+        return;
+    }
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(found.mode() | 0o700));
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            make_writable(&entry.path());
+        }
+    }
+}
+
+fn is_private_dir(dir: &Path) -> io::Result<bool> {
+    let found = fs::symlink_metadata(dir)?;
+    Ok(found.is_dir() && found.uid() == airspace_host::user_id() && found.mode() & 0o777 == 0o700)
+}
+
+fn fnv1a(bytes: &[u8]) -> u32 {
+    bytes.iter().fold(0x811c_9dc5, |hash, byte| {
+        (hash ^ u32::from(*byte)).wrapping_mul(0x0100_0193)
+    })
 }
 
 pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
@@ -1089,6 +1195,7 @@ impl Engine {
             .as_ref()
             .and_then(|running| running.stop)
             .map(|stop| stop.reason);
+        self.report_left_processes(id);
         let finished_at = exit.map_or(self.time.wall, |exit| exit.ended_at);
         let job = &self.jobs[id];
         let mut peak = job.running.as_ref().map_or(0, |running| running.peak);
@@ -1154,12 +1261,7 @@ impl Engine {
             duration,
             peak,
         });
-        let tmp = self.run_dir(&request_id).join(format!("{id}.tmp"));
-        match fs::remove_dir_all(tmp) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
+        self.remove_job_tmpdir(id);
         if let Some(ShardOutcome::Interrupted {
             kind: InterruptKind::MemoryCap,
             ..

@@ -478,7 +478,8 @@ allow = ["fixed-tmp-path"]        # rules switched off for this repo
 ## What a shard receives
 - Environment: the step's `env`, then `AIRSPACE_JOB_ID`, `AIRSPACE_GATE_ID`, `AIRSPACE_STEP`,
   `AIRSPACE_SHARD`, `AIRSPACE_SHARDS`, `AIRSPACE_THREADS` (threads granted at start),
-  `AIRSPACE_TMPDIR` and `TMPDIR` (a fresh empty directory per attempt, removed after it ends),
+  `AIRSPACE_TMPDIR` and `TMPDIR` (a fresh empty directory per attempt, removed after it ends,
+  under `airspace-<uid>-<daemon>` in the daemon's temp directory so no path component is hidden),
   `AIRSPACE_NAME`, `AIRSPACE_PORT_BASE` and `AIRSPACE_PORT_COUNT` (first ports resource),
   `AIRSPACE_PORT_BASE_<RESOURCE>` (resource name upper-cased, `-` to `_`), `AIRSPACE_SEED` (the
   gate's seed: random per gate, the prove seed under `serial prove`, the original under `repro`;
