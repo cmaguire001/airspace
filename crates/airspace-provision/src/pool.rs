@@ -94,6 +94,9 @@ enum State {
     /// Kept until the teardown reports back so a new instance never reuses a name that is still
     /// being dropped.
     Tearing,
+    /// Idle but set up under another gate environment. Reserves its name like `Tearing` but does
+    /// not count against the pool, or a pool full of such instances would refuse the new gate.
+    Replaced,
 }
 
 struct Instance {
@@ -101,6 +104,9 @@ struct Instance {
     resource: String,
     teardown: Option<String>,
     env: Vec<(String, String)>,
+    /// The environment of the gate whose job ran the setup. Held in memory only: the ledger
+    /// records no environment names or values.
+    gate_env: BTreeMap<String, String>,
     state: State,
 }
 
@@ -117,19 +123,26 @@ impl Pools {
         }
     }
 
-    /// Leases an instance of `resource` in `repo` to `job`: the most recently idled one when there
-    /// is one, else a new one if the pool has room.
+    /// Leases an instance of `resource` in `repo` to `job`: the most recently idled one set up
+    /// under `gate_env` when there is one, else a new one if the pool has room. Idle instances
+    /// set up under another environment are torn down; the returned teardowns are for the caller
+    /// to run.
     pub fn acquire(
         &mut self,
         repo: &str,
         resource: &str,
         hook: &Hook,
         job: &JobId,
-    ) -> Result<Acquire, HookError> {
+        gate_env: &BTreeMap<String, String>,
+    ) -> Result<(Acquire, Vec<Teardown>), HookError> {
         let idle = self
             .instances
             .iter()
-            .filter(|(_, instance)| instance.repo == repo && instance.resource == resource)
+            .filter(|(_, instance)| {
+                instance.repo == repo
+                    && instance.resource == resource
+                    && instance.gate_env == *gate_env
+            })
             .filter_map(|(name, instance)| match instance.state {
                 State::Idle { since_ms } => Some((Reverse(since_ms), name)),
                 _ => None,
@@ -145,19 +158,26 @@ impl Pools {
                 job: job.clone(),
                 reusable: true,
             };
-            return Ok(Acquire::Ready {
-                instance: name,
-                env: instance.env.clone(),
-            });
+            return Ok((
+                Acquire::Ready {
+                    instance: name,
+                    env: instance.env.clone(),
+                },
+                Vec::new(),
+            ));
         }
 
         let alive = self
             .instances
             .values()
-            .filter(|instance| instance.repo == repo && instance.resource == resource)
+            .filter(|instance| {
+                instance.repo == repo
+                    && instance.resource == resource
+                    && !matches!(instance.state, State::Idle { .. } | State::Replaced)
+            })
             .count();
         if alive >= hook.pool as usize {
-            return Ok(Acquire::Full);
+            return Ok((Acquire::Full, Vec::new()));
         }
 
         let slug = repo_slug(repo);
@@ -177,6 +197,7 @@ impl Pools {
         };
         let setup = template(&hook.setup)?;
         let teardown = hook.teardown.as_deref().map(template).transpose()?;
+        let teardowns = self.replace_idle(repo, resource);
         self.instances.insert(
             name.clone(),
             Instance {
@@ -184,13 +205,17 @@ impl Pools {
                 resource: resource.to_owned(),
                 teardown,
                 env: Vec::new(),
+                gate_env: gate_env.clone(),
                 state: State::Setup(job.clone()),
             },
         );
-        Ok(Acquire::NeedsSetup {
-            instance: name,
-            setup,
-        })
+        Ok((
+            Acquire::NeedsSetup {
+                instance: name,
+                setup,
+            },
+            teardowns,
+        ))
     }
 
     /// Records the outcome of the setup hook of an instance returned as `NeedsSetup`; `None` when
@@ -242,6 +267,7 @@ impl Pools {
                 resource: record.resource.clone(),
                 teardown: record.teardown.clone(),
                 env: Vec::new(),
+                gate_env: BTreeMap::new(),
                 state: State::Busy {
                     job,
                     reusable: false,
@@ -284,6 +310,7 @@ impl Pools {
                     resource: record.resource.clone(),
                     teardown: record.teardown.clone(),
                     env: Vec::new(),
+                    gate_env: BTreeMap::new(),
                     state: State::Tearing,
                 },
             );
@@ -302,7 +329,7 @@ impl Pools {
         if self
             .instances
             .get(instance)
-            .is_some_and(|entry| matches!(entry.state, State::Tearing))
+            .is_some_and(|entry| matches!(entry.state, State::Tearing | State::Replaced))
         {
             self.instances.remove(instance);
         }
@@ -328,6 +355,27 @@ impl Pools {
                 resource: instance.resource.clone(),
                 instance: name.clone(),
                 teardown: instance.teardown.clone(),
+            })
+            .collect()
+    }
+
+    fn replace_idle(&mut self, repo: &str, resource: &str) -> Vec<Teardown> {
+        let stale: Vec<String> = self
+            .instances
+            .iter()
+            .filter(|(_, instance)| {
+                instance.repo == repo
+                    && instance.resource == resource
+                    && matches!(instance.state, State::Idle { .. })
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        stale
+            .iter()
+            .filter_map(|name| {
+                let teardown = self.condemn(name)?;
+                self.instances.get_mut(name)?.state = State::Replaced;
+                Some(teardown)
             })
             .collect()
     }

@@ -320,9 +320,19 @@ impl Engine {
                 .and_then(Hook::from_decl);
             let acquired = hook.as_ref().map(|hook| {
                 self.pools
-                    .acquire(&repo.to_string_lossy(), &resource, hook, id)
+                    .acquire(&repo.to_string_lossy(), &resource, hook, id, &job.spec.env)
             });
             self.jobs.get_mut(id).unwrap().next_resource += 1;
+            let acquired = match acquired {
+                Some(Ok((acquired, teardowns))) => {
+                    for teardown in teardowns {
+                        self.start_teardown(teardown)?;
+                    }
+                    Some(Ok(acquired))
+                }
+                Some(Err(error)) => Some(Err(error)),
+                None => None,
+            };
             match acquired {
                 None => {}
                 Some(Ok(Acquire::Ready { instance, env })) => {
