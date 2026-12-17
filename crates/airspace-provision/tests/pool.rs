@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use airspace_decl::ResourceDecl;
@@ -47,6 +48,18 @@ fn env(items: &[(&str, &str)]) -> Vec<(String, String)> {
         .collect()
 }
 
+fn acquire(
+    pools: &mut Pools,
+    repo: &str,
+    resource: &str,
+    hook: &Hook,
+    job: &JobId,
+) -> Result<Acquire, HookError> {
+    let (acquired, teardowns) = pools.acquire(repo, resource, hook, job, &BTreeMap::new())?;
+    assert_eq!(teardowns, Vec::new());
+    Ok(acquired)
+}
+
 fn needs_setup(acquire: Acquire) -> (String, String) {
     match acquire {
         Acquire::NeedsSetup { instance, setup } => (instance, setup),
@@ -56,9 +69,7 @@ fn needs_setup(acquire: Acquire) -> (String, String) {
 
 /// Acquires a fresh instance and finishes its setup with `stdout`.
 fn lease(pools: &mut Pools, repo: &str, resource: &str, hook: &Hook, stdout: &str) -> String {
-    let acquired = pools
-        .acquire(repo, resource, hook, &job("j-lease"))
-        .unwrap();
+    let acquired = acquire(pools, repo, resource, hook, &job("j-lease")).unwrap();
     let (instance, _) = needs_setup(acquired);
     let result = pools.setup_finished(&instance, ok(stdout)).unwrap();
     assert!(matches!(result, SetupResult::Ready { .. }), "{result:?}");
@@ -87,7 +98,7 @@ fn a_released_healthy_instance_is_handed_to_the_next_shard_with_its_env_and_no_s
     );
     assert_eq!(pools.release(&instance, true, 1_000), None);
 
-    let next = pools.acquire(REPO, "mysql", &hook, &job("j-2")).unwrap();
+    let next = acquire(&mut pools, REPO, "mysql", &hook, &job("j-2")).unwrap();
     assert_eq!(
         next,
         Acquire::Ready {
@@ -95,6 +106,155 @@ fn a_released_healthy_instance_is_handed_to_the_next_shard_with_its_env_and_no_s
             env: env(&[("DB_URL", "mysql://h/db"), ("DB_NAME", "x")]),
         }
     );
+    assert_eq!(pools.records().len(), 1);
+}
+
+fn gate_env(items: &[(&str, &str)]) -> BTreeMap<String, String> {
+    items
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+        .collect()
+}
+
+/// Leases a fresh instance for a gate with `gate_env` and finishes its setup.
+fn lease_under(
+    pools: &mut Pools,
+    hook: &Hook,
+    gate_env: &BTreeMap<String, String>,
+    stdout: &str,
+) -> String {
+    let (acquired, teardowns) = pools
+        .acquire(REPO, "mysql", hook, &job("j-lease"), gate_env)
+        .unwrap();
+    assert_eq!(teardowns, Vec::new());
+    let (instance, _) = needs_setup(acquired);
+    pools.setup_finished(&instance, ok(stdout)).unwrap();
+    instance
+}
+
+#[test]
+fn an_idle_instance_set_up_under_another_gate_environment_is_replaced() {
+    let mut pools = pools();
+    let hook = hook(4);
+    let first = lease_under(&mut pools, &hook, &gate_env(&[("TOKEN", "a")]), "DSN=one\n");
+    pools.release(&first, true, 1_000);
+
+    let (acquired, teardowns) = pools
+        .acquire(
+            REPO,
+            "mysql",
+            &hook,
+            &job("j-2"),
+            &gate_env(&[("TOKEN", "b")]),
+        )
+        .unwrap();
+    let (second, _) = needs_setup(acquired);
+    assert_ne!(second, first);
+    assert_eq!(
+        teardowns,
+        vec![teardown(&first, &format!("drop.sh {first}"))]
+    );
+    assert_eq!(pools.records().len(), 2);
+
+    pools.teardown_finished(&first);
+    assert_eq!(pools.records().len(), 1);
+}
+
+#[test]
+fn an_idle_instance_is_reused_by_a_gate_with_the_same_environment() {
+    let mut pools = pools();
+    let hook = hook(4);
+    let same = gate_env(&[("TOKEN", "a"), ("MODE", "fast")]);
+    let first = lease_under(&mut pools, &hook, &same, "DSN=one\n");
+    pools.release(&first, true, 1_000);
+
+    let reordered = gate_env(&[("MODE", "fast"), ("TOKEN", "a")]);
+    let (acquired, teardowns) = pools
+        .acquire(REPO, "mysql", &hook, &job("j-2"), &reordered)
+        .unwrap();
+    assert_eq!(
+        acquired,
+        Acquire::Ready {
+            instance: first,
+            env: env(&[("DSN", "one")]),
+        }
+    );
+    assert_eq!(teardowns, Vec::new());
+}
+
+#[test]
+fn a_full_pool_of_idle_instances_from_another_gate_environment_is_not_full() {
+    let mut pools = pools();
+    let hook = hook(1);
+    let first = lease_under(&mut pools, &hook, &gate_env(&[("TOKEN", "a")]), "DSN=one\n");
+    pools.release(&first, true, 1_000);
+
+    let (acquired, teardowns) = pools
+        .acquire(
+            REPO,
+            "mysql",
+            &hook,
+            &job("j-2"),
+            &gate_env(&[("TOKEN", "b")]),
+        )
+        .unwrap();
+    let (second, _) = needs_setup(acquired);
+    assert_ne!(second, first);
+    assert_eq!(
+        teardowns,
+        vec![teardown(&first, &format!("drop.sh {first}"))]
+    );
+
+    let (third, no_teardowns) = pools
+        .acquire(
+            REPO,
+            "mysql",
+            &hook,
+            &job("j-3"),
+            &gate_env(&[("TOKEN", "b")]),
+        )
+        .unwrap();
+    assert_eq!(third, Acquire::Full);
+    assert_eq!(no_teardowns, Vec::new());
+}
+
+#[test]
+fn a_busy_instance_of_another_gate_environment_is_left_alone_and_still_counts() {
+    let mut pools = pools();
+    let hook = hook(1);
+    lease_under(&mut pools, &hook, &gate_env(&[("TOKEN", "a")]), "DSN=one\n");
+
+    let (acquired, teardowns) = pools
+        .acquire(
+            REPO,
+            "mysql",
+            &hook,
+            &job("j-2"),
+            &gate_env(&[("TOKEN", "b")]),
+        )
+        .unwrap();
+    assert_eq!(acquired, Acquire::Full);
+    assert_eq!(teardowns, Vec::new());
+}
+
+#[test]
+fn a_replaced_instance_without_a_teardown_hook_is_forgotten_at_once() {
+    let mut pools = pools();
+    let hook = hook_without_teardown(1);
+    let first = lease_under(&mut pools, &hook, &gate_env(&[("TOKEN", "a")]), "");
+    pools.release(&first, true, 1_000);
+
+    let (acquired, teardowns) = pools
+        .acquire(
+            REPO,
+            "mysql",
+            &hook,
+            &job("j-2"),
+            &gate_env(&[("TOKEN", "b")]),
+        )
+        .unwrap();
+    needs_setup(acquired);
+    assert_eq!(teardowns, Vec::new());
     assert_eq!(pools.records().len(), 1);
 }
 
@@ -106,7 +266,8 @@ fn setup_is_rendered_with_the_instance_name_and_the_repo() {
         teardown: Some("drop.sh {name}".into()),
         pool: 1,
     };
-    let (instance, setup) = needs_setup(pools.acquire(REPO, "mysql", &hook, &job("j-1")).unwrap());
+    let (instance, setup) =
+        needs_setup(acquire(&mut pools, REPO, "mysql", &hook, &job("j-1")).unwrap());
     assert_eq!(setup, format!("create.sh {instance} /work/app"));
     assert_eq!(
         pools.records(),
@@ -126,14 +287,12 @@ fn an_instance_is_not_shared_with_another_repo_or_resource() {
     let first = lease(&mut pools, REPO, "mysql", &hook, "A=1\n");
     pools.release(&first, true, 0);
 
-    let other_repo = pools
-        .acquire("/work/other", "mysql", &hook, &job("j-2"))
-        .unwrap();
+    let other_repo = acquire(&mut pools, "/work/other", "mysql", &hook, &job("j-2")).unwrap();
     assert!(
         matches!(other_repo, Acquire::NeedsSetup { .. }),
         "{other_repo:?}"
     );
-    let other_resource = pools.acquire(REPO, "redis", &hook, &job("j-3")).unwrap();
+    let other_resource = acquire(&mut pools, REPO, "redis", &hook, &job("j-3")).unwrap();
     assert!(
         matches!(other_resource, Acquire::NeedsSetup { .. }),
         "{other_resource:?}"
@@ -145,7 +304,7 @@ fn a_leased_instance_is_not_handed_to_a_second_shard() {
     let mut pools = pools();
     let hook = hook(2);
     let first = lease(&mut pools, REPO, "mysql", &hook, "A=1\n");
-    let (second, _) = needs_setup(pools.acquire(REPO, "mysql", &hook, &job("j-2")).unwrap());
+    let (second, _) = needs_setup(acquire(&mut pools, REPO, "mysql", &hook, &job("j-2")).unwrap());
     assert_ne!(first, second);
 }
 
@@ -157,13 +316,13 @@ fn a_full_pool_answers_full_and_a_release_makes_room() {
     let second = lease(&mut pools, REPO, "mysql", &hook, "A=2\n");
     assert_ne!(first, second);
     assert_eq!(
-        pools.acquire(REPO, "mysql", &hook, &job("j-3")).unwrap(),
+        acquire(&mut pools, REPO, "mysql", &hook, &job("j-3")).unwrap(),
         Acquire::Full
     );
 
     pools.release(&second, true, 5);
     assert_eq!(
-        pools.acquire(REPO, "mysql", &hook, &job("j-3")).unwrap(),
+        acquire(&mut pools, REPO, "mysql", &hook, &job("j-3")).unwrap(),
         Acquire::Ready {
             instance: second,
             env: env(&[("A", "2")]),
@@ -175,9 +334,9 @@ fn a_full_pool_answers_full_and_a_release_makes_room() {
 fn an_instance_still_in_setup_counts_against_the_pool() {
     let mut pools = pools();
     let hook = hook(1);
-    needs_setup(pools.acquire(REPO, "mysql", &hook, &job("j-1")).unwrap());
+    needs_setup(acquire(&mut pools, REPO, "mysql", &hook, &job("j-1")).unwrap());
     assert_eq!(
-        pools.acquire(REPO, "mysql", &hook, &job("j-2")).unwrap(),
+        acquire(&mut pools, REPO, "mysql", &hook, &job("j-2")).unwrap(),
         Acquire::Full
     );
 }
@@ -187,14 +346,12 @@ fn pool_sizes_are_counted_per_repo_and_resource() {
     let mut pools = pools();
     let hook = hook(1);
     lease(&mut pools, REPO, "mysql", &hook, "");
-    let other_repo = pools
-        .acquire("/work/other", "mysql", &hook, &job("j-2"))
-        .unwrap();
+    let other_repo = acquire(&mut pools, "/work/other", "mysql", &hook, &job("j-2")).unwrap();
     assert!(
         matches!(other_repo, Acquire::NeedsSetup { .. }),
         "{other_repo:?}"
     );
-    let other_resource = pools.acquire(REPO, "redis", &hook, &job("j-3")).unwrap();
+    let other_resource = acquire(&mut pools, REPO, "redis", &hook, &job("j-3")).unwrap();
     assert!(
         matches!(other_resource, Acquire::NeedsSetup { .. }),
         "{other_resource:?}"
@@ -210,7 +367,7 @@ fn the_most_recently_idled_instance_is_reused_first() {
     pools.release(&newer, true, 10);
     pools.release(&older, true, 20);
 
-    let next = pools.acquire(REPO, "mysql", &hook, &job("j-2")).unwrap();
+    let next = acquire(&mut pools, REPO, "mysql", &hook, &job("j-2")).unwrap();
     assert_eq!(
         next,
         Acquire::Ready {
@@ -232,11 +389,12 @@ fn an_unhealthy_release_queues_teardown_and_the_instance_is_never_reused() {
     );
 
     assert_eq!(
-        pools.acquire(REPO, "mysql", &hook, &job("j-2")).unwrap(),
+        acquire(&mut pools, REPO, "mysql", &hook, &job("j-2")).unwrap(),
         Acquire::Full
     );
     pools.teardown_finished(&instance);
-    let (replacement, _) = needs_setup(pools.acquire(REPO, "mysql", &hook, &job("j-2")).unwrap());
+    let (replacement, _) =
+        needs_setup(acquire(&mut pools, REPO, "mysql", &hook, &job("j-2")).unwrap());
     assert_eq!(replacement, instance);
 }
 
@@ -244,7 +402,8 @@ fn an_unhealthy_release_queues_teardown_and_the_instance_is_never_reused() {
 fn a_nonzero_setup_exit_marks_the_instance_broken_and_queues_teardown() {
     let mut pools = pools();
     let hook = hook(1);
-    let (instance, _) = needs_setup(pools.acquire(REPO, "mysql", &hook, &job("j-1")).unwrap());
+    let (instance, _) =
+        needs_setup(acquire(&mut pools, REPO, "mysql", &hook, &job("j-1")).unwrap());
     let failed = HookOutput {
         exit_code: Some(3),
         stdout: "A=1\n".into(),
@@ -257,7 +416,7 @@ fn a_nonzero_setup_exit_marks_the_instance_broken_and_queues_teardown() {
         })
     );
     assert_eq!(
-        pools.acquire(REPO, "mysql", &hook, &job("j-2")).unwrap(),
+        acquire(&mut pools, REPO, "mysql", &hook, &job("j-2")).unwrap(),
         Acquire::Full
     );
 }
@@ -266,7 +425,8 @@ fn a_nonzero_setup_exit_marks_the_instance_broken_and_queues_teardown() {
 fn a_setup_timeout_is_a_failed_setup() {
     let mut pools = pools();
     let hook = hook(1);
-    let (instance, _) = needs_setup(pools.acquire(REPO, "mysql", &hook, &job("j-1")).unwrap());
+    let (instance, _) =
+        needs_setup(acquire(&mut pools, REPO, "mysql", &hook, &job("j-1")).unwrap());
     let timed_out = HookOutput {
         exit_code: None,
         stdout: "A=1\n".into(),
@@ -285,7 +445,8 @@ fn a_setup_timeout_is_a_failed_setup() {
 fn a_setup_that_prints_an_airspace_key_fails_even_when_it_exits_zero() {
     let mut pools = pools();
     let hook = hook(1);
-    let (instance, _) = needs_setup(pools.acquire(REPO, "mysql", &hook, &job("j-1")).unwrap());
+    let (instance, _) =
+        needs_setup(acquire(&mut pools, REPO, "mysql", &hook, &job("j-1")).unwrap());
     let result = pools.setup_finished(&instance, ok("A=1\nAIRSPACE_NAME=x\n"));
     assert_eq!(
         result,
@@ -303,7 +464,8 @@ fn a_setup_that_prints_an_airspace_key_fails_even_when_it_exits_zero() {
 fn malformed_setup_output_fails_the_setup() {
     let mut pools = pools();
     let hook = hook(1);
-    let (instance, _) = needs_setup(pools.acquire(REPO, "mysql", &hook, &job("j-1")).unwrap());
+    let (instance, _) =
+        needs_setup(acquire(&mut pools, REPO, "mysql", &hook, &job("j-1")).unwrap());
     let result = pools.setup_finished(&instance, ok("no equals here\n"));
     assert!(
         matches!(
@@ -321,7 +483,8 @@ fn malformed_setup_output_fails_the_setup() {
 fn a_failed_setup_without_a_teardown_hook_frees_its_slot_at_once() {
     let mut pools = pools();
     let hook = hook_without_teardown(1);
-    let (instance, _) = needs_setup(pools.acquire(REPO, "mysql", &hook, &job("j-1")).unwrap());
+    let (instance, _) =
+        needs_setup(acquire(&mut pools, REPO, "mysql", &hook, &job("j-1")).unwrap());
     let failed = HookOutput {
         exit_code: Some(1),
         stdout: String::new(),
@@ -334,7 +497,7 @@ fn a_failed_setup_without_a_teardown_hook_frees_its_slot_at_once() {
         })
     );
     assert_eq!(pools.records(), vec![]);
-    let next = pools.acquire(REPO, "mysql", &hook, &job("j-2")).unwrap();
+    let next = acquire(&mut pools, REPO, "mysql", &hook, &job("j-2")).unwrap();
     assert!(matches!(next, Acquire::NeedsSetup { .. }), "{next:?}");
 }
 
@@ -352,7 +515,7 @@ fn setup_finished_is_ignored_unless_the_instance_is_waiting_for_setup() {
     assert_eq!(pools.setup_finished(&instance, late_failure), None);
     pools.release(&instance, true, 0);
     assert_eq!(
-        pools.acquire(REPO, "mysql", &hook, &job("j-2")).unwrap(),
+        acquire(&mut pools, REPO, "mysql", &hook, &job("j-2")).unwrap(),
         Acquire::Ready {
             instance,
             env: env(&[("A", "1")]),
@@ -366,14 +529,15 @@ fn release_is_ignored_for_an_instance_that_is_not_leased() {
     let hook = hook(1);
     assert_eq!(pools.release("nope", false, 0), None);
 
-    let (instance, _) = needs_setup(pools.acquire(REPO, "mysql", &hook, &job("j-1")).unwrap());
+    let (instance, _) =
+        needs_setup(acquire(&mut pools, REPO, "mysql", &hook, &job("j-1")).unwrap());
     assert_eq!(pools.release(&instance, false, 0), None);
     assert_eq!(pools.records().len(), 1);
 
     pools.setup_finished(&instance, ok("A=1\n"));
     pools.release(&instance, true, 0);
     assert_eq!(pools.release(&instance, false, 0), None);
-    let next = pools.acquire(REPO, "mysql", &hook, &job("j-2")).unwrap();
+    let next = acquire(&mut pools, REPO, "mysql", &hook, &job("j-2")).unwrap();
     assert!(matches!(next, Acquire::Ready { .. }), "{next:?}");
 }
 
@@ -391,11 +555,11 @@ fn an_idle_instance_expires_after_exactly_idle_teardown() {
     );
     assert_eq!(pools.idle_expired(1_000 + IDLE_MS + 5), vec![]);
     assert_eq!(
-        pools.acquire(REPO, "mysql", &hook, &job("j-2")).unwrap(),
+        acquire(&mut pools, REPO, "mysql", &hook, &job("j-2")).unwrap(),
         Acquire::Full
     );
     pools.teardown_finished(&instance);
-    let next = pools.acquire(REPO, "mysql", &hook, &job("j-2")).unwrap();
+    let next = acquire(&mut pools, REPO, "mysql", &hook, &job("j-2")).unwrap();
     assert!(matches!(next, Acquire::NeedsSetup { .. }), "{next:?}");
 }
 
@@ -407,7 +571,7 @@ fn an_instance_in_use_never_expires_and_reuse_restarts_the_idle_clock() {
     assert_eq!(pools.idle_expired(10 * IDLE_MS), vec![]);
 
     pools.release(&instance, true, 0);
-    pools.acquire(REPO, "mysql", &hook, &job("j-2")).unwrap();
+    acquire(&mut pools, REPO, "mysql", &hook, &job("j-2")).unwrap();
     pools.release(&instance, true, IDLE_MS - 1);
     assert_eq!(pools.idle_expired(IDLE_MS), vec![]);
     assert_eq!(pools.idle_expired(2 * IDLE_MS - 1).len(), 1);
@@ -487,11 +651,11 @@ fn a_lease_adopted_after_restart_survives_orphan_cleanup_and_is_torn_down_on_rel
 
     let next_job = job("j-next");
     assert_eq!(
-        after.acquire(REPO, "mysql", &hook, &next_job).unwrap(),
+        acquire(&mut after, REPO, "mysql", &hook, &next_job).unwrap(),
         Acquire::Full
     );
     after.teardown_finished(&busy);
-    needs_setup(after.acquire(REPO, "mysql", &hook, &next_job).unwrap());
+    needs_setup(acquire(&mut after, REPO, "mysql", &hook, &next_job).unwrap());
 }
 
 #[test]
@@ -555,11 +719,12 @@ fn an_orphan_is_returned_once_and_its_name_stays_taken_until_its_teardown_finish
     assert_eq!(pools.orphans(std::slice::from_ref(&record)), vec![]);
 
     assert_eq!(
-        pools.acquire(REPO, "mysql", &hook, &job("j-1")).unwrap(),
+        acquire(&mut pools, REPO, "mysql", &hook, &job("j-1")).unwrap(),
         Acquire::Full
     );
     pools.teardown_finished(&name);
-    let (instance, _) = needs_setup(pools.acquire(REPO, "mysql", &hook, &job("j-1")).unwrap());
+    let (instance, _) =
+        needs_setup(acquire(&mut pools, REPO, "mysql", &hook, &job("j-1")).unwrap());
     assert_eq!(instance, name);
 }
 
@@ -574,7 +739,8 @@ fn a_new_instance_skips_the_name_of_an_orphan_still_being_torn_down() {
         instance: taken.clone(),
         teardown: Some("drop.sh x".into()),
     }]);
-    let (instance, _) = needs_setup(pools.acquire(REPO, "mysql", &hook, &job("j-1")).unwrap());
+    let (instance, _) =
+        needs_setup(acquire(&mut pools, REPO, "mysql", &hook, &job("j-1")).unwrap());
     assert_eq!(instance, instance_name(&repo_slug(REPO), "mysql", 1));
 }
 
@@ -599,10 +765,12 @@ fn no_records_means_no_orphans() {
 fn leased_by_lists_the_instances_a_job_holds() {
     let mut pools = pools();
     let hook = hook(3);
-    let (in_setup, _) = needs_setup(pools.acquire(REPO, "mysql", &hook, &job("j-1")).unwrap());
-    let (busy, _) = needs_setup(pools.acquire(REPO, "mysql", &hook, &job("j-2")).unwrap());
+    let (in_setup, _) =
+        needs_setup(acquire(&mut pools, REPO, "mysql", &hook, &job("j-1")).unwrap());
+    let (busy, _) = needs_setup(acquire(&mut pools, REPO, "mysql", &hook, &job("j-2")).unwrap());
     pools.setup_finished(&busy, ok(""));
-    let (released, _) = needs_setup(pools.acquire(REPO, "mysql", &hook, &job("j-1")).unwrap());
+    let (released, _) =
+        needs_setup(acquire(&mut pools, REPO, "mysql", &hook, &job("j-1")).unwrap());
     pools.setup_finished(&released, ok(""));
     pools.release(&released, true, 0);
 
@@ -620,9 +788,7 @@ fn a_template_with_a_placeholder_that_has_no_value_is_an_error_and_creates_nothi
         setup: "create.sh {threads}".into(),
         ..hook(1)
     };
-    let error = pools
-        .acquire(REPO, "mysql", &bad_setup, &job("j-1"))
-        .unwrap_err();
+    let error = acquire(&mut pools, REPO, "mysql", &bad_setup, &job("j-1")).unwrap_err();
     assert!(matches!(error, HookError::Template { .. }), "{error:?}");
     assert_eq!(pools.records(), vec![]);
 
@@ -630,9 +796,7 @@ fn a_template_with_a_placeholder_that_has_no_value_is_an_error_and_creates_nothi
         teardown: Some("drop.sh {shard}".into()),
         ..hook(1)
     };
-    let error = pools
-        .acquire(REPO, "mysql", &bad_teardown, &job("j-1"))
-        .unwrap_err();
+    let error = acquire(&mut pools, REPO, "mysql", &bad_teardown, &job("j-1")).unwrap_err();
     assert!(matches!(error, HookError::Template { .. }), "{error:?}");
     assert_eq!(pools.records(), vec![]);
 }
@@ -740,9 +904,9 @@ fn repo_slugs_are_short_and_use_only_name_characters() {
 fn pooled_instance_names_are_valid_and_stable_across_a_restart() {
     let hook = hook(1);
     let mut first = pools();
-    let (before, _) = needs_setup(first.acquire(REPO, "mysql", &hook, &job("j-1")).unwrap());
+    let (before, _) = needs_setup(acquire(&mut first, REPO, "mysql", &hook, &job("j-1")).unwrap());
     let mut second = pools();
-    let (after, _) = needs_setup(second.acquire(REPO, "mysql", &hook, &job("j-1")).unwrap());
+    let (after, _) = needs_setup(acquire(&mut second, REPO, "mysql", &hook, &job("j-1")).unwrap());
     assert_eq!(before, after);
     assert!(before.len() <= 48);
     assert!(

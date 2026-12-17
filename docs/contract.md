@@ -495,8 +495,11 @@ allow = ["fixed-tmp-path"]        # rules switched off for this repo
   enforcement with `memory.mode = "enforce"`, the leaf also gets a `memory.max` cap; in shadow mode
   no memory limit is written.
 - Setup hooks run once per instance, before the first shard leasing it, with `{name}` set to the
-  instance name; a pooled instance is reused by later shards of any gate of the same repo and torn
-  down after `idle_teardown` (10 min) unused or when its setup output fails. A non-zero setup exit
+  instance name; a pooled instance is reused by later shards of any gate of the same repo with the
+  same gate environment (`--env`, `--env-file`), since its setup ran with that environment. An idle
+  instance set up under another environment is torn down when a gate needs the resource, and does
+  not count against `pool`. An instance is also torn down after `idle_teardown` (10 min) unused
+  or when its setup output fails. A non-zero setup exit
   or a timeout (`setup_timeout`, 5 min) is a resource interruption for that shard. Instances left by
   a crash are torn down at daemon start.
 

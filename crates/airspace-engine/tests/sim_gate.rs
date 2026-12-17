@@ -286,6 +286,82 @@ default = ["unit"]
 }
 
 #[test]
+fn a_gate_with_another_environment_gets_its_own_instance_not_the_idle_one() {
+    let sim = Sim::new("", None);
+    sim.declaration(
+        r#"
+version = 1
+[resources.db]
+setup = "make-db {name}"
+teardown = "drop-db {name}"
+[steps.unit]
+run = "verify {name}"
+uses = ["db"]
+[gates]
+default = ["unit"]
+"#,
+    );
+    let mut engine = sim.open();
+    let gate = |token: &str| {
+        let mut request = sim.gate(Guard::Off);
+        let Request::SubmitGate { env, .. } = &mut request else {
+            unreachable!()
+        };
+        env.insert("GATE_TOKEN".into(), token.into());
+        request
+    };
+
+    let first = engine.submit_gate(gate("one")).unwrap();
+    let first_events = engine.attach(first, None).unwrap();
+    sim.spawner.set_next_stdout("RESOURCE_DSN=from-first\n");
+    sim.tick(&mut engine, 1);
+    let first_setup = sim.spawner.spawns()[0].clone();
+    let first_name = first_setup.command.strip_prefix("make-db ").unwrap();
+    assert_eq!(first_setup.env["GATE_TOKEN"], "one");
+    sim.finish(first_setup.pid, 0);
+    sim.tick(&mut engine, 1);
+    let first_shard = sim.spawner.spawns()[1].clone();
+    assert_eq!(first_shard.env["RESOURCE_DSN"], "from-first");
+    sim.finish(first_shard.pid, 0);
+    sim.tick(&mut engine, 1);
+    assert_eq!(outcome(&first_events), (Outcome::Passed, 0));
+
+    let second = engine.submit_gate(gate("two")).unwrap();
+    let second_events = engine.attach(second, None).unwrap();
+    sim.tick(&mut engine, 1);
+    let spawns = sim.spawner.spawns();
+    let setups: Vec<_> = spawns
+        .iter()
+        .filter(|spawn| spawn.command.starts_with("make-db "))
+        .collect();
+    assert_eq!(setups.len(), 2, "{spawns:?}");
+    let second_setup = setups[1].clone();
+    let second_name = second_setup.command.strip_prefix("make-db ").unwrap();
+    assert_ne!(second_name, first_name);
+    assert_eq!(second_setup.env["GATE_TOKEN"], "two");
+    let teardown = spawns
+        .iter()
+        .find(|spawn| spawn.command.starts_with("drop-db "))
+        .expect("the stale instance is torn down");
+    assert_eq!(teardown.command, format!("drop-db {first_name}"));
+
+    sim.finish(teardown.pid, 0);
+    sim.finish(second_setup.pid, 0);
+    sim.tick(&mut engine, 1);
+    let second_shard = sim
+        .spawner
+        .spawns()
+        .into_iter()
+        .find(|spawn| spawn.command == format!("verify {second_name}"))
+        .expect("the second gate's shard runs on its own instance");
+    assert!(!second_shard.env.contains_key("RESOURCE_DSN"));
+    assert_eq!(second_shard.env["GATE_TOKEN"], "two");
+    sim.finish(second_shard.pid, 0);
+    sim.tick(&mut engine, 1);
+    assert_eq!(outcome(&second_events), (Outcome::Passed, 0));
+}
+
+#[test]
 fn refused_setup_interrupts_only_its_shard_and_waits_for_teardown() {
     let sim = Sim::new("", None);
     sim.declaration("version = 1\n[resources.db]\nsetup = 'make {name}'\nteardown = 'drop {name}'\n[steps.unit]\nrun = 'unit'\nuses = ['db']\n[gates]\ndefault = ['unit']\n");
